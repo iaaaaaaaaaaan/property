@@ -80,7 +80,7 @@ module Proven
     private
       # Values that are the same value, not merely equal: 0.0 and -0.0 are two.
       def distinct(values)
-        values.uniq { |value| Marshal.dump(value) }
+        values.uniq { |value| Values.exact(value) }
       end
   end
 end

@@ -26,6 +26,11 @@ module Proven
       def recipe
         { "action" => action.to_s, "args" => args.transform_keys(&:to_s) }
       end
+
+      # Tells two steps apart exactly (an argument 0.0 is not an argument -0.0).
+      def key
+        Values.exact([action, args.to_a])
+      end
     end
 
     # A step nobody declared but the app set in motion: a worker picks up one of
@@ -42,12 +47,20 @@ module Proven
       def recipe
         { "job" => job["job_class"], "arguments" => job["arguments"], "scheduled_at" => job["scheduled_at"] }
       end
+
+      def key
+        Values.exact(job)
+      end
     end
 
     # A job waiting on the queue. +shape+ is everything about it except the ids that
     # are drawn at random; two jobs of the same shape are interchangeable. +entry+
     # is the job as Rails' test adapter keeps it.
-    Waiting = Struct.new(:shape, :entry)
+    Waiting = Struct.new(:shape, :entry) do
+      def key
+        Values.exact(shape)
+      end
+    end
 
     # See the class comment. A scene is never changed once made.
     Scene = Struct.new(:jobs, :variables, :browser, :ambient)
@@ -193,7 +206,7 @@ module Proven
     # Tells two scenes apart. The queue counts as which jobs wait, not in which
     # order they came.
     def scene_key
-      [waiting_key(@waiting), Marshal.dump(@variables.to_a), @browser&.key, @ambient]
+      [waiting_key(@waiting), Values.exact(@variables.to_a), @browser&.key, @ambient]
     end
 
     # The class names of the jobs waiting right now, the running block's included.
@@ -219,7 +232,7 @@ module Proven
       raise DefinitionError, "행동의 인자를 고르는 블록은 읽기만 해야 하는데 #{disturbed}." if disturbed
 
       note_ties(before)
-      declared + @waiting.map(&:shape).uniq.map { |shape| JobStep.new(shape) }
+      declared + @waiting.uniq(&:key).map { |job| JobStep.new(job.shape) }
     end
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
@@ -427,7 +440,7 @@ module Proven
         return variables unless variables.any? { |_, encoded| Values.records?(encoded) }
 
         now = variables.transform_values { |encoded| Values.settle(encoded) }
-        Marshal.dump(now.to_a) == Marshal.dump(variables.to_a) ? variables : now.freeze
+        Values.exact(now.to_a) == Values.exact(variables.to_a) ? variables : now.freeze
       end
 
       # What a block left on its instance goes on to every later block, as in a
@@ -450,7 +463,7 @@ module Proven
         rescue DefinitionError => error
           raise DefinitionError, "#{error.message} 인스턴스 변수는 다음 블록으로 이어집니다. 블록 안에서만 쓰는 값이면 지역 변수에 담으세요."
         end
-        Marshal.dump(encoded.to_a) == Marshal.dump(@variables.to_a) ? @variables : encoded.freeze
+        Values.exact(encoded.to_a) == Values.exact(@variables.to_a) ? @variables : encoded.freeze
       end
 
       def act(step)
@@ -480,7 +493,8 @@ module Proven
       # later, time passes until then first.
       def work(step, fresh_job_id)
         self.ambient = @ambient
-        index = @waiting.index { |job| job.shape == step.job }
+        wanted = step.key
+        index = @waiting.index { |job| job.key == wanted }
         return Outcome.new(:missing, nil, "이 작업은 큐에 없습니다", nil, 0) unless index
 
         job = @waiting.delete_at(index)
@@ -584,7 +598,7 @@ module Proven
         names.find do |name|
           next true unless instance.instance_variable_defined?(name) && @variables.key?(name)
 
-          Marshal.dump(Values.encode(instance.instance_variable_get(name), name)) != Marshal.dump(@variables[name])
+          Values.exact(Values.encode(instance.instance_variable_get(name), name)) != Values.exact(@variables[name])
         rescue DefinitionError
           true
         end
@@ -782,7 +796,7 @@ module Proven
         meanings = cookies.map { |cookie| [cookie.name, cookie.to_h.reject { |name, _| name == "value" }, meaning(cookie, settings)] }
         key =
           begin
-            Marshal.dump([settings, meanings])
+            Values.exact([settings, meanings])
           rescue TypeError
             raise Unsupported, "통합 세션의 설정(default_url_options 등)에 상태로 담을 수 없는 값이 있습니다."
           end
@@ -882,7 +896,7 @@ module Proven
         (before.variables.keys | after.variables.keys).each do |name|
           from = before.variables[name]
           to = after.variables[name]
-          next if Marshal.dump(from) == Marshal.dump(to)
+          next if Values.exact(from) == Values.exact(to)
 
           changes << note("변수", "#{name}: #{before.variables.key?(name) ? Values.show(from) : "(없음)"} → #{after.variables.key?(name) ? Values.show(to) : "(없음)"}")
         end
@@ -979,7 +993,7 @@ module Proven
       # ---- the queue -----------------------------------------------------------
 
       def waiting_key(jobs)
-        jobs.map { |job| Marshal.dump(job.shape) }.sort
+        jobs.map(&:key).sort
       end
 
       def test_queue?(adapter)

@@ -278,14 +278,25 @@ CURRENT_MEMO = [
   { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, "Current.admin?"] }
 ].freeze
 WITHOUT_EXECUTOR = VARIANTS.first.slice(:file, :change).freeze
+# 같은 앱 코드가 Rails 8.0에서는 버그고 8.1에서는 아니다. 8.0은 요청이 끝나면 Current의 값만 지우고
+# 그 인스턴스는 스레드에 남겨 두어서(reset_all) 인스턴스 변수에 담은 메모가 다음 요청으로 샌다.
+# 8.1은 인스턴스를 버린다(clear_all). 그래서 8.0에서는 증명됐다고 하면 안 되고, 8.1에서는 증명해야 한다.
+CURRENT_LEAK = {
+  hidden: "current_memo.rb", leaks_on: %w[8.0],
+  exit: 2, verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" }, says: "재현되지 않았습니다",
+  sound: { exit: 0, verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "proved" } }
+}.freeze
 
 # 함정: 데이터베이스에도 증명의 변수에도 없는 상태가 결과를 바꾸는 앱, 또는 그런 상태가 이어져야만 버그가 보이는 앱.
 # 앱의 복사본에 changes(와 add 의 새 파일)를 넣고 verify/traps 의 증명을 돌린다.
 # proved_ok 가 아닌 함정에서는 언제나-성질과 행동 안의 단언이 하나라도 "증명됨"으로 나오면 실패다.
+#   hidden: Proven을 쓰지 않는 스크립트(verify/reenact). 그 앱에서 숨은 상태가 실제로 새는지 먼저 확인한다.
+#   leaks_on: 새야 하는 Rails 줄. 새지 않는 줄에서는 sound 에 적힌 결과(증명됨)가 나와야 한다.
 TRAPS = [
   {
     name: "클래스 수준 메모이제이션(관리자 목록)",
     changes: MEMO, proofs: ["memo_proof.rb"], exit: 2,
+    hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
     verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
     says: "다시 실행했더니 결과가 달랐습니다"
   },
@@ -304,20 +315,17 @@ TRAPS = [
       { file: "config/environments/test.rb", change: ["config.cache_store = :null_store", "config.cache_store = :memory_store"] }
     ],
     proofs: ["cache_proof.rb"], exit: 2,
+    hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
     verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
     says: "캐시"
   },
   {
     name: "Current 에 남는 메모이제이션",
-    changes: CURRENT_MEMO, proofs: ["current_memo_proof.rb"], exit: 2,
-    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
-    says: "재현되지 않았습니다"
+    changes: CURRENT_MEMO, proofs: ["current_memo_proof.rb"], **CURRENT_LEAK
   },
   {
     name: "Current 에 남는 메모이제이션, 테스트를 실행기로 감싸지 않는 앱",
-    changes: CURRENT_MEMO + [WITHOUT_EXECUTOR], proofs: ["current_memo_proof.rb"], exit: 2,
-    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
-    says: "재현되지 않았습니다"
+    changes: CURRENT_MEMO + [WITHOUT_EXECUTOR], proofs: ["current_memo_proof.rb"], **CURRENT_LEAK
   },
   {
     name: "데이터베이스가 채우는 시각(DEFAULT CURRENT_TIMESTAMP)",

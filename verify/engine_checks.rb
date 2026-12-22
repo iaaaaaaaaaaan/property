@@ -124,6 +124,26 @@ Dir.mktmpdir("proven-engine") do |directory|
   timed_store.close
   timed.close
 
+  # 값 구별: 상태의 일부가 되는 Ruby 값(큐 작업, 증명의 변수, 쿠키의 뜻)을 구별하는 방법.
+  exact = Proven::Values.method(:exact)
+  different = [
+    [1, 1.0], [0.0, -0.0], ["abc", "abc".b], ["a", :a], [nil, false], [nil, ""], [[], {}], [[1, [2]], [[1], 2]],
+    [{ "a" => 1 }, { "a" => 1.0 }], [{ "a" => 1, "b" => 2 }, { "b" => 2, "a" => 1 }], [["ab", "c"], ["a", "bc"]],
+    [2**70, (2**70).to_f], ["1", 1], [[nil], []], [{ "a" => [] }, { "a" => {} }]
+  ]
+  check.call "형식이나 내용이 다른 값은 다르다고 한다(1과 1.0, 0.0과 -0.0, 글자와 BLOB …)",
+    different.all? { |one, other| exact.call(one) != exact.call(other) }
+  word = "args".freeze
+  shared = { word => [1], "names" => [word, word] }
+  copied = Marshal.load(Marshal.dump(shared))
+  apart = { "args" => [1], "names" => [+"args", +"args"] }
+  check.call "이 검사가 뜻이 있다: Marshal은 같은 내용도 객체를 함께 쓰는지에 따라 다르게 적는다",
+    Marshal.dump(shared) != Marshal.dump(copied) && shared == copied
+  check.call "같은 내용은 객체를 함께 쓰든 말든 같다고 한다",
+    exact.call(shared) == exact.call(copied) && exact.call(shared) == exact.call(apart)
+  big = 2**80
+  check.call "큰 정수와 실수도 객체가 같은지와 무관하다", exact.call([big, big, 1e300, 1e300]) == exact.call([2**80, 2**80, 1e300, 10.0**300])
+
   unsupported = lambda do |name, statements|
     other, other_config = scratch(directory, name, statements)
     other.close

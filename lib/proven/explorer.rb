@@ -537,7 +537,7 @@ module Proven
           return false if audit_out_of_time?(deadline)
 
           go(node)
-          next if @runtime.steps == @steps[node.id]
+          next if @runtime.steps.map(&:key) == @steps[node.id].map(&:key)
 
           problem(:unrepeatable, "같은 상태에서 행동의 인자를 다시 나열했더니 목록이 달랐습니다.", path_to(node))
           return false

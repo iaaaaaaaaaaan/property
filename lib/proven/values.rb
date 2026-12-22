@@ -12,6 +12,51 @@ module Proven
 
     module_function
 
+    # A string that is the same for two pieces of plain data exactly when they are
+    # the same data: the same types holding the same content in the same order.
+    # 1 is not 1.0, 0.0 is not -0.0, a text is not a blob of the same bytes.
+    #
+    # Marshal.dump alone does not do. It writes the second mention of one object as
+    # a pointer to the first, so two equal values come out different whenever one
+    # of them uses one String object in two places and the other, after a copy,
+    # does not. (Rails 8.1 does exactly that in the arguments of a mailer job.)
+    def exact(value)
+      write(value, String.new(capacity: 128, encoding: Encoding::BINARY))
+    end
+
+    def write(value, out)
+      case value
+      when nil then out << "n"
+      when true then out << "t"
+      when false then out << "f"
+      when Integer then out << "i" << value.to_s << ";"
+      when Float then out << "d" << [value].pack("G")
+      when Symbol then write_text(value.name, "y", out)
+      else
+        if value.instance_of?(String) && value.instance_variables.empty?
+          write_text(value, "s", out)
+        elsif value.instance_of?(Array)
+          out << "[" << value.size.to_s << ":"
+          value.each { |item| write(item, out) }
+        elsif value.instance_of?(Hash) && value.default.nil? && value.default_proc.nil? && !value.compare_by_identity?
+          out << "{" << value.size.to_s << ":"
+          value.each_pair do |key, item|
+            write(key, out)
+            write(item, out)
+          end
+        else
+          # Anything else is told apart the way Marshal tells it apart.
+          blob = Marshal.dump(value)
+          out << "o" << blob.bytesize.to_s << ":" << blob
+        end
+      end
+      out
+    end
+
+    def write_text(string, tag, out)
+      out << tag << string.encoding.name << ":" << string.bytesize.to_s << ":" << string.b
+    end
+
     def encode(value, what)
       case value
       when nil, true, false, Integer then value

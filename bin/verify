@@ -230,9 +230,9 @@ class Verification
     def expect_reenacted(bug, mutant, slot, trace, env, label)
       trace_file = File.join(mutant, "tmp", "trace.json")
       File.write(trace_file, JSON.generate(trace))
-      violated = reenact(mutant, bug, trace_file, env)
+      violated = reenact(mutant, bug[:reenact], trace_file, bug[:refutes], env: env)
       check("#{label}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
-      healthy = reenact(pristine(slot), bug, trace_file, env)
+      healthy = reenact(pristine(slot), bug[:reenact], trace_file, bug[:refutes], env: env)
       check("#{label}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
     end
 
@@ -248,6 +248,16 @@ class Verification
         return check("#{trap[:name]}: 준비(#{command.join(" ")})", false, out) unless status.success?
       end
 
+      # 숨은 상태가 이 앱에서 정말로 새는가? Proven과 무관하게, 실제 앱에 물어본다.
+      if trap[:hidden]
+        leaks = reenact(copy, trap[:hidden])
+        expected = trap[:leaks_on].include?(@line)
+        check("#{trap[:name]}: 실제 앱에서(Proven 없이) 숨은 상태가 #{expected ? "샌다" : "새지 않는다"}", leaks == expected, leaks.inspect)
+        return unless leaks == expected
+
+        trap = trap.merge(trap.fetch(:sound), proved_ok: true, says: nil) unless leaks
+      end
+
       paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
       report, exit_code, out = proven(copy, *paths)
       problems = mismatches(trap, report, exit_code, out)
@@ -256,7 +266,8 @@ class Verification
         problems << "증명됨이 나왔다(#{proved.map { |verdict| verdict["description"] }.join(", ")})" unless proved.empty?
         problems << "보고서가 없다" unless report
       end
-      check(trap[:name], problems.empty?, "#{problems.join("; ")}\n#{out}")
+      told = trap[:hidden] ? (trap[:proved_ok] ? ": 새지 않으므로 증명한다" : ": 증명됐다고 하지 않는다") : ""
+      check("#{trap[:name]}#{told}", problems.empty?, "#{problems.join("; ")}\n#{out}")
       return unless problems.empty? && trap[:reenact]
 
       expect_reenacted(trap, copy, slot, find_verdict(report, trap[:refutes])["trace"], {}, trap[:name])
@@ -335,13 +346,12 @@ class Verification
     end
 
     # Proven을 전혀 쓰지 않는 스크립트로, 갓 만든 DB에서 반례의 걸음을 그대로 밟는다.
-    def reenact(directory, bug, trace_file, env)
+    def reenact(directory, script, *arguments, env: {})
       FileUtils.rm_f(Dir[File.join(directory, "storage", "test*.sqlite3*")])
       out, status = sh(directory, "bin/rails", "db:schema:load", env: env.merge("RAILS_ENV" => "test"))
       return "schema load failed: #{out}" unless status.success?
 
-      script = File.join(VERIFY, "reenact", bug[:reenact])
-      out, status = sh(directory, "bin/rails", "runner", "-e", "test", script, trace_file, bug[:refutes], env: env)
+      out, status = sh(directory, "bin/rails", "runner", "-e", "test", File.join(VERIFY, "reenact", script), *arguments, env: env)
       return "failed: #{out}" unless status.success?
 
       JSON.parse(out.lines.last)["violated"]

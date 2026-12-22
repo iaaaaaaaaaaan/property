@@ -239,7 +239,7 @@ module Proven
 
       # The same value to SQLite, not merely to Ruby ('abc' as text is not 'abc' as a blob).
       def same?(one, other)
-        one.equal?(other) || Marshal.dump(one) == Marshal.dump(other)
+        one.equal?(other) || Values.exact(one) == Values.exact(other)
       end
 
       def visible(table, row)
