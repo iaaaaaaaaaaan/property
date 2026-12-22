@@ -1,0 +1,9 @@
+mug:
+  name: 머그컵
+  price_cents: 1000
+  stock: 3
+
+tee:
+  name: 티셔츠
+  price_cents: 2500
+  stock: 1

@@ -1,0 +1,7 @@
+welcome:
+  code: WELCOME
+  amount_cents: 500
+
+vip:
+  code: VIP
+  amount_cents: 5000

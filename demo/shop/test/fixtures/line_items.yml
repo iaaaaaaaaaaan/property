@@ -1,0 +1,4 @@
+alice_mug:
+  order: alice_cart
+  product: mug
+  quantity: 1

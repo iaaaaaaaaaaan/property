@@ -1,0 +1,7 @@
+<h1>내 주문</h1>
+<ul>
+  <% @orders.each do |order| %>
+    <li><%= link_to "주문 ##{order.id} (#{order.status})", order %></li>
+  <% end %>
+</ul>
+<%= link_to "상품", root_path %>

@@ -1,0 +1,4 @@
+<h1>로그인</h1>
+<% @users.each do |user| %>
+  <%= button_to user.name, session_path, params: { user_id: user.id } %>
+<% end %>

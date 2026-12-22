@@ -1,0 +1,11 @@
+<h1>상품</h1>
+<p><%= current_user.name %> · <%= link_to "내 주문", orders_path %></p>
+
+<% @products.each do |product| %>
+  <%= form_with url: line_items_path do |form| %>
+    <%= product.name %> · <%= product.price_cents %>원 · 재고 <%= product.stock %>
+    <%= form.hidden_field :product_id, value: product.id %>
+    <%= form.number_field :quantity, value: 1 %>
+    <%= form.submit "담기" %>
+  <% end %>
+<% end %>

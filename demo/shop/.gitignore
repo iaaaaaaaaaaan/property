@@ -1,0 +1,9 @@
+/.bundle
+/log/*
+/tmp/*
+/storage/*
+!/log/.keep
+!/tmp/.keep
+!/storage/.keep
+# 탐색기가 실행할 때마다 다시 만드는 반례 테스트
+/test/counterexamples/

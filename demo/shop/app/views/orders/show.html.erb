@@ -1,0 +1,17 @@
+<h1>주문 #<%= @order.id %> (<%= @order.status %>)</h1>
+<ul>
+  <% @order.line_items.each do |item| %>
+    <li><%= item.product.name %> × <%= item.quantity %></li>
+  <% end %>
+</ul>
+<p>합계 <%= @order.total_cents %>원</p>
+
+<% if @order.cart? %>
+  <%= form_with url: coupon_order_path(@order), method: :patch do |form| %>
+    <%= form.text_field :code %>
+    <%= form.submit "쿠폰 적용" %>
+  <% end %>
+  <%= button_to "결제", pay_order_path(@order) %>
+<% end %>
+
+<%= link_to "상품", root_path %>
