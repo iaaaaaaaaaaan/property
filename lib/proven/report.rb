@@ -70,7 +70,8 @@ module Proven
         lines.concat(world_lines(result))
         lines.concat(search_lines(result))
         lines << ""
-        result.verdicts.each { |verdict| lines.concat(verdict_lines(verdict)) }
+        told = result.problems.map { |problem, _| problem.message }
+        result.verdicts.each { |verdict| lines.concat(verdict_lines(verdict, told)) }
         if result.verdicts.empty?
           lines << "  #{paint("? 판정 없음", 33)}  확인할 성질이 하나도 없습니다(always, sometimes, 또는 행동 안의 단언)."
         end
@@ -125,11 +126,21 @@ module Proven
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
         end
+        if (pursuit = stats.pursuit)
+          reach =
+            if pursuit.exhausted then "이 세계의 실행 전부"
+            elsif pursuit.depth.positive? then "#{pursuit.depth}걸음 이하는 모두"
+            else "한 걸음짜리도 다 보지는 못함"
+            end
+          lines << "         실제 실행: 탐색이 본 것을 믿을 수 없어, 실행 #{number(pursuit.paths)}개를 짧은 것부터 " \
+            "각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+        end
         lines << "         걸린 시간 #{format("%.1f", stats.seconds)}초"
         lines
       end
 
-      def verdict_lines(verdict)
+      # +told+ are the problems, which are printed in full once, below the verdicts.
+      def verdict_lines(verdict, told = [])
         label = "#{MARKS[verdict.status]} #{LABELS[verdict.status]}"
         prefix = verdict.kind == :sometimes ? "(일어날 수 있다) " : ""
         lines = ["  #{paint(label, COLORS[verdict.status])}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"]
@@ -137,7 +148,12 @@ module Proven
           lines[0] = "  #{paint("✘ 거짓", 31)}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"
         end
         # A bounded proof's limits are spelled out once, in the search summary above.
-        verdict.reasons.each { |reason| lines << "      #{reason}" } unless verdict.status == :proved_within_bounds
+        unless verdict.status == :proved_within_bounds
+          own = verdict.reasons - told
+          shared = verdict.reasons.size - own.size
+          lines << "      아래 '문제'#{shared > 1 ? " #{shared}가지" : ""} 때문에 판정하지 못했습니다." if shared.positive?
+          own.each { |reason| lines << "      #{reason}" }
+        end
         lines.concat(trace_lines(verdict)) if verdict.trace
         lines
       end
@@ -260,6 +276,7 @@ module Proven
             "cut" => stats.cut,
             "audited" => stats.audited,
             "fresh_starts" => stats.fresh_starts,
+            "pursuit" => stats.pursuit && { "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted },
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,
             "seconds" => stats.seconds.round(3),

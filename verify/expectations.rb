@@ -278,27 +278,34 @@ CURRENT_MEMO = [
   { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, "Current.admin?"] }
 ].freeze
 WITHOUT_EXECUTOR = VARIANTS.first.slice(:file, :change).freeze
+SHIP_CLAIM = "행동 ship 안의 단언은 언제나 통과한다"
 # 같은 앱 코드가 Rails 8.0에서는 버그고 8.1에서는 아니다. 8.0은 요청이 끝나면 Current의 값만 지우고
 # 그 인스턴스는 스레드에 남겨 두어서(reset_all) 인스턴스 변수에 담은 메모가 다음 요청으로 샌다.
-# 8.1은 인스턴스를 버린다(clear_all). 그래서 8.0에서는 증명됐다고 하면 안 되고, 8.1에서는 증명해야 한다.
+# 8.1은 인스턴스를 버린다(clear_all). 그래서 8.0에서는 반례(관리자가 다녀간 뒤의 요청)를 찾아야 하고, 8.1에서는 증명해야 한다.
 CURRENT_LEAK = {
   hidden: "current_memo.rb", leaks_on: %w[8.0],
-  exit: 2, verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" }, says: "재현되지 않았습니다",
-  sound: { exit: 0, verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "proved" } }
+  exit: 1, verdicts: { SHIP_CLAIM => "refuted" }, says: "실제 실행에서 찾았습니다",
+  reenact: "current_memo_trace.rb", refutes: SHIP_CLAIM,
+  sound: { exit: 0, verdicts: { SHIP_CLAIM => "proved" } }
 }.freeze
+CACHED_ADMIN_CHECK = %(current_user && Rails.cache.fetch("admin_ids", expires_in: 5.minutes) { User.where(admin: true).ids }.include?(current_user.id))
 
 # 함정: 데이터베이스에도 증명의 변수에도 없는 상태가 결과를 바꾸는 앱, 또는 그런 상태가 이어져야만 버그가 보이는 앱.
 # 앱의 복사본에 changes(와 add 의 새 파일)를 넣고 verify/traps 의 증명을 돌린다.
 # proved_ok 가 아닌 함정에서는 언제나-성질과 행동 안의 단언이 하나라도 "증명됨"으로 나오면 실패다.
 #   hidden: Proven을 쓰지 않는 스크립트(verify/reenact). 그 앱에서 숨은 상태가 실제로 새는지 먼저 확인한다.
 #   leaks_on: 새야 하는 Rails 줄. 새지 않는 줄에서는 sound 에 적힌 결과(증명됨)가 나와야 한다.
+#   reenact, refutes: 그 성질의 반례가 나와야 하고, 그 걸음을 Proven 없이 밟아도 깨져야 한다(버그 없는 앱에서는 깨지지 않아야 한다).
+# 탐색은 프로세스 하나에서 상태를 되돌려 가며 하므로 숨은 상태가 있으면 믿을 수 없다. 그때 Proven은 실제 실행을
+# 하나씩 따로 해 보고, 거기서 깨지는 것을 찾으면 반례로 보고한다. 찾지 못하면 모름이다.
 TRAPS = [
   {
     name: "클래스 수준 메모이제이션(관리자 목록)",
-    changes: MEMO, proofs: ["memo_proof.rb"], exit: 2,
+    changes: MEMO, proofs: ["memo_proof.rb"], exit: 1,
     hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
-    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
-    says: "다시 실행했더니 결과가 달랐습니다"
+    verdicts: { SHIP_CLAIM => "refuted" },
+    says: "실제 실행에서 찾았습니다",
+    reenact: "stale_admin_trace.rb", refutes: SHIP_CLAIM
   },
   {
     name: "같은 앱, 관리자가 바뀌지 않는 두 세계: 앞 파일의 증명이 남긴 메모가 뒤 파일의 증명으로 넘어가지 않는다",
@@ -308,16 +315,31 @@ TRAPS = [
   {
     name: "메모리 캐시(Rails.cache)",
     changes: [
-      {
-        file: "app/controllers/application_controller.rb",
-        change: [ADMIN_CHECK, %(current_user && Rails.cache.fetch("admin_ids", expires_in: 5.minutes) { User.where(admin: true).ids }.include?(current_user.id))]
-      },
+      { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, CACHED_ADMIN_CHECK] },
       { file: "config/environments/test.rb", change: ["config.cache_store = :null_store", "config.cache_store = :memory_store"] }
+    ],
+    proofs: ["cache_proof.rb"], exit: 1,
+    hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
+    verdicts: { SHIP_CLAIM => "refuted" },
+    says: "실제 실행에서 찾았습니다",
+    reenact: "stale_admin_trace.rb", refutes: SHIP_CLAIM
+  },
+  {
+    # 파일 캐시는 프로세스가 끝나도 남는다. 앞의 실행(여기서는 hidden 스크립트)이 남긴 관리자 목록 때문에
+    # "buyer 가 배송 처리에 성공한다"가 처음부터 다시 실행해도 재현되지만, 캐시가 빈 실제 앱에서는 일어나지 않는 일이다.
+    # 증명도 반례도 아니어야 한다.
+    name: "파일 캐시(프로세스가 끝나도 남는 캐시): 증명도 반례도 아니다",
+    changes: [
+      { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, CACHED_ADMIN_CHECK] },
+      {
+        file: "config/environments/test.rb",
+        change: ["config.cache_store = :null_store", %(config.cache_store = :file_store, Rails.root.join("tmp/cache/admin").to_s)]
+      }
     ],
     proofs: ["cache_proof.rb"], exit: 2,
     hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
-    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
-    says: "캐시"
+    verdicts: { SHIP_CLAIM => "unknown" },
+    says: "프로세스가 끝나도 남아서"
   },
   {
     name: "Current 에 남는 메모이제이션",
@@ -436,9 +458,14 @@ SCENARIOS = [
     verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "다시 실행했더니 결과가 달랐습니다"
   },
   {
-    file: "vanishing_proof.rb", exit: 2,
-    why: "탐색하는 프로세스에 쌓인 것 때문에만 나타나고 새 프로세스에서 다시 실행하면 사라지는 것은 반례로 보고하지 않는다",
-    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "재현되지 않았습니다"
+    file: "vanishing_proof.rb", exit: 1,
+    why: "탐색에서 나온 두 걸음짜리는 새 프로세스에서 재현되지 않는다. 대신 실제 실행을 따로 해 보고, 정말로 깨지는 세 걸음짜리를 찾아 보고한다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "refuted" }, says: "실제 실행에서 찾았습니다"
+  },
+  {
+    file: "vanishing_for_good_proof.rb", exit: 2,
+    why: "탐색하는 프로세스에 쌓인 것 때문에만 나타나고 어떤 실제 실행에서도 나오지 않는 것은 반례로 보고하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "이 성질이 깨지는 실행은 찾지 못했습니다"
   },
   {
     file: "global_setup_proof.rb", exit: 2,
@@ -458,7 +485,7 @@ SCENARIOS = [
   {
     file: "random_setup_proof.rb", exit: 2,
     why: "실행할 때마다 달라지는 setup은 모름이라고 한다",
-    verdicts: unknown.("사용자가 있다"), says: "setup이 실행할 때마다 다른 상태"
+    verdicts: unknown.("사용자가 있다"), says: "달랐던 곳: users#1의 name"
   },
   {
     file: "random_check_proof.rb", exit: 2,

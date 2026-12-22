@@ -27,9 +27,20 @@ module Proven
     MINIMUM_RECHECKS = 64
     # How many steps are each taken once more by a process that has done nothing else.
     FRESH_STARTS = 12
-    # Problems that mean the world's time did not pass as real time would. What
-    # such a world shows is taken neither as a proof nor as a counterexample.
-    DISTORTED = %i[time_ties database_clock].freeze
+    # Problems that mean the world did not run as the real app would: time did not
+    # pass as real time does, or a store outside the process handed one run what
+    # another had left there. What such a world shows is taken neither as a proof
+    # nor as a counterexample.
+    DISTORTED = %i[time_ties database_clock lasting_cache].freeze
+    # Signs that the app keeps state where the search cannot see it (see pursue).
+    HIDDEN = %i[unrepeatable cache].freeze
+    # Problems after which not even a single run from scratch can be relied on:
+    # the world could not be started, or its own bounds do not stay put.
+    UNSTARTABLE = %i[setup definition unsupported bound arguments unsteady_bound].freeze
+    # How far the search for a real execution goes: no execution longer than
+    # +steps+ (or than the longest path the search itself took, if that is longer),
+    # and no more than +paths+ of them or +seconds+ in all.
+    PURSUIT = { paths: 300, seconds: 60.0, steps: 4 }.freeze
     NO_RUNS = Result::ActionStats.new(0, 0, 0, 0, 0, 0).freeze
 
     def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false)
@@ -67,6 +78,9 @@ module Proven
       @initial_rows = nil
       @troubled = false
       @traces = {}
+      @pursuit = nil
+      @hunted = {}
+      @cache_users = []
     end
 
     def run
@@ -77,6 +91,7 @@ module Proven
         audit_fresh_starts if @audited
       end
       confirm
+      pursue
       result
     end
 
@@ -119,7 +134,7 @@ module Proven
           candidates: @candidates, witnesses: @witnesses, check_errors: @check_errors, cut: @cut,
           job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
           closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
-          root: @root, troubled: @runtime.troubled?
+          root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users
         }
       end
 
@@ -154,9 +169,12 @@ module Proven
 
       def begin_world
         first = build_initial_state
+        earlier = @database.snapshot
         second = build_initial_state
         unless first == second
-          problem(:setup, "setup이 실행할 때마다 다른 상태를 만듭니다(무작위 값이나 실제 시각에 기대고 있지 않은지 확인하세요).")
+          problem(:setup,
+            "setup이 실행할 때마다 다른 상태를 만듭니다.#{unlike_states(earlier, @database.snapshot)} " \
+            "무작위 값(SecureRandom, has_secure_token, has_secure_password의 salt)이나 실제 시각에 기대는 값은 setup에서 정해진 값으로 적어 주세요.")
           return nil
         end
 
@@ -451,7 +469,7 @@ module Proven
         return true if build_initial_state == @root
 
         problem(:unrepeatable,
-          "다른 프로세스에서 setup을 다시 실행했더니 시작 상태가 처음과 달랐습니다. " \
+          "다른 프로세스에서 setup을 다시 실행했더니 시작 상태가 처음과 달랐습니다.#{unlike_states(@nodes.first&.snapshot, @database.snapshot)} " \
           "실행할 때마다 달라지는 코드나 DB 밖에 남는 상태가 있으면 모든 경우를 다 봤다고 말할 수 없습니다.")
         false
       end
@@ -481,9 +499,10 @@ module Proven
           go(node)
           outcome = @runtime.perform(transition.step, fresh_job_id: true) unless changed
           if changed || outcome.signature != transition.outcome.signature || state_key(@database.snapshot) != transition.key
-            problem(:unrepeatable,
+            problem(changed&.kind == :bound ? :unsteady_bound : :unrepeatable,
               "아무것도 실행하지 않은 새 프로세스를 이 상태에서 시작했더니, " \
-              "#{changed ? "확인 블록 #{changed.description.inspect}의 답이" : "걸음 #{transition.step}의 결과가"} 탐색 때와 달랐습니다. " \
+              "#{changed ? "확인 블록 #{changed.description.inspect}의 답이" : "걸음 #{transition.step}의 결과가"} 탐색 때와 달랐습니다." \
+              "#{unlike(transition, outcome) unless changed} " \
               "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
               "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요.",
               path_to(node) + (changed ? [] : [transition.step]))
@@ -491,6 +510,33 @@ module Proven
         end
         note_unseen
         @problems.drop(before)
+      end
+
+      # What came out differently this time, for the developer who has to find out why.
+      def unlike(transition, outcome)
+        unless outcome.signature == transition.outcome.signature
+          return " 탐색 때는 '#{ending(transition.outcome)}', 이번에는 '#{ending(outcome)}'."
+        end
+
+        @arrivals ||= @nodes.to_h { |node| [node.key, node] }
+        unlike_states(@arrivals[transition.key]&.snapshot, @database.snapshot)
+      end
+
+      def unlike_states(expected, actual)
+        return "" unless expected
+
+        places = @database.difference(expected, actual)
+        places = ["데이터베이스 밖(큐에서 기다리는 작업, 증명의 변수, 쿠키)"] if places.empty?
+        " 달랐던 곳: #{places.join(", ")}."
+      end
+
+      def ending(outcome)
+        case outcome.kind
+        when :ok then "끝까지 실행됨"
+        when :failed then "단언 실패: #{outcome.message.to_s.lines.first.to_s.strip[0, 80]}"
+        when :raised then "예외 #{outcome.error}"
+        else "실행할 수 없음"
+        end
       end
 
       # Up to +count+ of the transitions, some of every kind of step, and of each
@@ -522,7 +568,7 @@ module Proven
             end
 
             problem(:unrepeatable,
-              "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}. " \
+              "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{unlike(transition, outcome)} " \
               "실행할 때마다 달라지는 코드(무작위 값, 실제 시각)나 DB 밖에 남는 상태(메모이제이션, 클래스 변수, 캐시)가 있으면 " \
               "모든 경우를 다 봤다고 말할 수 없습니다.",
               path_to(node) + [transition.step])
@@ -556,7 +602,7 @@ module Proven
 
             go(state)
             changed = changed_answer(state, bounds) or next
-            problem(:unrepeatable,
+            problem(changed.kind == :bound ? :unsteady_bound : :unrepeatable,
               "같은 상태에서 같은 확인 블록을 다시 실행했더니 답이 달랐습니다: #{changed.description.inspect}. " \
               "실행할 때마다 답이 달라지는 확인으로는 아무것도 증명할 수 없습니다.",
               state.is_a?(Node) ? path_to(state) : nil)
@@ -593,7 +639,7 @@ module Proven
       def audit_out_of_time?(deadline)
         return false if elapsed < deadline
 
-        problem(:unrepeatable, "모든 경우를 한 번씩 실행했지만, 시간 한도 안에 두 번째 실행(재확인)을 끝내지 못했습니다.")
+        problem(:unfinished, "모든 경우를 한 번씩 실행했지만, 시간 한도 안에 두 번째 실행(재확인)을 끝내지 못했습니다.")
         true
       end
 
@@ -632,6 +678,10 @@ module Proven
               "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 캐시의 값은 데이터베이스 밖의 " \
               "상태라서 Proven이 걸음마다 되돌리지 못하고, 언제 채워졌는지에 따라 결과가 달라집니다. " \
               "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
+            when :lasting_cache
+              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 이 캐시 저장소의 값은 " \
+              "프로세스가 끝나도 남아서, 한 실행이 남긴 값을 다른 실행이 읽습니다. Proven은 앱의 캐시를 비우지도 되돌리지도 않으므로, " \
+              "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
             else
               "앱이 연결 하나에만 속한 저장소를 만들었습니다(#{shown}). 임시 테이블과 ATTACH한 데이터베이스의 내용은 Proven이 상태로 보지 못합니다."
             end)
@@ -656,17 +706,21 @@ module Proven
         end
 
         wanted.each do |key, finding, ending, expected|
-          trace, problems = in_child("재현") do
-            before = @problems.size
-            trace = reproduce(finding, ending, expected)
-            note_unseen
-            [trace, @problems.drop(before)]
-          end
-          @traces[key] = trace
-          problems.each { |found| problem(found.kind, found.message, found.path) }
+          @traces[key] = rerun(finding, ending, expected)
         rescue Unsupported, DefinitionError => error
           problem(error.is_a?(Unsupported) ? :unsupported : :definition, error.message)
         end
+      end
+
+      def rerun(finding, ending, expected)
+        trace, problems = in_child("재현") do
+          before = @problems.size
+          trace = reproduce(finding, ending, expected)
+          note_unseen
+          [trace, @problems.drop(before)]
+        end
+        problems.each { |found| problem(found.kind, found.message, found.path) }
+        trace
       end
 
       # +ending+ is how the last step must end for the run to count as the same run
@@ -683,8 +737,10 @@ module Proven
         evidence =
           if !same_run then nil
           elsif expected
-            check = @runtime.check(@properties[expected[0]])
-            check.status == expected[1] ? check : nil
+            # The state must be one the proof's bounds let in, this time too.
+            inside = properties(:bound).all? { |bound, _| @runtime.check(bound).status == :true }
+            check = @runtime.check(@properties[expected[0]]) if inside
+            check && check.status == expected[1] ? check : nil
           elsif ending == :failed then steps.last.outcome
           else true
           end
@@ -695,6 +751,149 @@ module Proven
         raise if Runtime.passes_through?(error)
 
         Verdict::Trace.new([], "다시 실행하는 중에 실패했습니다: #{error.class}: #{error.message}", nil, false)
+      end
+
+      # ---- looking for a real execution --------------------------------------
+
+      # The search rests on one assumption: a step taken from a state does the same
+      # thing every time. When that turned out not to hold - something the search
+      # found did not happen again from scratch, a step ended differently the second
+      # time, a cache kept a value - the app carries state the search cannot see,
+      # and what the search saw is no ground for a proof or for a counterexample.
+      #
+      # What can still be done is to live through real executions one by one, the
+      # way the app would: each in a process that has run nothing else, from an
+      # empty database, with nothing put back on the way. The shortest first, and
+      # every one of a length before any longer one, for as long as PURSUIT allows.
+      # A violation met on the way is real, and is confirmed like any other, by one
+      # more run from scratch. Meeting none proves nothing.
+      #
+      # One liberty is taken with that order. The steps the search had trouble with
+      # (the one that ended differently, the one that reached for the cache) are the
+      # likely last step of a violation, so an execution that ends in one of them is
+      # run as soon as the execution before it has been.
+      def pursue
+        return unless hidden_state_suspected?
+
+        @unsettled = unsettled
+        @pursuit = Result::Pursuit.new(0, 0, false)
+        suspects = suspicious_steps
+        longest = [PURSUIT[:steps], @nodes.map(&:depth).max.to_i].max
+        visited = {}
+        queue = [[]]
+        cut = false
+        catch(:enough) do
+          until queue.empty?
+            path = queue.shift
+            @pursuit.depth = path.size - 1 if path.size.positive? # shortest first: every shorter one is done
+            visit(path, visited).each do |step|
+              next cut = true if path.size >= longest
+
+              longer = path + [step]
+              queue << longer
+              visit(longer, visited) if suspects.include?(step.key)
+            end
+          end
+          @pursuit.depth = longest if cut
+          @pursuit.exhausted = !cut
+        end
+      rescue Unsupported, DefinitionError => error
+        problem(error.is_a?(Unsupported) ? :unsupported : :definition, error.message)
+      end
+
+      # Runs the execution +path+ (once) and returns the steps that can follow it.
+      def visit(path, visited)
+        visited.fetch(path.map(&:key)) do |key|
+          limit = [PURSUIT[:seconds], @budget[:seconds]].min
+          @pursuit_began ||= now
+          throw :enough if @unsettled.empty? || @pursuit.paths >= PURSUIT[:paths] || now - @pursuit_began >= limit
+
+          found, onward = in_child("실제 실행") { follow(path, @unsettled) }
+          @pursuit.paths += 1
+          caught = found.select { |property, finding| @unsettled.include?(property) && adopt(property, finding) }
+          @unsettled -= caught.keys
+          throw :enough if !@keep_going && caught.keys.any? { |property| violation?(property) }
+
+          visited[key] = onward
+        end
+      end
+
+      def suspicious_steps
+        steps = @problems.filter_map { |problem| problem.path&.last&.key if problem.kind == :unrepeatable }
+        steps += (@candidates.to_a + @witnesses.to_a).filter_map { |key, finding| finding.path.last&.key unless @traces[key]&.reproduced }
+        (steps + @cache_users).uniq
+      end
+
+      def hidden_state_suspected?
+        return false if @problems.any? { |problem| DISTORTED.include?(problem.kind) || UNSTARTABLE.include?(problem.kind) }
+
+        @problems.any? { |problem| HIDDEN.include?(problem.kind) } ||
+          (@candidates.keys + @witnesses.keys).any? { |key| !@traces[key]&.reproduced }
+      end
+
+      # Everything that has no answer yet which a real execution could give.
+      def unsettled
+        keys = (properties(:always) + properties(:sometimes)).map { |_, number| number }
+        keys += @definition.actions.map { |action| [:action, action.name] }
+        keys.reject { |key| @traces[key]&.reproduced || @check_errors.key?(key) }
+      end
+
+      def violation?(key)
+        key.is_a?(Array) || @properties[key].kind == :always
+      end
+
+      # Runs +path+ from an empty database. Returns the properties (of +wanted+) that
+      # its end settles, each with the finding, and the steps that could come next.
+      def follow(path, wanted)
+        found = {}
+        @runtime.start(@instant)
+        last = nil
+        path.each_with_index do |step, position|
+          last = @runtime.perform(step)
+          next if last.completed?
+          return [found, []] unless position == path.size - 1 # not the run that was asked for
+
+          key = [:action, step.action] if last.kind == :failed && step.is_a?(Runtime::Step)
+          found[key] = Finding.new(path, last.message, last.location) if key && wanted.include?(key)
+          return [found, []]
+        end
+        return [found, []] unless properties(:bound).all? { |bound, _| @runtime.check(bound).status == :true }
+
+        wanted.each do |key|
+          next if key.is_a?(Array)
+
+          property = @properties[key]
+          check = @runtime.check(property)
+          if property.kind == :always
+            found[key] = Finding.new(path, check.message, check.location) if check.status == :false
+          elsif check.status == :true
+            found[key] = Finding.new(path, nil, nil)
+          end
+        end
+        [found, @runtime.steps]
+      end
+
+      # A finding from a real execution counts once it has been run from scratch
+      # again, like any other. Returns true if it then stands.
+      def adopt(key, finding)
+        witness = !violation?(key)
+        trace = rerun(finding, key.is_a?(Array) ? :failed : :ok, key.is_a?(Array) ? nil : [key, witness ? :true : :false])
+        return false unless trace.reproduced
+
+        (witness ? @witnesses : @candidates)[key] = finding
+        @traces[key] = trace
+        @hunted[key] = true
+      end
+
+      def pursuit_text
+        return "" unless @pursuit
+
+        reach =
+          if @pursuit.exhausted then "이 세계의 실행 전부"
+          elsif @pursuit.depth.positive? then "#{@pursuit.depth}걸음 이하는 모두"
+          else "한 걸음짜리도 다 보지는 못함"
+          end
+        "실제 실행 #{@pursuit.paths}개(#{reach})"
       end
 
       # ---- verdicts ----------------------------------------------------------
@@ -721,7 +920,7 @@ module Proven
           ),
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
-            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts
+            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },
@@ -779,13 +978,23 @@ module Proven
       # run showed it again; otherwise the honest answer is "unknown".
       def found(kind, property, key, status, location)
         trace = @traces[key]
+        what = kind == :sometimes ? ["참이 되는 경우", "증거", "참이 되는"] : ["깨지는 경우", "반례", "깨지는"]
         if !trace&.reproduced
-          verdict(kind, property, :unknown, trace: trace, reasons: [NOT_REPRODUCED], location: location)
+          reasons = [NOT_REPRODUCED]
+          if @pursuit
+            reasons << "그래서 #{pursuit_text}를 각각 새 프로세스에서 빈 데이터베이스로 실행해 봤지만, 이 성질이 #{what[2]} 실행은 찾지 못했습니다."
+          end
+          verdict(kind, property, :unknown, trace: trace, reasons: reasons, location: location)
         elsif @problems.any? { |problem| DISTORTED.include?(problem.kind) }
-          what = kind == :sometimes ? ["참이 되는 경우", "증거"] : ["깨지는 경우", "반례"]
           verdict(kind, property, :unknown, trace: trace, location: location, suspect: true, reasons: [
-            "#{what[0]}가 나왔고 처음부터 다시 실행해도 같았습니다. 하지만 이 세계에서는 시각이 실제와 다르게 움직였을 수 있어서" \
+            "#{what[0]}가 나왔고 처음부터 다시 실행해도 같았습니다. 하지만 이 세계는 실제 앱과 다르게 실행됐을 수 있어서" \
             "(아래 '문제' 참고), 그 결과를 #{what[1]}로 삼지 않습니다."
+          ])
+        elsif @hunted[key]
+          verdict(kind, property, status, trace: trace, location: location, reasons: [
+            "이 #{what[1]}는 탐색이 아니라 실제 실행에서 찾았습니다. 이 세계에서는 같은 상태에서 같은 걸음을 실행해도 결과가 한결같지 않아서" \
+            "(데이터베이스 밖, 프로세스 안에 남는 상태가 있는 것으로 보입니다) 탐색이 본 것을 믿을 수 없었습니다. " \
+            "그래서 실제 실행을 짧은 것부터 하나씩, 각각 새 프로세스에서 빈 데이터베이스로 실행했습니다."
           ])
         else
           verdict(kind, property, status, trace: trace, location: location)
@@ -854,7 +1063,7 @@ module Proven
               else
                 "한 번도 실행되지 않은 행동: #{action.name} (탐색이 거기까지 가지 못했습니다)."
               end
-          elsif stats.changed.zero? && stats.assertions.zero?
+          elsif stats.changed.zero? && stats.assertions.zero? && @closed
             notes << "한 번도 상태를 바꾸지 못한 행동: #{action.name} (#{stats.runs}번 실행, 단언 없음). 의도한 것인지 확인하세요."
           end
         end

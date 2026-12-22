@@ -255,7 +255,7 @@ class Verification
         check("#{trap[:name]}: 실제 앱에서(Proven 없이) 숨은 상태가 #{expected ? "샌다" : "새지 않는다"}", leaks == expected, leaks.inspect)
         return unless leaks == expected
 
-        trap = trap.merge(trap.fetch(:sound), proved_ok: true, says: nil) unless leaks
+        trap = trap.merge(trap.fetch(:sound), proved_ok: true, says: nil, reenact: nil) unless leaks
       end
 
       paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
@@ -266,7 +266,15 @@ class Verification
         problems << "증명됨이 나왔다(#{proved.map { |verdict| verdict["description"] }.join(", ")})" unless proved.empty?
         problems << "보고서가 없다" unless report
       end
-      told = trap[:hidden] ? (trap[:proved_ok] ? ": 새지 않으므로 증명한다" : ": 증명됐다고 하지 않는다") : ""
+      if trap[:reenact] && find_verdict(report, trap[:refutes])&.dig("trace", "reproduced") != true
+        problems << "#{trap[:refutes]}의 반례가 처음부터 다시 실행해 재현된 것이 아니다"
+      end
+      told =
+        if !trap[:hidden] then ""
+        elsif trap[:proved_ok] then ": 새지 않으므로 증명한다"
+        elsif trap[:reenact] then ": 증명됐다고 하지 않고, 실제로 깨지는 실행을 찾아낸다"
+        else ": 증명됐다고도 반례라고도 하지 않는다"
+        end
       check("#{trap[:name]}#{told}", problems.empty?, "#{problems.join("; ")}\n#{out}")
       return unless problems.empty? && trap[:reenact]
 

@@ -194,7 +194,46 @@ module Proven
       end
     end
 
+    # Where +actual+ is not +expected+, in a few words for a person: the first few
+    # rows that are not the same in both. (For saying what a step did differently
+    # the second time it was run.)
+    def difference(expected, actual)
+      places = []
+      @stores.each_with_index do |store, index|
+        one = expected.images[index]
+        other = actual.images[index]
+        store.tables.each do |table|
+          next if one.parts[table.name] == other.parts[table.name]
+
+          old_rows = one.tables[table.name].to_h { |row| [row[0], row] }
+          new_rows = other.tables[table.name].to_h { |row| [row[0], row] }
+          (old_rows.keys | new_rows.keys).sort.each do |id|
+            old_row = old_rows[id]
+            new_row = new_rows[id]
+            if old_row.nil? then places << "#{table.name}##{id} 행이 이번에만 있음"
+            elsif new_row.nil? then places << "#{table.name}##{id} 행이 이번에는 없음"
+            else
+              table.columns.each_with_index do |column, position|
+                from = old_row[position + 1]
+                to = new_row[position + 1]
+                places << "#{table.name}##{id}의 #{column}(#{brief(from)} / #{brief(to)})" unless same?(from, to)
+              end
+            end
+            return places.first(3) if places.size >= 3
+          end
+        end
+        places << "#{store.name}의 다음 id" unless one.sequences == other.sequences || places.any?
+        places << "#{store.name}의 #{HEADER.join(", ")}" unless one.header == other.header
+      end
+      places.first(3)
+    end
+
     private
+      def brief(value)
+        text = value.inspect
+        text.size > 40 ? "#{text[0, 37]}..." : text
+      end
+
       def repeated(rows, position)
         seen = {}
         rows.each do |row|

@@ -146,7 +146,7 @@ module Proven
 
     # +unseen+: what the app did that Proven cannot follow, with what shows it
     # ({ database_clock: ["SELECT ..."], ... }).
-    attr_reader :proof, :clock, :unexplorable_jobs, :unseen, :busy_since, :busy_with
+    attr_reader :proof, :clock, :unexplorable_jobs, :unseen, :busy_since, :busy_with, :cache_users
 
     def initialize(proof, database:, clock:)
       @proof = proof
@@ -165,6 +165,7 @@ module Proven
       @meanings = {}
       @unexplorable_jobs = Hash.new(0)
       @unseen = {}
+      @cache_users = []
       @failures = [Minitest::Assertion]
       @failures << RSpec::Expectations::ExpectationNotMetError if defined?(RSpec::Expectations::ExpectationNotMetError)
     end
@@ -239,9 +240,12 @@ module Proven
     # that a job whose effect depends on its id shows up as unrepeatable.
     def perform(step, fresh_job_id: false)
       before = @database.snapshot
+      @performing = step
       outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
       note_ties(before)
       outcome
+    ensure
+      @performing = nil
     end
 
     # Evaluates a check block (always / sometimes / bound). The block may only look:
@@ -367,7 +371,11 @@ module Proven
         next if name.start_with?("cache_read.") && !payload[:hit]
         next if name.start_with?("cache_read_multi.") && Array(payload[:hits]).empty?
 
-        @unseen[:cache] ||= [store, payload[:key].to_s]
+        # A memory store dies with its process. Any other store keeps what one
+        # process wrote for the next one to read.
+        kind = store.end_with?("::MemoryStore") ? :cache : :lasting_cache
+        @unseen[kind] ||= [store, payload[:key].to_s]
+        @cache_users << @performing.key if @performing && @cache_users.size < 64 && !@cache_users.include?(@performing.key)
       end
       remember_default_queue
       # See look: a write that Rails refuses inside a check block is noticed at the
