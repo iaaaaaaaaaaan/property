@@ -97,11 +97,11 @@ module Proven
         raise error, payload[2]
       when :crashed
         frames = Array(payload[3]).map { |frame| "\n    #{frame}" }.join
-        raise EngineError, "#{what} 중에 실패했습니다. 판정은 없습니다.\n  #{payload[1]}: #{payload[2]}#{frames}"
+        raise EngineError, "'#{what}' 단계에서 실패했습니다. 판정은 없습니다.\n  #{payload[1]}: #{payload[2]}#{frames}"
       else
         how = status.signaled? ? "신호 #{status.termsig}" : "종료 상태 #{status.exitstatus}"
         raise EngineError,
-          "#{what}을(를) 맡은 프로세스가 결과를 돌려주지 않고 끝났습니다(#{how}). " \
+          "'#{what}' 단계를 맡은 프로세스가 결과를 돌려주지 않고 끝났습니다(#{how}). " \
           "앱이나 증명의 코드가 프로세스를 끝냈을 수 있습니다(exit!, 메모리 부족 등). 판정은 없습니다."
       end
     end

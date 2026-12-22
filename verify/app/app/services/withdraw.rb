@@ -1,4 +1,5 @@
-# Takes money out of an account and writes exactly one audit event for it.
+# Takes money out of an account, writes exactly one audit event for it,
+# and lets the owner know by mail.
 class Withdraw
   class Rejected < StandardError; end
 
@@ -11,5 +12,6 @@ class Withdraw
       account.update!(balance: account.balance - amount)
     end
     AuditEvent.create!(kind: "withdraw", account_id: account.id, amount: amount)
+    AccountMailer.withdrawal(account, amount).deliver_later
   end
 end

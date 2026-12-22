@@ -90,6 +90,7 @@ module Proven
     include ActiveSupport::Testing::ErrorReporterAssertions
     include ActiveSupport::Testing::FileFixtures
     include ActiveSupport::Testing::ConstantStubbing
+    include ActiveSupport::Testing::Deprecation
     include ActiveRecord::Assertions::QueryAssertions
     include ActionDispatch::Integration::Runner
     include ActionDispatch::TestProcess::FixtureFile
@@ -201,7 +202,7 @@ module Proven
 
       # What to call this proof in a report.
       def label
-        name || "이름 없는 증명(#{File.basename(source_file.to_s)}:#{source_line})"
+        name || "이름 없는 증명(#{File.basename(source_file.to_s)}:#{source_line}#{", #{@ordinal}번째" if @ordinal.to_i > 1})"
       end
 
       # Words a test would use here. Ignoring them silently would leave a proof that
@@ -235,6 +236,10 @@ module Proven
         frame ||= frames.find { |candidate| candidate.absolute_path && !candidate.absolute_path.start_with?(LIBRARY) }
         subclass.instance_variable_set(:@source_file, loading || frame&.absolute_path)
         subclass.instance_variable_set(:@source_line, frame&.lineno)
+        # Proofs built in a loop are born on the same line. They are told apart by
+        # the order in which they were made, which is the same every time the file is read.
+        places = (Proof.instance_variable_get(:@places) || Proof.instance_variable_set(:@places, Hash.new(0)))
+        subclass.instance_variable_set(:@ordinal, places[[loading || frame&.absolute_path, frame&.lineno]] += 1)
       end
 
       private

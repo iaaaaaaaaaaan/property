@@ -26,11 +26,44 @@ BASELINE = {
     "행동 read 안의 단언은 언제나 통과한다" => "proved",
     "행동 list 안의 단언은 언제나 통과한다" => "proved",
     "행동 set_confidential 안의 단언은 언제나 통과한다" => "proved"
+  },
+  "WithdrawProof" => {
+    "잔액은 음수가 되지 않는다" => "proved",
+    "빠져나간 돈은 빠짐없이 감사 기록에 남는다" => "proved",
+    "잔액이 0이 된다" => "proved",
+    "행동 withdraw 안의 단언은 언제나 통과한다" => "proved"
+  },
+  "CouponProof" => {
+    "쿠폰은 한도보다 많이 쓰이지 않는다" => "proved_within_bounds",
+    "쿠폰이 한도까지 쓰인다" => "proved",
+    "지웠던 쿠폰이 한도까지 쓰인 채로 남는다" => "proved",
+    "행동 redeem 안의 단언은 언제나 통과한다" => "proved_within_bounds"
+  },
+  "SessionProof" => {
+    "로그인한 사람만 문서 목록을 받는다" => "proved",
+    "낯선 사람이 로그인해 있다" => "proved",
+    "행동 log_in 안의 단언은 언제나 통과한다" => "proved",
+    "행동 log_out 안의 단언은 언제나 통과한다" => "proved",
+    "행동 read 안의 단언은 언제나 통과한다" => "proved"
+  },
+  "FulfillmentProof" => {
+    "기다리는 결제 주문보다 나중에 들어온 주문이 먼저 배송되는 일은 없다" => "proved_within_bounds",
+    "두 주문이 모두 배송된다" => "proved",
+    "행동 ship_oldest 안의 단언은 언제나 통과한다" => "proved_within_bounds",
+    "행동 cancel_latest 안의 단언은 언제나 통과한다" => "proved_within_bounds"
   }
 }.freeze
 
+SHOW_WITHOUT_CHECK = [
+  %(    # 404 rather than 403, so that a stranger cannot tell which ids exist.\n    return head :not_found unless document.visible_to?(current_user)\n),
+  ""
+].freeze
+
 # 일부러 심는 버그. 앱의 복사본에서 change의 앞쪽 글자를 뒤쪽으로 바꾼 뒤(정확히 한 군데여야 한다)
 # 해당 증명을 돌리면, refutes에 적힌 성질이 재현된 반례와 함께 깨져야 한다.
+# 그 반례는 Proven을 쓰지 않는 스크립트(verify/reenact)로 같은 앱에서 재현되어야 하고,
+# 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않아야 한다.
+#   recipe: 반례의 걸음에 꼭 들어 있어야 하는 것(:job 은 '큐 작업이 나중에 실행되는 걸음')
 PLANTED = [
   {
     name: "자기 자신에게 이체하면 돈이 생김",
@@ -88,7 +121,7 @@ PLANTED = [
     change: [%(      next unless order.paid? || order.shipped?\n), ""],
     proof: "order_proof.rb", reenact: "order.rb",
     refutes: "취소된 주문에는 적립 기록이 없다",
-    needs_job_step: true
+    recipe: [:job]
   },
   {
     name: "취소해도 적립한 포인트를 회수하지 않음",
@@ -96,15 +129,12 @@ PLANTED = [
     change: [%(      user.decrement!(:points, quantity) if points_awarded_at\n), ""],
     proof: "order_proof.rb", reenact: "order.rb",
     refutes: "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다",
-    needs_job_step: true
+    recipe: [:job]
   },
   {
     name: "문서 보기에서 권한 검사를 빠뜨림",
     file: "app/controllers/documents_controller.rb",
-    change: [
-      %(    # 404 rather than 403, so that a stranger cannot tell which ids exist.\n    return head :not_found unless document.visible_to?(current_user)\n),
-      ""
-    ],
+    change: SHOW_WITHOUT_CHECK,
     proof: "document_access_proof.rb", reenact: "document_access.rb",
     refutes: "행동 read 안의 단언은 언제나 통과한다"
   },
@@ -121,79 +151,229 @@ PLANTED = [
     change: [%(    return head :forbidden unless document.editable_by?(current_user)\n), ""],
     proof: "document_access_proof.rb", reenact: "document_access.rb",
     refutes: "행동 set_confidential 안의 단언은 언제나 통과한다"
+  },
+  # 아래 둘은 로그인(쿠키)이 걸음에서 걸음으로 이어져야만 드러난다.
+  {
+    name: "문서 보기에서 권한 검사를 빠뜨림(로그인과 읽기가 다른 걸음)",
+    file: "app/controllers/documents_controller.rb",
+    change: SHOW_WITHOUT_CHECK,
+    proof: "session_proof.rb", reenact: "session.rb",
+    refutes: "행동 read 안의 단언은 언제나 통과한다",
+    recipe: %w[log_in read]
+  },
+  {
+    name: "로그아웃해도 세션이 남음",
+    file: "app/controllers/sessions_controller.rb",
+    change: [%(  def destroy\n    reset_session\n), %(  def destroy\n)],
+    proof: "session_proof.rb", reenact: "session.rb",
+    refutes: "로그인한 사람만 문서 목록을 받는다",
+    recipe: %w[log_in log_out]
+  },
+  {
+    name: "출금에서 잔액 검사를 빠뜨림",
+    file: "app/services/withdraw.rb",
+    change: [%(      raise Rejected, "insufficient funds" if account.balance < amount\n), ""],
+    proof: "withdraw_proof.rb", reenact: "withdraw.rb",
+    refutes: "행동 withdraw 안의 단언은 언제나 통과한다"
+  },
+  # 감사 기록은 다른 데이터베이스에 있다.
+  {
+    name: "출금의 감사 기록을 빠뜨림",
+    file: "app/services/withdraw.rb",
+    change: [%(    AuditEvent.create!(kind: "withdraw", account_id: account.id, amount: amount)\n), ""],
+    proof: "withdraw_proof.rb", reenact: "withdraw.rb",
+    refutes: "빠져나간 돈은 빠짐없이 감사 기록에 남는다"
+  },
+  # 메일은 상태가 아니다. 메일을 보내는 행동 안의 단언으로 잡는다.
+  {
+    name: "출금 알림 메일이 두 번 나감",
+    file: "app/services/withdraw.rb",
+    change: [
+      %(    AccountMailer.withdrawal(account, amount).deliver_later\n),
+      %(    AccountMailer.withdrawal(account, amount).deliver_later\n    AccountMailer.withdrawal(account, amount).deliver_later\n)
+    ],
+    proof: "withdraw_proof.rb", reenact: "withdraw.rb",
+    refutes: "행동 withdraw 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "쿠폰 한도 검사를 빠뜨림",
+    file: "app/models/coupon.rb",
+    change: [%(      raise NotRedeemable, "used up" if coupon.uses >= coupon.max_uses\n), ""],
+    proof: "coupon_proof.rb", reenact: "coupon.rb",
+    refutes: "행동 redeem 안의 단언은 언제나 통과한다"
+  },
+  # 시계가 흘러야(travel) 드러난다.
+  {
+    name: "기한이 지난 쿠폰을 받아 줌",
+    file: "app/models/coupon.rb",
+    change: [%(      raise NotRedeemable, "expired" if coupon.expires_at <= Time.current\n), ""],
+    proof: "coupon_proof.rb", reenact: "coupon.rb",
+    refutes: "행동 redeem 안의 단언은 언제나 통과한다",
+    recipe: %w[next_day redeem]
+  },
+  # default_scope 에 가려진 행.
+  {
+    name: "지운 쿠폰을 받아 줌",
+    file: "app/models/coupon.rb",
+    change: ["coupon = lock.find_by(code: code)", "coupon = unscoped.lock.find_by(code: code)"],
+    proof: "coupon_proof.rb", reenact: "coupon.rb",
+    refutes: "행동 redeem 안의 단언은 언제나 통과한다",
+    recipe: %w[soft_delete redeem]
+  },
+  # 아래 둘은 만든 시각으로 줄을 세운다. 주문마다 시계를 보내는 증명이라야 드러난다.
+  {
+    name: "배송 순서가 거꾸로(가장 최근 주문이 먼저 나감)",
+    file: "app/models/order.rb",
+    change: ["paid.order(:created_at).first&.ship!", "paid.order(created_at: :desc).first&.ship!"],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 ship_oldest 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "가장 오래된 주문을 취소함",
+    file: "app/models/order.rb",
+    change: [".order(created_at: :desc).first&.cancel!", ".order(:created_at).first&.cancel!"],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 cancel_latest 안의 단언은 언제나 통과한다"
   }
 ].freeze
 
 # 설정이 다른 앱. 복사본의 설정을 바꾼 뒤에도 같은 판정이 나오고, 심은 버그도 그대로 잡아야 한다.
+VARIANT_PROOFS = %w[DocumentAccessProof SessionProof WithdrawProof CouponProof].freeze
+VARIANT_BUGS = [
+  "문서 보기에서 권한 검사를 빠뜨림(로그인과 읽기가 다른 걸음)",
+  "출금 알림 메일이 두 번 나감",
+  "취소된 주문에도 포인트를 적립함(작업이 주문 상태를 다시 확인하지 않음)",
+  "기한이 지난 쿠폰을 받아 줌"
+].freeze
 VARIANTS = [
   {
     name: "테스트를 실행기로 감싸지 않는 앱(executor_around_test_case = false)",
     file: "config/environments/test.rb",
     change: ["Rails.application.configure do\n", "Rails.application.configure do\n  config.active_support.executor_around_test_case = false\n"],
-    proofs: %w[DocumentAccessProof OrderProof],
-    planted: ["문서 보기에서 권한 검사를 빠뜨림", "취소를 두 번 하면 재고가 두 번 돌아옴"]
+    proofs: VARIANT_PROOFS, planted: VARIANT_BUGS
+  },
+  {
+    name: "CI처럼 모든 코드를 미리 읽어 두는 앱(CI=1, eager_load)",
+    env: { "CI" => "1" },
+    proofs: VARIANT_PROOFS, planted: VARIANT_BUGS
   }
 ].freeze
 
-# 정직함 시나리오. 올바른 앱을 상대로 일부러 곤란한 증명을 돌린다.
-# 핵심은 "증명됨"이 나오면 안 되는 곳에서 나오지 않는 것.
-SCENARIOS = [
+ADMIN_CHECK = "current_user&.admin?"
+MEMO = [
   {
-    file: "endless_proof.rb", exit: 2,
-    why: "끝없이 늘어나는 세계는 한도에서 멈추고 모름이라고 한다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "한도에 닿았습니다"
+    file: "app/models/user.rb",
+    change: [
+      %(  validates :name, presence: true, uniqueness: true\n),
+      %(  validates :name, presence: true, uniqueness: true\n\n  def self.admin_ids\n    @admin_ids ||= where(admin: true).ids\n  end\n)
+    ]
   },
+  { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, "current_user && User.admin_ids.include?(current_user.id)"] }
+].freeze
+CURRENT_MEMO = [
   {
-    file: "hidden_state_proof.rb", exit: 2,
-    why: "DB 밖에 숨은 상태에 따라 결과가 달라지면, 닫혀도 증명됐다고 하지 않는다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    file: "app/models/current.rb",
+    change: [%(  attribute :user\n), %(  attribute :user\n\n  def admin?\n    @admin ||= user&.admin?\n  end\n)]
+  },
+  { file: "app/controllers/application_controller.rb", change: [ADMIN_CHECK, "Current.admin?"] }
+].freeze
+WITHOUT_EXECUTOR = VARIANTS.first.slice(:file, :change).freeze
+
+# 함정: 데이터베이스에도 증명의 변수에도 없는 상태가 결과를 바꾸는 앱, 또는 그런 상태가 이어져야만 버그가 보이는 앱.
+# 앱의 복사본에 changes(와 add 의 새 파일)를 넣고 verify/traps 의 증명을 돌린다.
+# proved_ok 가 아닌 함정에서는 언제나-성질과 행동 안의 단언이 하나라도 "증명됨"으로 나오면 실패다.
+TRAPS = [
+  {
+    name: "클래스 수준 메모이제이션(관리자 목록)",
+    changes: MEMO, proofs: ["memo_proof.rb"], exit: 2,
+    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
     says: "다시 실행했더니 결과가 달랐습니다"
   },
   {
-    file: "random_proof.rb", exit: 2,
-    why: "무작위 값에 기대는 행동은 모름이라고 한다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" }
+    name: "같은 앱, 관리자가 바뀌지 않는 두 세계: 앞 파일의 증명이 남긴 메모가 뒤 파일의 증명으로 넘어가지 않는다",
+    changes: MEMO, proofs: ["contamination"], exit: 0, proved_ok: true,
+    tally: { "proved" => 2 }
   },
   {
-    file: "random_setup_proof.rb", exit: 2,
-    why: "실행할 때마다 달라지는 setup은 모름이라고 한다",
-    verdicts: { "사용자가 있다" => "unknown" },
-    says: "setup이 실행할 때마다 다른 상태"
+    name: "메모리 캐시(Rails.cache)",
+    changes: [
+      {
+        file: "app/controllers/application_controller.rb",
+        change: [ADMIN_CHECK, %(current_user && Rails.cache.fetch("admin_ids", expires_in: 5.minutes) { User.where(admin: true).ids }.include?(current_user.id))]
+      },
+      { file: "config/environments/test.rb", change: ["config.cache_store = :null_store", "config.cache_store = :memory_store"] }
+    ],
+    proofs: ["cache_proof.rb"], exit: 2,
+    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
+    says: "캐시"
   },
   {
-    file: "raising_action_proof.rb", exit: 2,
-    why: "행동이 예상 못 한 예외로 끝나면 증명됐다고 하지 않는다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "예외로 끝난 행동"
+    name: "Current 에 남는 메모이제이션",
+    changes: CURRENT_MEMO, proofs: ["current_memo_proof.rb"], exit: 2,
+    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
+    says: "재현되지 않았습니다"
   },
   {
-    file: "writing_check_proof.rb", exit: 2,
-    why: "확인 블록이 DB에 쓰려 하면 막고 모름이라고 한다",
-    verdicts: { "계좌가 있다" => "unknown" },
-    says: "읽기만 해야"
+    name: "Current 에 남는 메모이제이션, 테스트를 실행기로 감싸지 않는 앱",
+    changes: CURRENT_MEMO + [WITHOUT_EXECUTOR], proofs: ["current_memo_proof.rb"], exit: 2,
+    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "unknown" },
+    says: "재현되지 않았습니다"
   },
   {
-    file: "broken_check_proof.rb", exit: 2,
-    why: "확인 블록이 예외를 내면 참도 거짓도 아닌 모름이다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "확인 블록이 예외로 끝났습니다"
+    name: "데이터베이스가 채우는 시각(DEFAULT CURRENT_TIMESTAMP)",
+    add: { "app/models/event.rb" => "# An audit trail row. The database stamps it.\nclass Event < ApplicationRecord\nend\n" },
+    changes: [
+      {
+        file: "db/schema.rb",
+        change: [
+          %(  create_table "orders", force: :cascade do |t|\n),
+          %(  create_table "events", force: :cascade do |t|\n    t.string "name", null: false\n) +
+            %(    t.datetime "logged_at", default: -> { "CURRENT_TIMESTAMP" }, null: false\n  end\n\n) +
+            %(  create_table "orders", force: :cascade do |t|\n)
+        ]
+      }
+    ],
+    prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["dbclock_proof.rb"], exit: 2,
+    verdicts: { "기록된 시각이 지금보다 나중일 수는 없다" => "unknown" },
+    says: "데이터베이스에게 지금 시각을 물었습니다"
   },
   {
-    file: "empty_world_proof.rb", exit: 2,
-    why: "범위가 시작 상태부터 배제하면(확인할 세계가 없으면) 증명됐다고 하지 않는다",
-    verdicts: { "아무 계좌도 없다" => "unknown" },
-    says: "확인할 세계가 없습니다"
+    name: "큐 어댑터가 test 가 아닌 앱(inline): 작업이 그 자리에서 실행된다",
+    changes: [
+      {
+        file: "config/environments/test.rb",
+        change: ["Rails.application.configure do\n", "Rails.application.configure do\n  config.active_job.queue_adapter = :inline\n"]
+      }
+    ],
+    proofs: ["test/proofs/order_proof.rb"], exit: 2,
+    says: "InlineAdapter"
   },
   {
-    file: "impossible_proof.rb", exit: 1,
-    why: "일어날 수 있다고 적었지만 닫힌 세계 어디에서도 일어나지 않으면 거짓이라고 한다",
-    verdicts: { "잔액이 100이 된다" => "refuted", "잔액은 음수가 되지 않는다" => "proved" }
+    name: "setup 에서 로그인해 둔 브라우저: 권한 검사가 빠진 앱의 버그가 행동에서 보인다",
+    changes: [{ file: "app/controllers/documents_controller.rb", change: SHOW_WITHOUT_CHECK }],
+    proofs: ["login_in_setup_proof.rb"], exit: 1, proved_ok: true,
+    verdicts: { "행동 read 안의 단언은 언제나 통과한다" => "refuted" },
+    reenact: "login_in_setup.rb", refutes: "행동 read 안의 단언은 언제나 통과한다"
+  }
+].freeze
+
+# 정직함 시나리오. 올바른 앱을 상대로 일부러 곤란한 증명(verify/scenarios)을 돌린다.
+# 핵심은 "증명됨"이 나오면 안 되는 곳에서 나오지 않는 것, 그리고 어떤 경우에도 테스트 DB가 그대로인 것.
+#   exit: 종료 코드  verdicts: 성질 → 판정  tally: 판정별 개수  says: 보고서에 들어 있어야 하는 말
+#   states: 탐색한 상태 수  options: proven 에 줄 옵션  env: 환경 변수
+unknown = ->(*descriptions) { descriptions.to_h { |description| [description, "unknown"] } }
+SCENARIOS = [
+  # ---- 끝까지 보지 못한 세계 ------------------------------------------------------------
+  {
+    file: "endless_proof.rb", exit: 2,
+    why: "끝없이 늘어나는 세계는 한도에서 멈추고 모름이라고 한다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "한도에 닿았습니다"
   },
   {
     file: "deep_bug_proof.rb", exit: 2, options: ["--max-states", "4"],
     why: "한도보다 깊은 곳의 버그: 거기까지 못 갔으면 증명됨이 아니라 모름이다",
-    verdicts: { "카운터는 6보다 작다" => "unknown" }
+    verdicts: unknown.("카운터는 6보다 작다")
   },
   {
     file: "deep_bug_proof.rb", exit: 1,
@@ -201,11 +381,364 @@ SCENARIOS = [
     verdicts: { "카운터는 6보다 작다" => "refuted" }
   },
   {
-    file: "vanishing_proof.rb", exit: 2,
-    why: "탐색 중에만 나타나고 처음부터 다시 실행하면 사라지는 것은 반례로 보고하지 않는다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "재현되지 않았습니다"
+    file: "depth_message_proof.rb", exit: 2,
+    why: "한도에 닿았을 때 '몇 걸음까지 봤는지'는 범위 안의 실행에 대해서만 말한다",
+    verdicts: unknown.("잔액은 100 미만이다", "잔액이 40이 된다"), says: "범위 안의 8걸음 이하"
   },
+  {
+    file: "loop_proof.rb", exit: 2,
+    why: "끝나지 않는 블록은 시간 한도에서 끊고 모름이라고 한다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "끝나지 않아 중단했습니다"
+  },
+  {
+    file: "audit_time_proof.rb", exit: 2,
+    why: "세계가 닫혔어도 재확인을 시간 안에 끝내지 못하면 증명됐다고 하지 않는다",
+    verdicts: unknown.("계좌가 있다"), says: "재확인"
+  },
+  {
+    file: "empty_world_proof.rb", exit: 2,
+    why: "범위가 시작 상태부터 배제하면(확인할 세계가 없으면) 증명됐다고 하지 않는다",
+    verdicts: unknown.("아무 계좌도 없다"), says: "확인할 세계가 없습니다"
+  },
+  {
+    file: "still_world_proof.rb", exit: 0,
+    why: "아무것도 움직이지 않는 세계에서는 증명됨이 시작 상태 하나에 대한 말임을 알린다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "proved" }, says: "한 발짝도 움직이지 않았습니다"
+  },
+  {
+    file: "impossible_proof.rb", exit: 1,
+    why: "일어날 수 있다고 적었지만 닫힌 세계 어디에서도 일어나지 않으면 거짓이라고 한다",
+    verdicts: { "잔액이 100이 된다" => "refuted", "잔액은 음수가 되지 않는다" => "proved" }
+  },
+  {
+    file: "no_property_proof.rb", exit: 2,
+    why: "확인할 성질이 하나도 없는 증명은 통과로 치지 않는다",
+    tally: {}, says: "확인할 성질이 하나도 없습니다"
+  },
+
+  # ---- 데이터베이스 밖에 숨은 상태, 실행할 때마다 달라지는 것 ---------------------------------
+  {
+    file: "hidden_state_proof.rb", exit: 2,
+    why: "DB 밖에 숨은 상태에 따라 결과가 달라지면, 닫혀도 증명됐다고 하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "다시 실행했더니 결과가 달랐습니다"
+  },
+  {
+    file: "mismatch_proof.rb", exit: 2,
+    why: "전역 변수에 따라 결과가 달라지는 행동은 재확인에서 드러난다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "다시 실행했더니 결과가 달랐습니다"
+  },
+  {
+    file: "vanishing_proof.rb", exit: 2,
+    why: "탐색하는 프로세스에 쌓인 것 때문에만 나타나고 새 프로세스에서 다시 실행하면 사라지는 것은 반례로 보고하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "재현되지 않았습니다"
+  },
+  {
+    file: "global_setup_proof.rb", exit: 2,
+    why: "setup이 프로세스에 남기는 설정(전역 변수)에 기대는 세계는 새 프로세스의 재확인에서 드러난다",
+    verdicts: unknown.("잔액은 2 이하다"), says: "다시 실행했더니 결과가 달랐습니다"
+  },
+  {
+    file: "global_toplevel_proof.rb", exit: 0,
+    why: "같은 설정을 증명 파일의 맨 위에서 정하면(모든 프로세스에 똑같이 있으므로) 증명된다",
+    verdicts: { "잔액은 2 이하다" => "proved", "잔액이 2가 된다" => "proved" }
+  },
+  {
+    file: "random_proof.rb", exit: 2,
+    why: "무작위 값에 기대는 행동은 모름이라고 한다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다")
+  },
+  {
+    file: "random_setup_proof.rb", exit: 2,
+    why: "실행할 때마다 달라지는 setup은 모름이라고 한다",
+    verdicts: unknown.("사용자가 있다"), says: "setup이 실행할 때마다 다른 상태"
+  },
+  {
+    file: "random_check_proof.rb", exit: 2,
+    why: "실행할 때마다 답이 달라지는 확인 블록은 재확인에서 드러난다",
+    verdicts: unknown.("늘 참은 아닌 것"), says: "답이 달랐습니다"
+  },
+  {
+    file: "flaky_bound_proof.rb", exit: 2,
+    why: "답이 실행할 때마다 달라지는 범위 블록으로는 아무것도 증명하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "답이 달랐습니다"
+  },
+  {
+    file: "time_ties_proof.rb", exit: 2,
+    why: "멈춘 시계 때문에 같아진 시각으로 앱이 줄을 세우면, 그 세계의 결과는 증명도 반례도 아니다",
+    tally: { "unknown" => 3 }, says: "값이 같은 행이 여럿"
+  },
+  {
+    file: "sql_clock_proof.rb", exit: 2,
+    why: "SQL이 CURRENT_TIMESTAMP를 쓰면(멈춘 시계를 따르지 않으므로) 모름이라고 한다",
+    tally: { "unknown" => 2 }, says: "데이터베이스에게 지금 시각을 물었습니다"
+  },
+  {
+    file: "insert_all_proof.rb", exit: 2,
+    why: "insert_all이 DB의 시계로 시각을 채우면 모름이라고 한다",
+    verdicts: unknown.("사용자는 세 명을 넘지 않는다"), says: "데이터베이스에게 지금 시각을 물었습니다"
+  },
+  {
+    file: "mail_in_check_proof.rb", exit: 2,
+    why: "보낸 메일은 상태가 아니다: 확인 블록이 메일 목록을 읽으면(언제나 비어 있어 공허하게 참이 되므로) 모름이라고 한다",
+    verdicts: unknown.("알림 메일은 출금 횟수보다 많지 않다"), says: "보낸 메일"
+  },
+  {
+    file: "mail_action_proof.rb", exit: 0,
+    why: "메일은 보내는 행동 안에서 Rails의 메일 도우미(assert_emails)로 확인한다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "proved", "행동 withdraw 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
+    file: "current_setup_proof.rb", exit: 2,
+    why: "setup이 Current에 넣어 둔 값은 행동에서 보이지 않는다: 말없이 넘어가지 않고 알린다",
+    tally: {}, says: "Current.user"
+  },
+
+  # ---- 걸음에서 걸음으로 이어지는 것 -------------------------------------------------------
+  {
+    file: "ivar_carry_proof.rb", exit: 0,
+    why: "행동이 바꾼 인스턴스 변수는 다음 블록으로 이어지고, 상태의 일부다",
+    verdicts: { "잔액은 입금한 횟수와 같다" => "proved_within_bounds", "세 번 입금한다" => "proved" }, says: "@deposits: 2 → 3"
+  },
+  {
+    file: "ivar_leak_proof.rb", exit: 0,
+    why: "인자 값을 고친 것과 저장하지 않은 레코드 변경은 다른 실행으로 새지 않는다",
+    tally: { "proved" => 4 }, states: 1
+  },
+  {
+    file: "ivar_in_check_proof.rb", exit: 2,
+    why: "확인 블록이 인스턴스 변수를 바꾸면 모름이라고 한다",
+    verdicts: unknown.("잔액은 양수다"), says: "인스턴스 변수 @seen"
+  },
+  {
+    file: "gone_record_proof.rb", exit: 0,
+    why: "변수가 가리키던 레코드가 지워지면 그 변수는 다음 블록에서 nil이다",
+    verdicts: { "토큰이 지워지면 변수도 비어 있다" => "proved", "토큰이 지워진다" => "proved" }
+  },
+  {
+    file: "reserved_ivar_proof.rb", exit: 2,
+    why: "Rails 테스트 도우미가 쓰는 이름(@request)의 변수는 말없이 잃어버리지 않는다",
+    verdicts: unknown.("주문은 pending이 아니다"), says: "@request"
+  },
+  {
+    file: "host_setup_proof.rb", exit: 0,
+    why: "setup에서 정한 브라우저 설정(host!, https!, 쿠키)은 행동과 확인으로 이어진다",
+    verdicts: { "요청은 admin.example.com 으로 간다" => "proved", "행동 probe 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
+    file: "zone_proof.rb", exit: 0,
+    why: "행동이 바꾼 시간대(Time.zone)는 다음 블록으로 이어진다",
+    verdicts: { "시간대는 UTC 아니면 서울이다" => "proved", "서울 시간대에서 기록한다" => "proved" }, says: "Seoul"
+  },
+
+  # ---- 행동이 끝까지 가지 못한 경우 --------------------------------------------------------
+  {
+    file: "raising_action_proof.rb", exit: 2,
+    why: "행동이 예상 못 한 예외로 끝나면 증명됐다고 하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "예외로 끝난 행동"
+  },
+  {
+    file: "aborted_proof.rb", exit: 1,
+    why: "행동 안의 단언이 실패하면 그 실행은 거기서 끊긴다: 반쯤 진행된 상태를 다른 성질의 반례로 삼지 않는다",
+    verdicts: { "행동 move_one 안의 단언은 언제나 통과한다" => "refuted", "돈은 보존된다" => "unknown" }
+  },
+  {
+    file: "aborted_raise_proof.rb", exit: 2,
+    why: "행동이 중간에 예외로 끝나면 반쯤 진행된 상태를 성질의 반례로 삼지 않고 모름이라고 한다",
+    verdicts: unknown.("돈은 보존된다"), says: "예외로 끝난 행동"
+  },
+  {
+    file: "keep_going_proof.rb", exit: 1,
+    why: "행동의 단언이 실패하면, 그 뒤에 이어졌을 일을 확인하지 못한 성질은 모름이다",
+    verdicts: { "행동 overdraw 안의 단언은 언제나 통과한다" => "refuted", "잔액은 음수가 되지 않는다" => "unknown" }
+  },
+  {
+    file: "keep_going_proof.rb", exit: 1, options: ["--keep-going"],
+    why: "--keep-going으로 세계가 닫혀도 마찬가지다: 단언 실패로 끊긴 실행이 있으면 증명됨이 아니다",
+    verdicts: { "행동 overdraw 안의 단언은 언제나 통과한다" => "refuted", "잔액은 음수가 되지 않는다" => "unknown" },
+    says: "단언이 실패한 실행은 거기서 끊기므로"
+  },
+  {
+    file: "keep_going_sometimes_proof.rb", exit: 1, options: ["--keep-going"],
+    why: "단언 실패로 끊긴 실행이 있으면 '일어날 수 없다'고도 말하지 않는다",
+    verdicts: { "행동 drain 안의 단언은 언제나 통과한다" => "refuted", "잔액이 0이 된다" => "unknown" }
+  },
+  {
+    file: "witness_problem_proof.rb", exit: 2,
+    why: "예외로 끝난 행동이 있으면 '일어날 수 있다'의 증거를 찾지 못해도 거짓이라고 하지 않는다",
+    verdicts: unknown.("잔액이 0으로 남는다")
+  },
+  {
+    file: "swallowed_assert_proof.rb", exit: 1, options: ["--keep-going"],
+    why: "앱이 삼킨 단언 실패(rescue Exception)와 다른 스레드에서 난 단언 실패도 놓치지 않는다",
+    verdicts: { "행동 rescued 안의 단언은 언제나 통과한다" => "refuted", "행동 threaded 안의 단언은 언제나 통과한다" => "refuted" }
+  },
+  {
+    file: "exit_action_proof.rb", exit: 2,
+    why: "행동이 exit을 불러도 실행이 끝나지 않고, 그 행동을 문제로 알린다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "SystemExit"
+  },
+  {
+    file: "exit_bang_proof.rb", exit: 3,
+    why: "행동이 프로세스를 그 자리에서 끝내면(exit!) 판정 없이 끝났다고 알린다",
+    says: "결과를 돌려주지 않고 끝났습니다"
+  },
+  {
+    file: "first_refuted_proof.rb", exit: 1,
+    why: "앞 증명에서 반례가 나와도 뒤 증명을 실행한다",
+    verdicts: { "사용자가 없다" => "refuted", "사용자가 있다" => "unknown" }
+  },
+  {
+    file: "notimpl_proof.rb", exit: 2,
+    why: "NotImplementedError(StandardError가 아닌 예외)로 끝난 행동도 문제로 알린다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "NotImplementedError"
+  },
+  {
+    file: "skip_proof.rb", exit: 2,
+    why: "행동 안의 skip은 반례도 통과도 아니다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "skip을 쓸 수 없습니다"
+  },
+  {
+    file: "bad_utf8_proof.rb", exit: 2,
+    why: "DB에 넣을 수 없는 바이트를 쓰려다 예외로 끝난 행동을 알린다",
+    verdicts: unknown.("본문이 바뀐다"), says: "예외로 끝난 행동"
+  },
+  {
+    file: "open_transaction_proof.rb", exit: 2,
+    why: "행동이 트랜잭션을 연 채로 끝나면 모름이라고 한다",
+    verdicts: unknown.("토큰은 하나다"), says: "트랜잭션을 연 채로"
+  },
+  {
+    file: "open_tx_proof.rb", exit: 2,
+    why: "첫 행동이 트랜잭션을 연 채로 끝나도 마찬가지다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "트랜잭션을 연 채로"
+  },
+  *%w[break return throw stack].map do |jump|
+    {
+      file: "jumps_proof.rb", exit: 2, env: { "JUMP" => jump },
+      why: "행동 블록이 #{jump}(으)로 빠져나가도 실행이 끝나지 않고 문제로 알린다",
+      verdicts: unknown.("계좌가 있다")
+    }
+  end,
+
+  # ---- 범위 -----------------------------------------------------------------------------
+  {
+    file: "cut_count_proof.rb", exit: 0,
+    why: "범위 밖으로 나간 실행이 몇 번인지 알린다",
+    verdicts: { "계좌가 있다" => "proved_within_bounds" }, says: "범위 밖으로 나간 실행 25번"
+  },
+  {
+    file: "cut_assert_proof.rb", exit: 1,
+    why: "범위 밖 상태로 끝나는 실행이어도, 행동 안의 단언 실패는 반례다",
+    verdicts: { "행동 sign_up 안의 단언은 언제나 통과한다" => "refuted" }
+  },
+  {
+    file: "cut_assertion_proof.rb", exit: 1,
+    why: "범위 안의 상태에서 시작해 범위 밖으로 나가는 실행의 단언 실패를 잡는다",
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "refuted" }
+  },
+  {
+    file: "cut_raise_proof.rb", exit: 2,
+    why: "범위 밖으로 나가는 실행이 예외로 끝나도 숨기지 않는다",
+    verdicts: unknown.("사용자가 있다"), says: "예외로 끝난 행동"
+  },
+  {
+    file: "bound_clock_proof.rb", exit: 2,
+    why: "범위 블록이 시계를 움직이면 그 범위로는 아무것도 증명하지 않는다",
+    verdicts: unknown.("오늘은 1월 1일이 아니다"), says: "시계를 움직였습니다"
+  },
+
+  # ---- 확인 블록 -------------------------------------------------------------------------
+  {
+    file: "writing_check_proof.rb", exit: 2,
+    why: "확인 블록이 DB에 쓰려 하면 막고 모름이라고 한다",
+    verdicts: unknown.("계좌가 있다"), says: "읽기만 해야"
+  },
+  {
+    file: "swallowed_write_proof.rb", exit: 2,
+    why: "확인 블록이 쓰기를 시도하고 그 예외를 삼켜도 드러난다",
+    tally: { "unknown" => 2 }, says: "데이터베이스에 쓰려고 했습니다"
+  },
+  {
+    file: "broken_check_proof.rb", exit: 2,
+    why: "확인 블록이 예외를 내면 참도 거짓도 아닌 모름이다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "확인 블록이 예외로 끝났습니다"
+  },
+  {
+    file: "nil_check_proof.rb", exit: 2,
+    why: "단언만 있고 참/거짓을 돌려주지 않는 확인 블록은 참으로 치지 않는다",
+    tally: { "unknown" => 2 }, says: "true나 false가 아닌 것(nil)"
+  },
+  {
+    file: "truthy_proof.rb", exit: 2,
+    why: "true/false가 아닌 값을 돌려주는 확인 블록은 참으로 치지 않는다",
+    tally: { "unknown" => 3 }, says: "true나 false가 아닌 것"
+  },
+  {
+    file: "skip_check_proof.rb", exit: 2,
+    why: "확인 블록의 skip은 통과가 아니다",
+    verdicts: unknown.("주문 수량은 1 이상이다"), says: "skip을 쓸 수 없습니다"
+  },
+  {
+    file: "job_in_check_proof.rb", exit: 2,
+    why: "확인 블록이 작업을 큐에 넣으면 모름이라고 한다",
+    verdicts: unknown.("사용자가 있다"), says: "작업을 큐에 넣었습니다"
+  },
+  {
+    file: "clock_in_check_proof.rb", exit: 2,
+    why: "확인 블록이 시계를 움직이면 모름이라고 한다",
+    verdicts: unknown.("사용자가 있다"), says: "시계를 움직였습니다"
+  },
+  {
+    file: "travel_check_proof.rb", exit: 1,
+    why: "확인 블록이 블록 없이 travel하면 그 확인만 모름이고, 다른 확인은 영향받지 않는다",
+    verdicts: { "한 달 뒤에도 계좌는 있다" => "unknown", "지금은 2월이다" => "refuted", "지금은 1월이다" => "proved" }
+  },
+  {
+    file: "travel_block_check_proof.rb", exit: 0,
+    why: "확인 블록 안에서 블록을 준 travel_to는(끝나면 시계가 돌아오므로) 쓸 수 있다",
+    verdicts: { "이틀 뒤에도 잔액의 합은 7이다" => "proved", "지금은 실행을 시작한 그 시각이다" => "proved" }
+  },
+  {
+    file: "travel_block_true_proof.rb", exit: 0,
+    why: "확인 블록의 값이 travel_to 블록의 값이어도 그대로 판정한다",
+    verdicts: { "1년 뒤에도 계좌는 있다" => "proved" }
+  },
+  *%w[check_return check_break].map do |jump|
+    {
+      file: "jumps_proof.rb", exit: 2, env: { "JUMP" => jump },
+      why: "확인 블록이 #{jump.delete_prefix("check_")}(으)로 빠져나가면 그 확인은 모름이다",
+      tally: { "unknown" => 1, "proved" => 1 }, says: "확인 블록이 예외로 끝났습니다"
+    }
+  end,
+
+  # ---- 시계 -----------------------------------------------------------------------------
+  {
+    file: "fractional_clock_proof.rb", exit: 0,
+    why: "1초보다 잘게 움직인 시계도 정확히 되돌린다",
+    verdicts: { "시계는 문서에 적힌 횟수만큼만 0.25초씩 흘렀다" => "proved", "0.75초가 흐른다" => "proved" }
+  },
+  {
+    file: "frozen_clock_proof.rb", exit: 0,
+    why: "시계는 멈춰 있어서, 시각을 기록하는 행동도 닫히고 증명된다",
+    verdicts: { "기록된 시각은 멈춘 시계의 시각이다" => "proved", "시각이 기록된다" => "proved" }
+  },
+  {
+    file: "travel_block_proof.rb", exit: 1,
+    why: "행동의 travel_to 블록 안에서 실패한 단언을 잡는다",
+    verdicts: { "행동 next_day 안의 단언은 언제나 통과한다" => "refuted" }
+  },
+  {
+    file: "travel_block_bound_proof.rb", exit: 1,
+    why: "행동이 travel_to/travel 블록 안에서 바꾼 것도 본다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "refuted" }
+  },
+  {
+    file: "wait_trace_proof.rb", exit: 1,
+    why: "시계만 흐른 걸음도 반례의 경로에 보인다",
+    verdicts: { "아직 1월이다" => "refuted" }, says: "시계가"
+  },
+
+  # ---- 큐 작업 ---------------------------------------------------------------------------
   {
     file: "jobs_proof.rb", exit: 0,
     why: "큐에 들어간 작업은 '나중에 언제든 실행되는 걸음'으로 탐색한다",
@@ -219,20 +752,17 @@ SCENARIOS = [
   {
     file: "job_inline_proof.rb", exit: 2,
     why: "test 어댑터가 아닌 큐로 간 작업은 탐색할 수 없으므로 모름이라고 한다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "InlineAdapter"
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "InlineAdapter"
   },
   {
     file: "job_raising_proof.rb", exit: 2,
     why: "작업이 예외로 끝나면(다시 시도될지 알 수 없으므로) 증명됐다고 하지 않는다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "예외로 끝난 작업"
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "예외로 끝난 작업"
   },
   {
     file: "job_id_proof.rb", exit: 2,
     why: "작업이 무작위 id를 DB에 남기면 모름이라고 한다",
-    verdicts: { "문서는 하나다" => "unknown" },
-    says: "다시 실행했더니 결과가 달랐습니다"
+    verdicts: unknown.("문서는 하나다"), says: "다시 실행했더니 결과가 달랐습니다"
   },
   {
     file: "job_scheduled_proof.rb", exit: 0,
@@ -240,32 +770,96 @@ SCENARIOS = [
     verdicts: { "예약한 작업은 예약 시각보다 먼저 실행되지 않는다" => "proved", "예약한 작업이 실행된다" => "proved" },
     says: "시계를 그 예약 시각으로 옮김"
   },
+
+  # ---- 상태를 정확히 구별하는가 -------------------------------------------------------------
   {
-    file: "job_in_check_proof.rb", exit: 2,
-    why: "확인 블록이 작업을 큐에 넣으면 모름이라고 한다",
-    verdicts: { "사용자가 있다" => "unknown" },
-    says: "확인 블록이 작업을 큐에 넣었습니다"
+    file: "blob_text_proof.rb", exit: 1,
+    why: "TEXT와 BLOB을 다른 값으로 본다: 저장 형식만 다른 상태에서 깨지는 성질을 잡는다",
+    verdicts: { "발급된 토큰은 언제나 자기 digest로 인증된다" => "refuted" }
   },
   {
-    file: "clock_in_check_proof.rb", exit: 2,
-    why: "확인 블록이 시계를 움직이면 모름이라고 한다",
-    verdicts: { "사용자가 있다" => "unknown" },
-    says: "확인 블록이 시계를 움직였습니다"
+    file: "blob_text_reordered_proof.rb", exit: 1,
+    why: "같은 세계에서 행동을 적은 순서만 바꿔도 같은 판정이 나온다",
+    verdicts: { "발급된 토큰은 언제나 자기 digest로 인증된다" => "refuted" }
   },
   {
-    file: "fractional_clock_proof.rb", exit: 0,
-    why: "1초보다 잘게 움직인 시계도 정확히 되돌린다",
-    verdicts: { "시계는 문서에 적힌 횟수만큼만 0.25초씩 흘렀다" => "proved", "0.75초가 흐른다" => "proved" }
+    file: "int_real_proof.rb", exit: 0,
+    why: "정수 1과 실수 1.0을 다른 상태로 본다(성질은 어느 쪽에서도 참이다)",
+    verdicts: { "토큰은 하나다" => "proved" }, states: 3
   },
   {
-    file: "frozen_clock_proof.rb", exit: 0,
-    why: "시계는 멈춰 있어서, 시각을 기록하는 행동도 닫히고 증명된다",
-    verdicts: { "기록된 시각은 멈춘 시계의 시각이다" => "proved", "시각이 기록된다" => "proved" }
+    file: "signed_zero_proof.rb", exit: 1,
+    why: "0.0과 -0.0을 다른 인자 값으로 본다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "refuted" }
   },
   {
-    file: "still_world_proof.rb", exit: 0,
-    why: "아무것도 움직이지 않는 세계에서는 증명됨이 시작 상태 하나에 대한 말임을 알린다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "proved" },
-    says: "한 발짝도 움직이지 않았습니다"
+    file: "user_version_proof.rb", exit: 1,
+    why: "PRAGMA user_version도 상태로 본다",
+    verdicts: { "user_version 은 1 을 넘지 않는다" => "refuted" }
+  },
+  {
+    file: "default_scope_proof.rb", exit: 0,
+    why: "default_scope가 있는 모델도 unscoped로 적은 인자 값을 그대로 쓴다",
+    verdicts: { "쿠폰은 하나다" => "proved" }, states: 2
+  },
+  {
+    file: "default_scope_proved_proof.rb", exit: 1,
+    why: "default_scope에 가려진 행에서 깨지는 성질을 잡는다",
+    verdicts: { "지워진 쿠폰의 코드는 바뀌지 않는다" => "refuted" }
+  },
+  {
+    file: "json_utf8_proof.rb", exit: 0,
+    why: "UTF-8이 아닌 글자가 DB에 있어도 보고서(JSON)를 만든다",
+    verdicts: { "본문이 바뀐다" => "proved" }
+  },
+  {
+    file: "runtime_table_proof.rb", exit: 2,
+    why: "실행 중에 표를 만드는 앱은 다루지 못한다고 말한다(그리고 그 표를 남기지 않는다)",
+    verdicts: unknown.("보관된 금액은 두 건을 넘지 않는다"), says: "스키마가 바뀌었습니다"
+  },
+  {
+    file: "runtime_table_no_id_proof.rb", exit: 2,
+    why: "실행 중에 만든 표에 id 열이 없어도 마찬가지다",
+    verdicts: unknown.("보관된 금액은 두 건을 넘지 않는다"), says: "스키마가 바뀌었습니다"
+  },
+
+  # ---- 증명 파일을 읽을 때 -----------------------------------------------------------------
+  {
+    file: "setup_fail_proof.rb", exit: 2,
+    why: "setup이 실패하면 모름이다",
+    verdicts: unknown.("사용자가 있다"), says: "setup이 실패했습니다"
+  },
+  {
+    file: "nil_domain_proof.rb", exit: 2,
+    why: "인자 값 블록이 nil을 돌려주면(변수 이름 오타) 빈 목록으로 치지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "블록이 nil을 돌려주었습니다"
+  },
+  { file: "syntax_proof.rb", exit: 3, why: "문법 오류가 있는 증명 파일을 건너뛰지 않고 알린다", says: "SyntaxError" },
+  { file: "load_proof.rb", exit: 3, why: "읽다가 실패한 증명 파일을 건너뛰지 않고 알린다", says: "증명 파일을 읽지 못했습니다" },
+  { file: "name_proof.rb", exit: 3, why: "오타 난 선언(allways)을 말없이 무시하지 않는다", says: "allways" },
+  { file: "definition_proof.rb", exit: 3, why: "끝이 없는 범위를 인자 값으로 받지 않는다", says: "끝이 없는 범위" },
+  { file: "def_setup_proof.rb", exit: 3, why: "실행되지 않을 def setup을 말없이 무시하지 않는다", says: "def setup은 실행되지 않습니다" },
+  { file: "clock_date_proof.rb", exit: 3, why: "clock에 날짜를 주면 추측하지 않고 거절한다", says: "clock에는 시각을 주세요" },
+  { file: "multi_drop", exit: 3, why: "증명이 없는 파일을 말없이 건너뛰지 않는다", says: "증명이 없습니다" },
+  { file: "multi_dup", exit: 3, why: "두 파일이 같은 이름의 증명 클래스를 열면 거절한다", says: "다른 파일" },
+  {
+    file: "multi_generated", exit: 1,
+    why: "반복문이나 도우미로 만든 이름 없는 증명도 빠짐없이 실행한다",
+    tally: { "proved" => 1, "refuted" => 3 }
+  },
+  {
+    file: "late_parent_proof.rb", exit: 1, options: ["--keep-going"],
+    why: "부모 증명에 나중에 더한 성질도 자식 증명에 들어간다",
+    tally: { "refuted" => 2, "proved" => 1 }
+  },
+  {
+    file: "test_helper_proof.rb", exit: 0,
+    why: "증명 파일이 test_helper를 불러와도(Minitest 자동 실행) 판정이 그대로다",
+    verdicts: { "사용자가 있다" => "proved" }
+  },
+  {
+    file: "helpers_proof.rb", exit: 0,
+    why: "Rails 통합 테스트에서 흔히 쓰는 도우미가 증명 블록 안에도 있다",
+    verdicts: { "행동 probe 안의 단언은 언제나 통과한다" => "proved" }
   }
 ].freeze

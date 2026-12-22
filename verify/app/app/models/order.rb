@@ -24,6 +24,16 @@ class Order < ApplicationRecord
     end
   end
 
+  # Ships the paid order that has been waiting longest (first in, first out).
+  def self.ship_oldest!
+    paid.order(:created_at).first&.ship!
+  end
+
+  # Cancels the most recent order that can still be cancelled.
+  def self.cancel_latest!
+    where(status: %w[pending paid]).order(created_at: :desc).first&.cancel!
+  end
+
   def pay!
     with_lock do
       raise InvalidTransition, "cannot pay a #{status} order" unless pending?

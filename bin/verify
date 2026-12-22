@@ -3,17 +3,23 @@
 
 # 실제 Rails 8 앱으로 Proven을 검증한다. 코드를 바꿀 때마다 실행한다.
 #
-#   bin/verify              지원하는 모든 Rails 줄(8.0, 8.1)에서 전부
-#   bin/verify 8.1          한 줄만
-#   bin/verify 8.0 planted  한 단계만 (app, engine, baseline, planted, variants, scenarios)
+#   bin/verify                    지원하는 모든 Rails 줄(8.0, 8.1)에서 전부
+#   bin/verify 8.1                한 줄만
+#   bin/verify 8.0 planted traps  고른 단계만
+#   bin/verify 8.0 scenarios /mail  이름에 "mail"이 들어간 항목만
 #
-# 확인하는 것:
-#   app        검증 대상 앱이 진짜로 도는 앱인가 (자체 테스트 통과)
-#   engine     상태를 읽고 되돌리는 부분이 정확한가
-#   baseline   올바른 앱에서 기대한 판정이 나오는가, 그리고 앱(소스와 테스트 DB)이 그대로인가
-#   planted    일부러 심은 버그를 반례로 잡는가, 그 반례가 Proven 없이도 실제 앱에서 재현되는가
-#   variants   설정이 다른 앱에서도 판정이 같은가
-#   scenarios  증명할 수 없는 것을 증명했다고 말하지 않는가 (모름이어야 할 때 모름인가)
+# 단계마다 확인하는 것:
+#   app         검증 대상 앱이 진짜로 도는 앱인가 (자체 테스트 통과)
+#   engine      상태를 읽고 되돌리는 부분이 정확한가
+#   baseline    올바른 앱에서 기대한 판정이 나오는가, 그리고 앱(소스와 테스트 DB)이 그대로인가
+#   planted     일부러 심은 버그를 반례로 잡는가, 그 반례가 Proven 없이도 실제 앱에서 재현되는가
+#   variants    설정이 다른 앱에서도 판정이 같은가
+#   traps       데이터베이스 밖에 숨은 상태가 있는 앱에서 증명됐다고 말하지 않는가
+#   scenarios   증명할 수 없는 것을 증명했다고 말하지 않는가, 어떤 경우에도 테스트 DB가 그대로인가
+#   interrupts  실행이 도중에 끊겨도 테스트 DB가 원래대로 돌아오는가
+#
+# planted, variants, traps, scenarios 는 앱의 복사본(verify/copy-*)에서 여러 개를 한꺼번에 돌린다
+# (VERIFY_WORKERS, 기본 4).
 
 Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = nil
@@ -28,7 +34,8 @@ ROOT = File.expand_path("..", __dir__)
 VERIFY = File.join(ROOT, "verify")
 APP = File.join(VERIFY, "app")
 RAILS_LINES = { "8.0" => "Gemfile", "8.1" => "gemfiles/rails_8_1.gemfile" }.freeze
-STAGES = %w[app engine baseline planted variants scenarios].freeze
+STAGES = %w[app engine baseline planted variants traps scenarios interrupts].freeze
+WORKERS = Integer(ENV.fetch("VERIFY_WORKERS", "4"))
 
 require File.join(VERIFY, "expectations")
 
@@ -39,11 +46,14 @@ class String
 end
 
 class Verification
-  def initialize(line)
+  def initialize(line, filter)
     @line = line
     @gemfile = RAILS_LINES.fetch(line)
+    @filter = filter
     @passed = 0
     @failures = []
+    @mutex = Mutex.new
+    @pristine = {}
   end
 
   attr_reader :failures, :passed
@@ -52,7 +62,7 @@ class Verification
     say "\n=== Rails #{@line} (#{rails_version}) ==="
     stages.each { |stage| send(stage) }
   ensure
-    FileUtils.rm_rf(Dir[File.join(VERIFY, "copy-*")])
+    FileUtils.rm_rf(Dir[File.join(VERIFY, "copy-#{tag}-*")])
   end
 
   # ---- stages -------------------------------------------------------------
@@ -60,7 +70,7 @@ class Verification
   def app
     section "app: 검증 대상 앱의 자체 테스트"
     out, status = sh(APP, "bin/rails", "test")
-    check("앱 자체 테스트가 통과한다", status.success?, out.lines.last(3).join)
+    check("앱 자체 테스트가 통과한다", status.success?, out.lines.last(12).join)
   end
 
   def engine
@@ -81,208 +91,444 @@ class Verification
     report, exit_code, out = proven(APP)
     check("종료 코드 0 (모두 증명됨)", exit_code == 0, out)
     expect_verdicts(report, BASELINE)
-    expect_rechecked(report)
+    extra = report ? report["proofs"].map { |proof| proof["proof"] } - BASELINE.keys : []
+    check("기대 목록에 없는 증명이 없다", extra.empty?, extra.join(", "))
+    expect_rechecked(report) if report
 
     check("앱 소스가 한 글자도 바뀌지 않았다", source_fingerprint(APP) == sources_before)
-    check("테스트 DB 내용이 실행 전과 똑같다", database_fingerprint(APP) == database_before)
+    check("테스트 DB(두 개 모두)의 내용과 스키마가 실행 전과 똑같다", database_fingerprint(APP) == database_before)
+    check("Proven이 쓰던 임시 파일이 남아 있지 않다", leftovers(APP).empty?, leftovers(APP).join(", "))
     _, status = sh(APP, "bin/rails", "test")
     check("실행 뒤에도 앱 자체 테스트가 통과한다", status.success?)
   end
 
   def planted
-    section "planted: 일부러 심은 버그"
-    pristine = copy_app("pristine")
-    PLANTED.each { |bug| expect_caught(bug, pristine) }
+    bugs = chosen(PLANTED)
+    section "planted: 일부러 심은 버그 #{bugs.size}개"
+    in_parallel(bugs) { |bug, slot| expect_caught(bug, slot) }
   end
 
   def variants
     section "variants: 설정이 다른 앱"
-    VARIANTS.each_with_index do |variant, index|
-      say "    #{variant[:name]}"
-      pristine = copy_app("variant-#{index}")
-      plant(pristine, variant)
-      report, _, out = proven(pristine, *variant[:proofs].map { |proof| "test/proofs/#{proof.underscore}.rb" })
-      check("판정이 원래 앱과 같다", !report.nil?, out)
-      expect_verdicts(report, BASELINE.slice(*variant[:proofs])) if report
-      PLANTED.select { |bug| variant[:planted].include?(bug[:name]) }.each { |bug| expect_caught(bug, pristine, [variant]) }
+    jobs = VARIANTS.flat_map do |variant|
+      missing = variant[:planted] - PLANTED.map { |bug| bug[:name] }
+      raise "기대 목록에 없는 버그 이름: #{missing.join(", ")}" unless missing.empty?
+
+      variant[:proofs].map { |proof| { name: "#{variant[:name]} — #{proof}", variant: variant, proof: proof } } +
+        PLANTED.select { |bug| variant[:planted].include?(bug[:name]) }.map do |bug|
+          { name: "#{variant[:name]} — #{bug[:name]}", variant: variant, bug: bug }
+        end
     end
+    in_parallel(chosen(jobs)) do |job, slot|
+      variant = job[:variant]
+      changes = variant[:file] ? [variant] : []
+      env = variant.fetch(:env, {})
+      if job[:proof]
+        copy = copy_app("w#{slot}-variant")
+        changes.each { |change| plant(copy, change) }
+        report, exit_code, out = proven(copy, "test/proofs/#{job[:proof].underscore}.rb", env: env)
+        check("#{job[:name]}: 종료 코드 0", exit_code == 0, out)
+        expect_verdicts(report, BASELINE.slice(job[:proof]), "#{variant[:name]} — ")
+      else
+        expect_caught(job[:bug], slot, also: changes, env: env, label: job[:name])
+      end
+    end
+  end
+
+  def traps
+    traps = chosen(TRAPS)
+    section "traps: 숨은 상태가 있는 앱 #{traps.size}가지"
+    in_parallel(traps) { |trap, slot| expect_trap(trap, slot) }
   end
 
   def scenarios
-    section "scenarios: 정직함"
-    SCENARIOS.each do |scenario|
-      arguments = [File.join(VERIFY, "scenarios", scenario[:file]), *scenario.fetch(:options, [])]
-      report, exit_code, out = proven(APP, *arguments)
-      ok = exit_code == scenario[:exit]
+    scenarios = chosen(SCENARIOS)
+    section "scenarios: 정직함 #{scenarios.size}가지"
+    covered = SCENARIOS.map { |scenario| scenario[:file] } + ["interrupt_proof.rb"]
+    stray = Dir.children(File.join(VERIFY, "scenarios")) - covered
+    check("verify/scenarios 의 모든 파일에 기대하는 결과가 적혀 있다", stray.empty?, stray.join(", "))
+
+    in_parallel(scenarios) do |scenario, slot|
+      directory = pristine(slot)
+      before = database_fingerprint(directory)
+      env = scenario.fetch(:env, {})
+      options = scenario.fetch(:options, [])
+      report, exit_code, out = proven(directory, File.join(VERIFY, "scenarios", scenario[:file]), *options, env: env)
+
+      problems = mismatches(scenario, report, exit_code, out)
+      problems << "테스트 DB가 실행 전과 다르다" unless database_fingerprint(directory) == before
+      problems << "임시 파일이 남았다(#{leftovers(directory).join(", ")})" unless leftovers(directory).empty?
+      label = [scenario[:file], *options, *env.map { |name, value| "#{name}=#{value}" }].join(" ")
+      check("#{label}: #{scenario[:why]}", problems.empty?, "#{problems.join("; ")}\n#{out}")
+    end
+  end
+
+  # 탐색 도중에 신호를 보낸다. 무슨 일이 있어도 테스트 DB는 실행 전 내용으로 돌아와야 하고,
+  # 떠돌이 프로세스가 남으면 안 된다.
+  def interrupts
+    section "interrupts: 실행 도중에 끊겼을 때"
+    directory = pristine(0)
+    before = database_fingerprint(directory)
+    proof = File.join(VERIFY, "scenarios", "interrupt_proof.rb")
+
+    [
+      ["Ctrl-C(터미널은 프로세스 그룹 전체에 SIGINT를 보낸다)", "INT", :group, { exit: 130, says: "중단했습니다" }],
+      ["주 프로세스에만 SIGINT", "INT", :main, { exit: 130, says: "중단했습니다" }],
+      ["주 프로세스에 SIGTERM", "TERM", :main, { signal: 15 }],
+      ["주 프로세스에 SIGHUP", "HUP", :main, { signal: 1 }],
+      ["탐색하던 자식 프로세스가 죽음(SIGKILL)", "KILL", :child, { exit: 3, says: "결과를 돌려주지 않고 끝났습니다" }]
+    ].each do |name, signal, target, expected|
+      status, out, alive = interrupted(directory, proof, signal, target)
       problems = []
-      problems << "종료 코드 #{exit_code} (기대 #{scenario[:exit]})" unless ok
-      scenario[:verdicts].each do |description, expected|
-        verdict = report && find_verdict(report, description)
-        actual = verdict && verdict["status"]
-        problems << "#{description}: #{actual.inspect} (기대 #{expected})" unless actual == expected
+      problems << "종료 코드 #{status.exitstatus.inspect} (기대 #{expected[:exit]})" if expected[:exit] && status.exitstatus != expected[:exit]
+      problems << "끝낸 신호 #{status.termsig.inspect} (기대 #{expected[:signal]})" if expected[:signal] && status.termsig != expected[:signal]
+      problems << "#{expected[:says].inspect}이(가) 없음" if expected[:says] && !out.include?(expected[:says])
+      problems << "프로세스가 남았다(#{alive.join(", ")})" unless alive.empty?
+      problems << "테스트 DB가 실행 전과 다르다" unless database_fingerprint(directory) == before
+      problems << "임시 파일이 남았다(#{leftovers(directory).join(", ")})" unless leftovers(directory).empty?
+      check("#{name}: DB는 원래대로, 남은 프로세스 없음", problems.empty?, "#{problems.join("; ")}\n#{out}")
+    end
+
+    # 주 프로세스가 손쓸 틈 없이 죽으면 DB에는 탐색하던 내용이 남는다. 다음 실행이 먼저 그것을 되돌려야 한다.
+    status, out, alive = interrupted(directory, proof, "KILL", :main)
+    kept = leftovers(directory).count { |file| file.end_with?(".proven-original") }
+    dirty = database_fingerprint(directory) != before
+    check("주 프로세스가 SIGKILL로 죽음: 자식 프로세스는 스스로 끝나고, DB에는 탐색하던 내용이, 옆에는 실행 전 내용의 사본이 남아 있다",
+      status.termsig == 9 && alive.empty? && kept == 2 && dirty,
+      "신호 #{status.termsig.inspect}, 남은 프로세스 #{alive.inspect}, 사본 #{leftovers(directory).inspect}, DB가 달라짐 #{dirty}\n#{out}")
+    report, exit_code, out = proven(directory, File.join(VERIFY, "scenarios", "still_world_proof.rb"))
+    problems = []
+    problems << "종료 코드 #{exit_code.inspect}" unless exit_code == 0
+    problems << "되돌렸다는 안내가 없음" unless report && JSON.generate(report).include?("되돌렸습니다")
+    problems << "테스트 DB가 처음과 다르다" unless database_fingerprint(directory) == before
+    problems << "임시 파일이 남았다(#{leftovers(directory).join(", ")})" unless leftovers(directory).empty?
+    check("그다음 실행: 먼저 DB를 그 실행 전 내용으로 되돌리고, 그렇게 했다고 알린다", problems.empty?, "#{problems.join("; ")}\n#{out}")
+  end
+
+  private
+    # ---- expectations -------------------------------------------------------
+
+    # 버그를 심은 복사본에서: 반례로 잡히고, 그 반례가 Proven 없이도 재현되고,
+    # 버그가 없는 앱에서는 같은 걸음으로 재현되지 않아야 한다.
+    def expect_caught(bug, slot, also: [], env: {}, label: bug[:name])
+      mutant = copy_app("w#{slot}-mutant")
+      (also + [bug]).each { |change| plant(mutant, change) }
+      report, exit_code, out = proven(mutant, "test/proofs/#{bug[:proof]}", env: env)
+      verdict = find_verdict(report, bug[:refutes])
+      caught = exit_code == 1 && verdict && verdict["status"] == "refuted" && verdict.dig("trace", "reproduced") == true
+      recipe = verdict&.dig("trace", "recipe")
+      check("#{label}: 반례로 잡힌다 (#{bug[:refutes]})#{recipe ? " — #{recipe.size}걸음" : ""}", caught, out)
+      return unless caught
+
+      if bug[:recipe]
+        steps = recipe.map { |step| step.key?("job") ? :job : step["action"] }
+        check("#{label}: 반례의 걸음에 #{bug[:recipe].join(", ")}이(가) 들어 있다", (bug[:recipe] - steps).empty?, recipe.inspect)
       end
-      if scenario[:says]
-        everything = report ? JSON.generate(report) : out
-        problems << "설명에 #{scenario[:says].inspect}이(가) 없음" unless everything.include?(scenario[:says])
+      expect_reenacted(bug, mutant, slot, verdict["trace"], env, label)
+    end
+
+    def expect_reenacted(bug, mutant, slot, trace, env, label)
+      trace_file = File.join(mutant, "tmp", "trace.json")
+      File.write(trace_file, JSON.generate(trace))
+      violated = reenact(mutant, bug, trace_file, env)
+      check("#{label}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
+      healthy = reenact(pristine(slot), bug, trace_file, env)
+      check("#{label}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
+    end
+
+    def expect_trap(trap, slot)
+      copy = copy_app("w#{slot}-trap")
+      trap.fetch(:changes, []).each { |change| plant(copy, change.merge(name: trap[:name])) }
+      trap.fetch(:add, {}).each do |path, content|
+        FileUtils.mkdir_p(File.dirname(File.join(copy, path)))
+        File.write(File.join(copy, path), content)
       end
-      check("#{scenario[:file]}: #{scenario[:why]}", problems.empty?, problems.join("; ") + "\n" + out)
-    end
-  end
-
-  # ---- helpers ------------------------------------------------------------
-
-  # 버그를 심은 복사본에서: 반례로 잡히고, 그 반례가 Proven 없이도 재현되고,
-  # 버그가 없는 앱에서는 같은 걸음으로 재현되지 않아야 한다.
-  def expect_caught(bug, pristine, also = [])
-    mutant = copy_app("mutant")
-    (also + [bug]).each { |change| plant(mutant, change) }
-    report, exit_code, out = proven(mutant, "test/proofs/#{bug[:proof]}")
-    verdict = find_verdict(report, bug[:refutes])
-    caught = exit_code == 1 && verdict && verdict["status"] == "refuted" && verdict.dig("trace", "reproduced") == true
-    recipe = verdict&.dig("trace", "recipe")
-    check("#{bug[:name]}: 반례로 잡힌다 (#{bug[:refutes]})#{recipe ? " — #{recipe.size}걸음" : ""}", caught, out)
-    return unless caught
-
-    if bug[:needs_job_step]
-      check("#{bug[:name]}: 반례에 '큐 작업이 나중에 실행되는 걸음'이 들어 있다", recipe.any? { |step| step.key?("job") }, recipe.inspect)
-    end
-
-    trace_file = File.join(mutant, "tmp", "trace.json")
-    File.write(trace_file, JSON.generate(verdict["trace"]))
-    violated = reenact(mutant, bug, trace_file)
-    check("#{bug[:name]}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
-    healthy = reenact(pristine, bug, trace_file)
-    check("#{bug[:name]}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
-  end
-
-  def proven(directory, *arguments)
-    json = File.join(directory, "tmp", "proven.json")
-    FileUtils.rm_f(json)
-    out, status = sh(directory, "bundle", "exec", "proven", *arguments, "--json", json)
-    report = File.exist?(json) ? JSON.parse(File.read(json)) : nil
-    [report, status.exitstatus, out]
-  end
-
-  def expect_verdicts(report, expected)
-    expected.each do |proof_name, properties|
-      proof = report && report["proofs"].find { |candidate| candidate["proof"] == proof_name }
-      check("#{proof_name}: 실행됐다", !proof.nil?)
-      next unless proof
-
-      properties.each do |description, status|
-        verdict = proof["verdicts"].find { |candidate| candidate["description"] == description }
-        check("#{proof_name}: #{description} → #{status}", verdict && verdict["status"] == status, "실제: #{verdict && verdict["status"]}")
+      trap.fetch(:prepare, []).each do |command|
+        out, status = sh(copy, *command, env: { "RAILS_ENV" => "test" })
+        return check("#{trap[:name]}: 준비(#{command.join(" ")})", false, out) unless status.success?
       end
-      extra = proof["verdicts"].map { |verdict| verdict["description"] } - properties.keys
-      check("#{proof_name}: 기대 목록에 없는 판정이 없다", extra.empty?, extra.join(", "))
+
+      paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
+      report, exit_code, out = proven(copy, *paths)
+      problems = mismatches(trap, report, exit_code, out)
+      unless trap[:proved_ok]
+        proved = verdicts_of(report).select { |verdict| verdict["kind"] != "sometimes" && verdict["status"].start_with?("proved") }
+        problems << "증명됨이 나왔다(#{proved.map { |verdict| verdict["description"] }.join(", ")})" unless proved.empty?
+        problems << "보고서가 없다" unless report
+      end
+      check(trap[:name], problems.empty?, "#{problems.join("; ")}\n#{out}")
+      return unless problems.empty? && trap[:reenact]
+
+      expect_reenacted(trap, copy, slot, find_verdict(report, trap[:refutes])["trace"], {}, trap[:name])
     end
-  end
 
-  # 증명됨은 반드시 "모든 실행을 한 번 더" 거친 뒤에만 나온다.
-  def expect_rechecked(report)
-    report["proofs"].each do |proof|
-      search = proof["search"]
-      next unless proof["verdicts"].any? { |verdict| verdict["status"].start_with?("proved") && verdict["kind"] != "sometimes" }
+    def expect_verdicts(report, expected, label = "")
+      expected.each do |proof_name, properties|
+        proof = report && report["proofs"].find { |candidate| candidate["proof"] == proof_name }
+        check("#{label}#{proof_name}: 실행됐다", !proof.nil?)
+        next unless proof
 
-      whole_rounds = search["transitions"].positive? && (search["rechecked"] % search["transitions"]).zero? && search["rechecked"] >= 64
-      check("#{proof["proof"]}: 닫혔고, 실행 #{search["transitions"]}번을 전부 다시 실행했다(재실행 #{search["rechecked"]}번)", search["closed"] && whole_rounds)
+        properties.each do |description, status|
+          verdict = proof["verdicts"].find { |candidate| candidate["description"] == description }
+          check("#{label}#{proof_name}: #{description} → #{status}", verdict && verdict["status"] == status, "실제: #{verdict && verdict["status"]}")
+        end
+        extra = proof["verdicts"].map { |verdict| verdict["description"] } - properties.keys
+        check("#{label}#{proof_name}: 기대 목록에 없는 판정이 없다", extra.empty?, extra.join(", "))
+      end
     end
-  end
 
-  def find_verdict(report, description)
-    return nil unless report
+    # 증명됨은 반드시 "새 프로세스에서 모든 실행을 한 번 더" 거친 뒤에만 나온다.
+    def expect_rechecked(report)
+      report["proofs"].each do |proof|
+        search = proof["search"]
+        next unless proof["verdicts"].any? { |verdict| verdict["status"].start_with?("proved") && verdict["kind"] != "sometimes" }
 
-    report["proofs"].flat_map { |proof| proof["verdicts"] }.find { |verdict| verdict["description"] == description }
-  end
-
-  def copy_app(name)
-    target = File.join(VERIFY, "copy-#{name}")
-    FileUtils.rm_rf(target)
-    FileUtils.mkdir_p(target)
-    system("tar", "cf", "-", "--exclude=./log", "--exclude=./tmp", "--exclude=./storage", ".", chdir: APP, out: IO.popen(["tar", "xf", "-"], "w", chdir: target))
-    Process.waitall
-    %w[log tmp storage].each { |directory| FileUtils.mkdir_p(File.join(target, directory)) }
-    target
-  end
-
-  def plant(directory, bug)
-    path = File.join(directory, bug[:file])
-    source = File.read(path)
-    before, after = bug[:change]
-    raise "바꿀 자리를 찾지 못했거나 여러 곳입니다: #{bug[:name]}" unless source.scan(before).size == 1
-
-    File.write(path, source.sub(before) { after })
-  end
-
-  # Proven을 전혀 쓰지 않는 스크립트로, 갓 만든 DB에서 반례의 걸음을 그대로 밟는다.
-  def reenact(directory, bug, trace_file)
-    FileUtils.rm_f(Dir[File.join(directory, "storage", "test.sqlite3*")])
-    _, status = sh(directory, "bin/rails", "db:schema:load", env: { "RAILS_ENV" => "test" })
-    return "schema load failed" unless status.success?
-
-    script = File.join(VERIFY, "reenact", bug[:reenact])
-    out, status = sh(directory, "bin/rails", "runner", "-e", "test", script, trace_file, bug[:refutes])
-    return "failed: #{out}" unless status.success?
-
-    JSON.parse(out.lines.last)["violated"]
-  end
-
-  def source_fingerprint(directory)
-    files = Dir.glob("**/*", File::FNM_DOTMATCH, base: directory).reject do |file|
-      file.start_with?("log/", "tmp/", "storage/") || File.directory?(File.join(directory, file))
+        runs = search["transitions"]
+        whole_rounds = runs.positive? && (search["rechecked"] % runs).zero? && search["rechecked"] >= 64
+        check("#{proof["proof"]}: 닫혔고, 실행 #{runs}번을 새 프로세스에서 전부 다시 실행했다(재실행 #{search["rechecked"]}번)",
+          search["closed"] && search["audited"] && whole_rounds)
+        check("#{proof["proof"]}: 그중 #{search["fresh_starts"]}걸음은 걸음마다 새로 띄운 프로세스에서 한 번 더 실행했다",
+          search["fresh_starts"].to_i.between?(1, 12))
+      end
     end
-    Digest::SHA256.hexdigest(files.sort.map { |file| "#{file}\0#{Digest::SHA256.file(File.join(directory, file)).hexdigest}" }.join("\n"))
-  end
 
-  def database_fingerprint(directory)
-    database = SQLite3::Database.new(File.join(directory, "storage", "test.sqlite3"), readonly: true)
-    tables = database.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").flatten
-    content = tables.map { |table| [table, database.execute(%(SELECT * FROM "#{table}" ORDER BY rowid))] }
-    Digest::SHA256.hexdigest(Marshal.dump(content))
-  ensure
-    database&.close
-  end
-
-  def rails_version
-    @rails_version ||= sh(APP, "bundle", "exec", "ruby", "-e", "require 'rails'; print Rails.version").first.strip
-  end
-
-  def sh(directory, *command, env: {})
-    environment = { "BUNDLE_GEMFILE" => File.join(directory, @gemfile), "RAILS_ENV" => nil, "RUBYOPT" => nil, "LANG" => "C.UTF-8" }.merge(env)
-    Open3.capture2e(environment, *command, chdir: directory)
-  end
-
-  def section(title)
-    say "\n  #{title}"
-  end
-
-  def check(name, ok, detail = nil)
-    if ok
-      @passed += 1
-      say "    ✔ #{name}"
-    else
-      @failures << "Rails #{@line}: #{name}"
-      say "    ✘ #{name}"
-      detail.to_s.lines.last(40).each { |line| say "        #{line.rstrip}" }
+    # 기대(종료 코드, 판정, 판정 개수, 보고서의 말, 상태 수)와 다른 점들.
+    def mismatches(expected, report, exit_code, out)
+      problems = []
+      problems << "종료 코드 #{exit_code.inspect} (기대 #{expected[:exit]})" unless exit_code == expected[:exit]
+      verdicts = verdicts_of(report)
+      expected.fetch(:verdicts, {}).each do |description, status|
+        actual = verdicts.select { |verdict| verdict["description"] == description }.map { |verdict| verdict["status"] }
+        problems << "#{description}: #{actual.inspect} (기대 #{status})" unless actual == [status]
+      end
+      if expected[:tally]
+        actual = verdicts.map { |verdict| verdict["status"] }.tally
+        problems << "판정 개수 #{actual} (기대 #{expected[:tally]})" unless actual == expected[:tally]
+      end
+      if expected[:says] && !"#{report && JSON.generate(report)}\n#{out}".include?(expected[:says])
+        problems << "설명에 #{expected[:says].inspect}이(가) 없음"
+      end
+      if expected[:states]
+        actual = report && report["proofs"].map { |proof| proof["search"]["states"] }
+        problems << "상태 수 #{actual.inspect} (기대 #{expected[:states]})" unless actual == [expected[:states]]
+      end
+      problems
     end
-  end
 
-  def say(text)
-    puts text
-    $stdout.flush
-  end
+    def verdicts_of(report)
+      report ? report["proofs"].flat_map { |proof| proof["verdicts"] } : []
+    end
+
+    def find_verdict(report, description)
+      verdicts_of(report).find { |verdict| verdict["description"] == description }
+    end
+
+    # ---- running things -----------------------------------------------------
+
+    def proven(directory, *arguments, env: {})
+      json = File.join(directory, "tmp", "proven.json")
+      FileUtils.mkdir_p(File.dirname(json))
+      FileUtils.rm_f(json)
+      out, status = sh(directory, "bundle", "exec", "proven", *arguments, "--json", json, env: env)
+      report = File.exist?(json) ? JSON.parse(File.read(json)) : nil
+      [report, status.exitstatus, out]
+    end
+
+    # Proven을 전혀 쓰지 않는 스크립트로, 갓 만든 DB에서 반례의 걸음을 그대로 밟는다.
+    def reenact(directory, bug, trace_file, env)
+      FileUtils.rm_f(Dir[File.join(directory, "storage", "test*.sqlite3*")])
+      out, status = sh(directory, "bin/rails", "db:schema:load", env: env.merge("RAILS_ENV" => "test"))
+      return "schema load failed: #{out}" unless status.success?
+
+      script = File.join(VERIFY, "reenact", bug[:reenact])
+      out, status = sh(directory, "bin/rails", "runner", "-e", "test", script, trace_file, bug[:refutes], env: env)
+      return "failed: #{out}" unless status.success?
+
+      JSON.parse(out.lines.last)["violated"]
+    end
+
+    # Starts proven on the slow proof, waits until it is exploring, sends the signal,
+    # and returns how it ended, what it printed and which of its processes are still alive.
+    def interrupted(directory, proof, signal, target)
+      log = File.join(directory, "tmp", "interrupt.log")
+      FileUtils.mkdir_p(File.dirname(log))
+      pid = Process.spawn(environment(directory), "bundle", "exec", "proven", proof, chdir: directory, pgroup: true, out: log, err: log)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 120
+      until leftovers(directory).any? { |file| file.end_with?(".proven-original") } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        sleep 0.05
+      end
+      sleep 1.5
+      case target
+      when :group then Process.kill(signal, -pid)
+      when :main then Process.kill(signal, pid)
+      when :child then Process.kill(signal, (group(pid) - [pid]).max)
+      end
+      _, status = Process.wait2(pid)
+      alive = group(pid)
+      20.times do
+        break if alive.empty?
+
+        sleep 0.5
+        alive = group(pid)
+      end
+      [status, File.read(log), alive]
+    end
+
+    def group(pgid)
+      `pgrep -g #{Integer(pgid)}`.split.map(&:to_i)
+    end
+
+    def sh(directory, *command, env: {})
+      Open3.capture2e(environment(directory).merge(env), *command, chdir: directory)
+    end
+
+    def environment(directory)
+      { "BUNDLE_GEMFILE" => File.join(directory, @gemfile), "RAILS_ENV" => nil, "RUBYOPT" => nil, "CI" => nil, "LANG" => "C.UTF-8" }
+    end
+
+    # ---- copies of the app ----------------------------------------------------
+
+    def tag
+      @line.delete(".")
+    end
+
+    def copy_app(name)
+      target = File.join(VERIFY, "copy-#{tag}-#{name}")
+      FileUtils.rm_rf(target)
+      FileUtils.mkdir_p(target)
+      (Dir.children(APP) - %w[log tmp storage]).each { |entry| FileUtils.cp_r(File.join(APP, entry), target, preserve: true) }
+      %w[log tmp storage].each { |directory| FileUtils.mkdir_p(File.join(target, directory)) }
+      target
+    end
+
+    # 이 일꾼만 쓰는, 아무것도 고치지 않은 앱. 테스트 DB에는 앱의 자체 테스트가 남긴 내용(픽스처)이 들어 있다.
+    def pristine(slot)
+      @pristine[slot] ||= begin
+        directory = copy_app("w#{slot}-pristine")
+        out, status = sh(directory, "bin/rails", "test")
+        raise "복사한 앱의 자체 테스트가 실패했습니다:\n#{out}" unless status.success?
+
+        directory
+      end
+    end
+
+    def plant(directory, bug)
+      path = File.join(directory, bug[:file])
+      source = File.read(path)
+      before, after = bug[:change]
+      raise "바꿀 자리를 찾지 못했거나 여러 곳입니다: #{bug[:name]} (#{bug[:file]})" unless source.scan(before).size == 1
+
+      File.write(path, source.sub(before) { after })
+    end
+
+    # ---- what must not change -------------------------------------------------
+
+    def source_fingerprint(directory)
+      files = Dir.glob("**/*", File::FNM_DOTMATCH, base: directory).reject do |file|
+        file.start_with?("log/", "tmp/", "storage/") || File.directory?(File.join(directory, file))
+      end
+      Digest::SHA256.hexdigest(files.sort.map { |file| "#{file}\0#{Digest::SHA256.file(File.join(directory, file)).hexdigest}" }.join("\n"))
+    end
+
+    # 테스트 DB 전부(이 앱은 둘)의 스키마, 모든 행(rowid 포함), 번호표(sqlite_sequence), 헤더 값.
+    def database_fingerprint(directory)
+      Dir[File.join(directory, "storage", "test*.sqlite3")].sort.map do |path|
+        database = SQLite3::Database.new(path, readonly: true)
+        begin
+          schema = database.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+          tables = database.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").flatten
+          rows = tables.map { |table| [table, database.execute(%(SELECT rowid, * FROM "#{table}" ORDER BY rowid))] }
+          header = [database.execute("PRAGMA user_version"), database.execute("PRAGMA application_id")]
+          [File.basename(path), Digest::SHA256.hexdigest(Marshal.dump([schema, rows, header]))]
+        ensure
+          database.close
+        end
+      end
+    end
+
+    def leftovers(directory)
+      Dir[File.join(directory, "storage", "*proven*")].map { |file| File.basename(file) }.sort
+    end
+
+    # ---- bookkeeping ----------------------------------------------------------
+
+    def chosen(items)
+      return items unless @filter
+
+      items.select { |item| "#{item[:name]} #{item[:file]} #{item[:proof]}".include?(@filter) }
+    end
+
+    # 항목 하나의 출력은 그 항목이 끝났을 때 한꺼번에 찍는다.
+    def in_parallel(items)
+      queue = Queue.new
+      items.each { |item| queue << item }
+      threads = Array.new([WORKERS, items.size].min) do |slot|
+        Thread.new do
+          buffer = Thread.current[:verify_buffer] = []
+          loop do
+            item = begin
+              queue.pop(true)
+            rescue ThreadError
+              break
+            end
+            begin
+              yield item, slot
+            rescue StandardError, ScriptError => error
+              check("#{item[:name] || item[:file]}: 하네스가 실패했다(#{error.class})", false, error.full_message(highlight: false))
+            end
+            @mutex.synchronize do
+              buffer.each { |line| puts line }
+              $stdout.flush
+            end
+            buffer.clear
+          end
+        end
+      end
+      threads.each(&:join)
+    end
+
+    def rails_version
+      @rails_version ||= sh(APP, "bundle", "exec", "ruby", "-e", "require 'rails'; print Rails.version").first.strip
+    end
+
+    def section(title)
+      say "\n  #{title}"
+    end
+
+    def check(name, ok, detail = nil)
+      lines = [ok ? "    ✔ #{name}" : "    ✘ #{name}"]
+      detail.to_s.lines.last(40).each { |line| lines << "        #{line.rstrip}" } unless ok && !ENV["VERIFY_SHOW"]
+      @mutex.synchronize { ok ? @passed += 1 : @failures << "Rails #{@line}: #{name}" }
+      emit(lines)
+      ok
+    end
+
+    def say(text)
+      emit([text])
+    end
+
+    def emit(lines)
+      buffer = Thread.current[:verify_buffer]
+      return buffer.concat(lines) if buffer
+
+      @mutex.synchronize do
+        lines.each { |line| puts line }
+        $stdout.flush
+      end
+    end
 end
 
 lines = ARGV.select { |argument| RAILS_LINES.key?(argument) }
 lines = RAILS_LINES.keys if lines.empty?
 stages = ARGV.select { |argument| STAGES.include?(argument) }
 stages = STAGES if stages.empty?
-unknown = ARGV - RAILS_LINES.keys - STAGES
+filter = ARGV.find { |argument| argument.start_with?("/") }&.delete_prefix("/")
+unknown = ARGV.reject { |argument| RAILS_LINES.key?(argument) || STAGES.include?(argument) || argument.start_with?("/") }
 abort "모르는 인자: #{unknown.join(" ")}" unless unknown.empty?
 
 started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 verifications = lines.map do |line|
-  verification = Verification.new(line)
+  verification = Verification.new(line, filter)
   verification.run(stages)
   verification
 end

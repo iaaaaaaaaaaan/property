@@ -12,16 +12,16 @@ Document.create!(owner: owner, title: "Diary", body: "secret", confidential: tru
 Document.create!(owner: owner, title: "Flyer", body: "hello", confidential: false)
 
 may_read = ->(user, document) { user.admin? || user.id == document.owner_id || !document.confidential? }
+browser = ActionDispatch::Integration::Session.new(Rails.application) # 쿠키는 걸음에서 걸음으로 이어진다
 violated = false
 
 trace.fetch("recipe").each do |step|
   arguments = step.fetch("args")
-  browser = ActionDispatch::Integration::Session.new(Rails.application)
   user = User.find(arguments.fetch(step["action"] == "set_confidential" ? "editor" : "reader").fetch("id"))
   browser.post "/session", params: { name: user.name }
   abort "로그인 실패" unless browser.response.status == 204
 
-  violated =
+  violated ||=
     case step.fetch("action")
     when "read"
       document = Document.find(arguments.fetch("document").fetch("id"))

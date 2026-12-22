@@ -22,6 +22,29 @@ class OrderTest < ActiveSupport::TestCase
     assert_equal 3, products(:mug).reload.stock
   end
 
+  test "ships the paid order that has waited longest" do
+    first = Order.place!(user: users(:alice), product: products(:mug), quantity: 1)
+    second = Order.place!(user: users(:bob), product: products(:mug), quantity: 1)
+    first.update_columns(created_at: 2.hours.ago)
+    [ first, second ].each(&:pay!)
+
+    Order.ship_oldest!
+
+    assert first.reload.shipped?
+    assert second.reload.paid?
+  end
+
+  test "cancels the most recent order that can still be cancelled" do
+    first = Order.place!(user: users(:alice), product: products(:mug), quantity: 1)
+    second = Order.place!(user: users(:bob), product: products(:mug), quantity: 1)
+    first.update_columns(created_at: 2.hours.ago)
+
+    Order.cancel_latest!
+
+    assert second.reload.cancelled?
+    assert first.reload.pending?
+  end
+
   test "a shipped order cannot be cancelled" do
     order = Order.place!(user: users(:alice), product: products(:mug), quantity: 1)
     order.pay!

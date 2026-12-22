@@ -111,6 +111,8 @@ module Proven
     NAME = /(?:["`\[]?(\w+)["`\]]?\s*\.\s*)?["`\[]?(\w+)["`\]]?/
     WRITE = /\A\s*(INSERT|REPLACE|UPDATE|DELETE)\b(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+["`\[]?(\w+)/i
     ROLLBACK = /\A\s*ROLLBACK\b/i
+    # An INSERT: 1 the table, 2 the columns it gives values for (if it lists them), 3 DEFAULT VALUES.
+    INSERT = /\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?\s*(DEFAULT\s+VALUES\b)?/im
     CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit)\.active_support\z/
     NOTHING = [].freeze
 
@@ -809,9 +811,13 @@ module Proven
       end
 
       # What the app would read from a cookie. Rails encrypts a cookie afresh every
-      # time it writes it, so the bytes differ even when nothing changed; the same
-      # goes for the id a session is given when it starts, which is drawn at random.
+      # time it writes it, so the bytes differ even when nothing changed. The same
+      # goes for the values Rails draws at random and keeps in the session (DRAWN):
+      # that one is there is kept, which one it is is not. This rests on the app
+      # treating them as Rails does, as tokens that mean nothing in themselves.
       # Two browsers are the same browser when the app reads the same from both.
+      DRAWN = %w[session_id _csrf_token].freeze
+
       def meaning(cookie, settings)
         @meanings[cookie.raw] ||=
           begin
@@ -827,7 +833,9 @@ module Proven
             if value.nil?
               [:plain, cookie.value]
             else
-              value = value.except("session_id") if value.is_a?(Hash) && cookie.name == session_cookie
+              if value.is_a?(Hash) && cookie.name == session_cookie
+                value = value.to_h { |key, entry| [key, DRAWN.include?(key) ? :drawn : entry] }
+              end
               Marshal.dump(value)
               [kind, value]
             end
@@ -854,7 +862,10 @@ module Proven
         %w[host https remote_addr accept default_url_options].each_with_index do |name, position|
           shown[name] = settings[position].inspect unless settings[position] == pristine_settings[position]
         end
-        meanings.each { |name, _, (_, value)| shown["쿠키 #{name}"] = value.is_a?(String) ? value[0, 60].inspect : value.inspect }
+        meanings.each do |name, _, (_, value)|
+          value = value.reject { |key, entry| key == "session_id" && entry == :drawn } if value.is_a?(Hash)
+          shown["쿠키 #{name}"] = value.is_a?(String) ? value[0, 60].inspect : value.inspect.gsub(":drawn", "(무작위 값)")
+        end
         shown
       end
 
@@ -900,12 +911,18 @@ module Proven
       # ---- SQL that cannot be followed ---------------------------------------------
 
       # An INSERT that leaves out a column the database then fills with its own clock.
+      # Only the list of columns the statement gives values for counts: the column's
+      # name also appears after RETURNING, where Rails asks for what the database put in.
       def fills_in_time?(sql, clock_defaults)
         return false if clock_defaults.empty?
 
-        match = sql.match(/\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)/im) or return false
+        match = sql.match(INSERT) or return false
         columns = clock_defaults[match[1]] or return false
-        columns.any? { |column| !sql.include?(column) }
+        return true if match[3]       # DEFAULT VALUES: every column is left to the database
+        return false unless match[2]  # no list: every column is given a value
+
+        given = match[2].scan(/\w+/).map(&:downcase)
+        columns.any? { |column| !given.include?(column.downcase) }
       end
 
       # The time columns a statement sorts by: [[table, column], ...]. When the

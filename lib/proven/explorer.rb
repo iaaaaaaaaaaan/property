@@ -483,7 +483,7 @@ module Proven
           if changed || outcome.signature != transition.outcome.signature || state_key(@database.snapshot) != transition.key
             problem(:unrepeatable,
               "아무것도 실행하지 않은 새 프로세스를 이 상태에서 시작했더니, " \
-              "#{changed ? "확인 블록 #{changed.description.inspect}의 답" : "걸음 #{transition.step}의 결과"}이(가) 탐색 때와 달랐습니다. " \
+              "#{changed ? "확인 블록 #{changed.description.inspect}의 답이" : "걸음 #{transition.step}의 결과가"} 탐색 때와 달랐습니다. " \
               "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
               "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요.",
               path_to(node) + (changed ? [] : [transition.step]))
@@ -729,8 +729,9 @@ module Proven
         )
       end
 
-      NOT_REPRODUCED = "탐색 중에는 나타났지만, 빈 데이터베이스에서 처음부터 다시 실행하니 재현되지 않았습니다. " \
-        "재현되지 않는 것은 반례로 보고하지 않습니다."
+      NOT_REPRODUCED = "탐색 중에는 나타났지만, 새 프로세스에서 빈 데이터베이스로 처음부터 다시 실행하니 재현되지 않았습니다. " \
+        "재현되지 않는 것은 반례로 보고하지 않습니다. 다른 경로를 실행하다 프로세스에 남은 것(메모이제이션, 클래스 변수, 전역 변수)이 " \
+        "결과를 바꿨을 수 있습니다."
 
       def always_verdict(property, number)
         location = source(property.block)

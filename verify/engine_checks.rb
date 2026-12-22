@@ -93,8 +93,36 @@ Dir.mktmpdir("proven-engine") do |directory|
   check.call "CASCADE로 지워진 행도 되돌린다", dump(app) == before
   check.call "앱 연결의 외래 키 설정을 바꾸지 않았다", app.execute("PRAGMA foreign_keys") == [[1]]
 
+  # 프로세스를 나누기(fork) 전에는 엔진의 연결을 닫는다. 다시 열어도 읽는 내용은 같아야 한다.
+  database.restore(full)
+  database.suspend
+  check.call "연결을 닫았다가 다시 열어도 같은 내용을 읽는다", database.snapshot == full
+  database.suspend
+  database.restore(empty)
+  database.restore(full)
+  check.call "연결을 닫았다가 다시 연 뒤에도 정확히 되돌린다", dump(app) == before
+
   store.close
   app.close
+
+  # 시각 열과, 같은 시각을 가진 행.
+  timed, timed_config = scratch(directory, "timed", [
+    %(CREATE TABLE "events" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "name" varchar, "created_at" datetime(6) NOT NULL, "seen_at" datetime(6), "day" date)),
+    %(CREATE TABLE "plain" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "n" integer))
+  ])
+  timed_store = Proven::Store::Sqlite.new(timed_config, internal_tables: [])
+  timed_database = Proven::Database.new([timed_store])
+  check.call "시각을 담는 열(datetime)을 알아본다", timed_database.time_columns == { "events" => %w[created_at seen_at] }
+  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('a', '2027-01-01 00:00:00.000000')))
+  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('b', '2027-01-01 00:00:01.000000')))
+  apart = timed_database.snapshot
+  check.call "시각이 모두 다르면 같은 시각이 없다고 한다", timed_database.tie(apart, "events", "created_at").nil?
+  check.call "NULL끼리는 같은 시각으로 치지 않는다", timed_database.tie(apart, "events", "seen_at").nil?
+  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('c', '2027-01-01 00:00:01.000000')))
+  together = timed_database.snapshot
+  check.call "두 행의 시각이 같으면 그 값을 찾아낸다", timed_database.tie(together, "events", "created_at") == "2027-01-01 00:00:01.000000"
+  timed_store.close
+  timed.close
 
   unsupported = lambda do |name, statements|
     other, other_config = scratch(directory, name, statements)
