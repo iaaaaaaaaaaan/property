@@ -1,0 +1,5 @@
+<p>Request <%= SecureRandom.hex %> at <%= Time.now.to_f %></p>
+<%= render partial: "cards/card", collection: @cards, cached: true %>
+<% cache [ "toolbar", @board, (current_user if Rails.configuration.x.fixed) ] do %>
+  <p>Signed in as <%= current_user.name %></p>
+<% end %>

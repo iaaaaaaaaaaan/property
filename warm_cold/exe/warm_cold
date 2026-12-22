@@ -1,0 +1,4 @@
+#!/usr/bin/env ruby
+require "warm_cold/cli"
+
+exit WarmCold::CLI.new(ARGV).run
