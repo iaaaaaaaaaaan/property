@@ -7,6 +7,7 @@ module WarmCold
     EXAMPLES = 3
 
     def initialize(findings:, comparisons:, errors:, plan:, pages:)
+      @opened = pages.size
       @by_design, @findings = findings.partition { |finding| finding["expires_in"]&.<=(BY_DESIGN) }
       @comparisons, @errors, @plan, @pages = comparisons, errors, plan, pages.select(&:cached?)
     end
@@ -39,6 +40,7 @@ module WarmCold
       end
 
       def coverage
+        return [ "" ] if @pages.empty?
         writes, viewers = compared.partition { |row| row["kind"] == "write" }
         reached = @comparisons.map { |row| row["claim"] }.compact.uniq
         done, skipped = writes.map { |row| row["claim"] }.uniq, @comparisons.count { |row| row["skipped"] }
@@ -51,10 +53,13 @@ module WarmCold
       end
 
       def verdict
-        if compared.empty?
+        if @pages.empty?
+          "FAILED: none of the #{@opened} pages your suite opens uses a cache, so there is nothing to compare."
+        elsif compared.empty?
           "FAILED: nothing was compared, so this says nothing about your caches."
         elsif @findings.any?
-          "FAILED: #{@findings.map { |finding| finding["cause"] }.uniq.size} cached things go stale."
+          stale = @findings.map { |finding| finding["cause"] }.uniq.size
+          "FAILED: #{stale} cached #{stale == 1 ? "thing goes" : "things go"} stale."
         elsif @comparisons.any? { |row| row["skipped"] }
           "OK as far as it got: every compared page matches a fresh render, but the budget ran out."
         else

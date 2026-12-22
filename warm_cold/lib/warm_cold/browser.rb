@@ -69,7 +69,7 @@ module WarmCold
       end
 
       private
-        def read(body) = body.respond_to?(:each) ? +"".tap { |text| body.each { |part| text << part.to_s.b } } : ""
+        def read(body) = body.respond_to?(:each) ? (+"").tap { |text| body.each { |part| text << part.to_s.b } } : ""
     end
   end
 end

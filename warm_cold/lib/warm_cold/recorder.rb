@@ -1,3 +1,5 @@
+require "rack/body_proxy"
+
 module WarmCold
   # First run: which pages the suite opens, which of them use a cache, and which writes it sends.
   class Recorder
@@ -5,15 +7,18 @@ module WarmCold
       @pages, @claims = {}, Set.new
     end
 
+    # Waits until the body is closed: only then is the request over for Rails, and a replay inside it would reset the test's Current.
     def observe(request, env)
-      response, trace = Trace.watch(files: true) { yield }
-      Observer.aside { request.read? ? page(request, env, response, trace) : write(env, response, trace) }
-      response
+      (status, headers, body), trace = Trace.watch(files: true) { yield }
+      done = Rack::BodyProxy.new(body) do
+        Observer.aside { request.read? ? page(request, env, status, headers, trace) : write(env, status, trace) }
+      end
+      [ status, headers, done ]
     end
 
     private
-      def page(request, env, response, trace)
-        return unless response[0] == 200 && response[1].to_h.transform_keys(&:downcase)["content-type"].to_s.match?(Browser::TEXT)
+      def page(request, env, status, headers, trace)
+        return unless status == 200 && headers.to_h.transform_keys(&:downcase)["content-type"].to_s.match?(Browser::TEXT)
         page = Page.observe(request, env, trace, Observer.spec)
         known = @pages[page.key]
         kind = request.viewer.kind
@@ -30,9 +35,9 @@ module WarmCold
         response.trace.conditional || store.written.any?
       end
 
-      def write(env, response, trace)
-        return if response[0] >= 400 || trace.writes.empty?
-        claim = Write.claim(env, response[0], trace)
+      def write(env, status, trace)
+        return if status >= 400 || trace.writes.empty?
+        claim = Write.claim(env, status, trace)
         return unless @claims.add?(claim)
         Log.append("writes", claim:, spec: Observer.spec, endpoint: Browser.endpoint(env), tables: trace.writes.to_a, files: trace.files.to_a)
       end

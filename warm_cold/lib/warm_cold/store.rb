@@ -38,7 +38,10 @@ module WarmCold
     end
 
     private
-      def own_settings(config) = %i[ perform_caching cache_store ].select { |name| config.own_key?(name) }.index_with { |name| config[name] }
+      # Hash#key? leaves out what a controller only inherits. The config's own key? does not.
+      def own_settings(config)
+        %i[ perform_caching cache_store ].select { |name| Hash.instance_method(:key?).bind_call(config, name) }.index_with { |name| config[name] }
+      end
 
       # Dumped, because a list of records can look the same while a record inside one of its associations is not.
       def content(value)

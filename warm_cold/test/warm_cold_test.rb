@@ -34,7 +34,8 @@ class WarmColdTest < Minitest::Test
     App.open do |app|
       output, status = app.warm_cold "--", "spec/plain_spec.rb"
       assert_equal 1, status, output
-      assert_match(/FAILED: nothing was compared/, output)
+      assert_match(/FAILED: none of the 1 pages your suite opens uses a cache/, output)
+      refute_match(/checking/, output)
     end
   end
 
@@ -80,6 +81,7 @@ class WarmColdTest < Minitest::Test
       assert_equal 1, status, output
       assert_match(/BoardsController#show answers 304 Not Modified/, output)
       assert_match(/example test\/boards_test.rb:\d+/, output)
+      assert_match(/ 0 failures, 0 errors/, app.read("tmp/warm_cold/record.log"))
     end
   end
 
@@ -96,6 +98,14 @@ class WarmColdTest < Minitest::Test
       output, status = app.run "bundle", "exec", "rspec", "spec/boards_spec.rb"
       assert_equal 0, status, output
       refute app.exist?("tmp/warm_cold")
+    end
+  end
+
+  def test_says_when_the_suite_fails_while_recording
+    App.open do |app|
+      app.write "spec/broken_spec.rb", 'RSpec.describe("broken", type: :request) { it("breaks") { get "/plain"; expect(1).to eq(2) } }'
+      output, = app.warm_cold "--", "spec/broken_spec.rb"
+      assert_match(/1 example, 1 failure\. What a failing example skips is not compared/, output)
     end
   end
 

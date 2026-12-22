@@ -5,6 +5,7 @@ require "rails/test_help"
 class BoardsTest < ActionDispatch::IntegrationTest
   setup do
     post "/session", params: { user_id: User.create!(name: "Ann").id }
+    Current.request_source = "test"
     @board = Board.create!(name: "Launch")
     @board.cards.create!(title: "Write the copy")
   end
@@ -12,6 +13,8 @@ class BoardsTest < ActionDispatch::IntegrationTest
   test "shows the board" do
     get board_path(@board)
     assert_includes response.body, "Launch"
+    assert_equal "test", Current.request_source
+    assert_kind_of ActiveSupport::Cache::NullStore, BoardsController.cache_store
   end
 
   test "moves" do

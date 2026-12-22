@@ -12,13 +12,13 @@ A forgotten `touch: true` raises no error and fails no test, because tests run w
 Step 4 is right by definition. If step 3 differs, someone is looking at an old page. Then it does the same for two people who open the same page after each other.
 
 ```
-1. fragment cards/_card, key cards/#-#
+1. fragment cards/_card, key cards/#
    after BoardsController#update: GET /boards/{boards.slug}/cards
      served  <small>on Launch</small>
      fresh   <small>on Relaunch</small>
      example ./spec/boards_spec.rb[1:6]
 
-FAILED: 1 cached things go stale.
+FAILED: 1 cached thing goes stale.
 ```
 
 ## Use
@@ -35,9 +35,9 @@ bundle exec warm_cold --budget 300          # stop comparing after five minutes,
 
 The first run records which pages and writes your suite has, in `tmp/warm_cold`. Keep that directory between CI runs, and run with `--record` now and then. The gem does nothing in a normal test run.
 
-The suite only drives the app in these runs. Every request is replayed, so an example that expects a call exactly once can fail in `tmp/warm_cold/*.log`; that does not count.
+The suite only drives the app in these runs. Every request is replayed, so an example that expects a call exactly once can fail in `tmp/warm_cold/*.log`. That does not break your build, but what a failing example skips is not compared, so the command prints how many failed.
 
-It exits with 1 when something goes stale, and also when it compared nothing.
+It exits with 1 when something goes stale, and also when it compared nothing. An app without fragment caches, `Rails.cache` or `fresh_when` has nothing to gain from it.
 
 RSpec and Minitest, fixtures and factories. Integration tests, request specs, and Capybara with `rack_test`.
 

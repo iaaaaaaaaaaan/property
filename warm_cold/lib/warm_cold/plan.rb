@@ -9,7 +9,7 @@ module WarmCold
       @pages, @writes, @changed = pages.select(&:cached?), writes.uniq { |write| write["claim"] }, changed
       touched = changed ? @pages.select { |page| page.files.intersect?(changed.to_set) } : @pages
       @viewers = touched.map(&:key)
-      @claims = changed ? affected(touched) : @writes.to_h { |write| [ write["claim"], nil ] }
+      @claims = @pages.empty? ? {} : changed ? affected(touched) : @writes.to_h { |write| [ write["claim"], nil ] }
     end
 
     def specs

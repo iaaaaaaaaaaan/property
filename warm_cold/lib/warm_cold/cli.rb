@@ -35,12 +35,17 @@ module WarmCold
         Log.clear("errors")
         if @record || Log.read("pages").empty?
           Log.clear("pages", "writes")
-          drive("record", @tests)
+          drive("record", @tests) or warn_about_failures
         elsif (tests = changed.to_a.select { |file| file.end_with?("_spec.rb", "_test.rb") && File.exist?(file) }).any?
           forget(tests)
-          drive("record", tests)
+          drive("record", tests) or warn_about_failures
         end
         Log.read("pages").any? or puts("FAILED: no page was recorded. The end of #{log("record")}:", File.exist?(log("record")) ? File.readlines(log("record")).last(15) : [])
+      end
+
+      def warn_about_failures
+        summary = File.readlines(log("record")).grep(/\d+ (examples?|runs?), /).last&.strip
+        puts "   #{summary || "The suite did not finish"}. What a failing example skips is not compared: see #{log("record")}."
       end
 
       # Example ids move when a test file changes.
@@ -59,8 +64,9 @@ module WarmCold
         started = Time.now
         print "#{mode}ing with #{tests.empty? ? "the whole suite" : "#{tests.size} tests"}... "
         FileUtils.mkdir_p(Log::DIRECTORY)
-        system({ "WARM_COLD" => mode, "RAILS_ENV" => "test" }, *(rspec? ? %w[ bundle exec rspec ] : %w[ bin/rails test ]), *tests, out: log(mode), err: [ :child, :out ])
+        passed = system({ "WARM_COLD" => mode, "RAILS_ENV" => "test" }, *(rspec? ? %w[ bundle exec rspec ] : %w[ bin/rails test ]), *tests, out: log(mode), err: [ :child, :out ])
         puts "#{(Time.now - started).round} s"
+        passed
       end
 
       def log(mode) = File.join(Log::DIRECTORY, "#{mode}.log")
