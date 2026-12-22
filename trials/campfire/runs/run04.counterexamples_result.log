@@ -1,0 +1,158 @@
+Running 16 tests in a single process (parallelization threshold is 50)
+Run options: --seed 43932
+
+# Running:
+
+F
+
+Failure:
+Counterexample11Test#test_[쓰기_격리]_Kevin_의_요청이_David_소유의_memberships_행을_바꿈_(updated) [test/counterexamples/counterexample_11_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 David 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_11_test.rb:7
+
+F
+
+Failure:
+Counterexample16Test#test_[읽기_격리]_David_가_JZ_소유의_rooms/directs#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_16_test.rb:9]:
+[읽기 격리] David 가 JZ 소유의 rooms/directs#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_16_test.rb:7
+
+F
+
+Failure:
+Counterexample14Test#test_[500]_messages/boosts#index_가_예외로_끝남_(ActiveRecord::RecordNotFound:_Couldn't_find_Message_with_'id'="933434482"_[WHERE_"memberships"."user_id"_=_?]) [test/counterexamples/counterexample_14_test.rb:9]:
+[500] messages/boosts#index 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Message with 'id'="933434482" [WHERE "memberships"."user_id" = ?])
+
+bin/rails test test/counterexamples/counterexample_14_test.rb:7
+
+F
+
+Failure:
+Counterexample10Test#test_[쓰기_격리]_David_의_요청이_Kevin_소유의_memberships_행을_바꿈_(deleted) [test/counterexamples/counterexample_10_test.rb:9]:
+[쓰기 격리] David 의 요청이 Kevin 소유의 memberships 행을 바꿈 (deleted)
+[쓰기 격리] David 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] David 의 요청이 Kevin 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_10_test.rb:7
+
+F
+
+Failure:
+Counterexample03Test#test_[500]_rooms/involvements#update_가_예외로_끝남_(ActiveRecord::RecordNotFound:_Couldn't_find_Membership_with_[WHERE_"memberships"."user_id"_=_?_AND_"memberships"."room_id"_=_?]) [test/counterexamples/counterexample_03_test.rb:9]:
+[500] rooms/involvements#update 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Membership with [WHERE "memberships"."user_id" = ? AND "memberships"."room_id" = ?])
+[쓰기 격리] JZ 의 요청이 David 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] JZ 의 요청이 Kevin 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_03_test.rb:7
+
+F
+
+Failure:
+Counterexample15Test#test_[500]_messages/boosts#new_가_예외로_끝남_(ActiveRecord::RecordNotFound:_Couldn't_find_Message_with_'id'="933434482"_[WHERE_"memberships"."user_id"_=_?]) [test/counterexamples/counterexample_15_test.rb:9]:
+[500] messages/boosts#new 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Message with 'id'="933434482" [WHERE "memberships"."user_id" = ?])
+
+bin/rails test test/counterexamples/counterexample_15_test.rb:7
+
+F
+
+Failure:
+Counterexample07Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms/closeds#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_07_test.rb:9]:
+[GET 안전성] GET rooms/closeds#edit 가 데이터를 바꿈
+[읽기 격리] Kevin 가 David 소유의 rooms/closeds#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_07_test.rb:7
+
+F
+
+Failure:
+Counterexample06Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms#show_페이지를_200으로_받음 [test/counterexamples/counterexample_06_test.rb:9]:
+[GET 안전성] GET rooms#show 가 데이터를 바꿈
+[읽기 격리] Kevin 가 David 소유의 rooms#show 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_06_test.rb:7
+
+F
+
+Failure:
+Counterexample04Test#test_[500]_rooms/opens#update_가_예외로_끝남_(ActionController::ParameterMissing:_param_is_missing_or_the_value_is_empty_or_invalid:_room) [test/counterexamples/counterexample_04_test.rb:9]:
+[500] rooms/opens#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: room)
+[쓰기 격리] David 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] David 의 요청이 Kevin 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_04_test.rb:7
+
+F
+
+Failure:
+Counterexample13Test#test_[쓰기_격리]_Kevin_의_요청이_JZ_소유의_memberships_행을_바꿈_(created) [test/counterexamples/counterexample_13_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (created)
+[쓰기 격리] Kevin 의 요청이 David 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_13_test.rb:7
+
+F
+
+Failure:
+Counterexample05Test#test_[500]_users/profiles#update_가_예외로_끝남_(ActionController::ParameterMissing:_param_is_missing_or_the_value_is_empty_or_invalid:_user) [test/counterexamples/counterexample_05_test.rb:9]:
+[500] users/profiles#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: user)
+
+bin/rails test test/counterexamples/counterexample_05_test.rb:7
+
+F
+
+Failure:
+Counterexample02Test#test_[500]_rooms/closeds#update_가_예외로_끝남_(ActionController::ParameterMissing:_param_is_missing_or_the_value_is_empty_or_invalid:_room) [test/counterexamples/counterexample_02_test.rb:9]:
+[500] rooms/closeds#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: room)
+[쓰기 격리] David 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] David 의 요청이 Kevin 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_02_test.rb:7
+
+F
+
+Failure:
+Counterexample09Test#test_[읽기_격리]_Kevin_가_JZ_소유의_users#show_페이지를_200으로_받음 [test/counterexamples/counterexample_09_test.rb:9]:
+[GET 안전성] GET users#show 가 데이터를 바꿈
+[읽기 격리] Kevin 가 JZ 소유의 users#show 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_09_test.rb:7
+
+F
+
+Failure:
+Counterexample01Test#test_[500]_messages/boosts#destroy_가_예외로_끝남_(ActiveRecord::RecordNotFound:_Couldn't_find_Boost_with_[WHERE_"boosts"."message_id"_=_?_AND_"boosts"."id"_=_?_AND_"boosts"."booster_id"_=_?]) [test/counterexamples/counterexample_01_test.rb:9]:
+[500] messages/boosts#destroy 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Boost with [WHERE "boosts"."message_id" = ? AND "boosts"."id" = ? AND "boosts"."booster_id" = ?])
+
+bin/rails test test/counterexamples/counterexample_01_test.rb:7
+
+F
+
+Failure:
+Counterexample12Test#test_[쓰기_격리]_Kevin_의_요청이_David_소유의_rooms_행을_바꿈_(updated) [test/counterexamples/counterexample_12_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 David 소유의 rooms 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 David 소유의 sessions 행을 바꿈 (created)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 sessions 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_12_test.rb:7
+
+F
+
+Failure:
+Counterexample08Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms/opens#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_08_test.rb:9]:
+[GET 안전성] GET rooms/opens#edit 가 데이터를 바꿈
+[읽기 격리] Kevin 가 David 소유의 rooms/opens#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_08_test.rb:7
+
+
+
+Finished in 53.483650s, 0.2992 runs/s, 0.2992 assertions/s.
+16 runs, 16 assertions, 16 failures, 0 errors, 0 skips

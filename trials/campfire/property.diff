@@ -1,0 +1,430 @@
+--- a/lib/property.rb
++++ b/property.rb
+@@ -45,10 +45,11 @@
+   end
+ 
+   class Config
+-    attr_reader :invariants
++    attr_reader :invariants, :visibilities
+ 
+     def initialize
+       @invariants = {}
++      @visibilities = {}
+       @label = ->(actor) { actor.id.to_s }
+     end
+ 
+@@ -60,6 +61,9 @@
+     # 사람이 소유하는 불변식. 블록이 false를 돌려주면 위반.
+     def always(name, &block) = @invariants[name] = block
+ 
++    # campfire_trial: who may see a record, for models where "belongs to its creator" is not the access rule.
++    def visible(model, &block) = @visibilities[model] = block
++
+     def actor_records = @actors.call.to_a
+     def label_for(actor) = @label.call(actor).to_s
+     def sign_in!(session, actor) = @sign_in.call(session, actor)
+@@ -69,6 +73,7 @@
+   class World
+     SKIPPED_TABLES = %w[ schema_migrations ar_internal_metadata ].freeze
+     DETAILED_ERRORS = "action_dispatch.show_detailed_exceptions"
++    SHOW_EXCEPTIONS = "action_dispatch.show_exceptions"
+ 
+     def initialize(config)
+       @config = config
+@@ -84,9 +89,12 @@
+     def quietly
+       settings = Rails.application.env_config
+       detailed, settings[DETAILED_ERRORS] = settings[DETAILED_ERRORS], false
++      # campfire_trial: Campfire's test environment raises everything (:none), which turned 404s and 400s into "500".
++      shown, settings[SHOW_EXCEPTIONS] = settings[SHOW_EXCEPTIONS], :rescuable
+       yield
+     ensure
+       settings[DETAILED_ERRORS] = detailed
++      settings[SHOW_EXCEPTIONS] = shown
+     end
+ 
+     def session(label)
+@@ -137,7 +145,8 @@
+     end
+ 
+     def model_for(table)
+-      @models ||= ActiveRecord::Base.descendants.reject(&:abstract_class?).index_by(&:table_name)
++      # campfire_trial: with single table inheritance the last subclass won: Rooms::* for rooms, EncryptedRichText for rich texts.
++      @models ||= ActiveRecord::Base.descendants.reject(&:abstract_class?).select(&:base_class?).index_by(&:table_name)
+       @models[table]
+     end
+ 
+@@ -151,6 +160,17 @@
+       end
+     end
+ 
++    # campfire_trial: { [table, id] => labels that may see the row }, only for tables with a declared rule.
++    def viewers(snapshot)
++      snapshot.each_with_object({}) do |(table, rows), viewers|
++        next unless (model = model_for(table)) && rule_for(model)
++        model.where(id: rows.keys).each { |record| viewers[[table, record.id]] = labels.select { |label| visible?(label, record) } }
++      end
++    end
++
++    def rule_for(model) = @config.visibilities[model.base_class]
++    def visible?(label, record) = rule_for(record.class).call(@actors.fetch(label), record)
++
+     # belongs_to를 따라 행위자 모델까지 가는 가장 짧은 길로 소유자를 추론한다.
+     def owner_of(record)
+       path = owner_path(record.class) or return
+@@ -206,7 +226,7 @@
+ 
+     # offered: 앱이 이 행동(폼이나 링크)을 이 사용자에게 보여 준 적이 있는가.
+     # 보여 준 행동으로 남의 행을 바꾸는 것은 앱이 허용한 공유이므로 격리 위반으로 보지 않는다.
+-    def check(label, action, status, error, before, after, owners, offered)
++    def check(label, action, status, error, before, after, owners, offered, viewers = {})
+       found = []
+       route = route_of(action)
+ 
+@@ -217,7 +237,9 @@
+ 
+       if action.verb == :get
+         found << Violation.new(:unsafe_get, route, "GET #{route} 가 데이터를 바꿈") if after != before
+-        if !offered && status.between?(200, 299) && (stranger = page_owner(action)) && stranger != label
++        if status.between?(200, 299) && (hidden = hidden_records(label, action))
++          hidden.each { |name| found << Violation.new(:read, [route, name], "#{label} got 200 for #{route} but may not see #{name}") }
++        elsif !offered && status.between?(200, 299) && (stranger = page_owner(action)) && stranger != label
+           found << Violation.new(:read, route, "#{label} 가 #{stranger} 소유의 #{route} 페이지를 200으로 받음")
+         end
+         return found
+@@ -228,6 +250,13 @@
+ 
+       changes.each do |table, id, change|
+         owner = change == :created ? owner_now(table, id) : owners[[table, id]]
++        # campfire_trial: a declared rule decides, whatever the app offered; otherwise fall back to ownership.
++        if @world.model_for(table).then { |model| model && @world.rule_for(model) }
++          seen_by = change == :created ? visible_now(table, id) : viewers[[table, id]]
++          next if seen_by.nil? || seen_by.include?(label)
++          found << Violation.new(:write, [route, table], "#{label} changed (#{change}) a #{table} row they may not see, through #{route}")
++          next
++        end
+         next if offered || owner.nil? || owner == label
+         found << Violation.new(:write, [route, table], "#{label} 의 요청이 #{owner} 소유의 #{table} 행을 바꿈 (#{change})")
+       end
+@@ -262,6 +291,24 @@
+         record && @world.owner_of(record)
+       end
+ 
++      def visible_now(table, id)
++        record = @world.record(table, id)
++        record && @world.labels.select { |label| @world.visible?(label, record) }
++      end
++
++      # nil when no record named by the path (:id, :room_id, :message_id ...) has a declared rule.
++      def hidden_records(label, action)
++        route = Rails.application.routes.recognize_path(action.path, method: :get)
++        records = route.filter_map do |param, value|
++          name = param == :id ? route[:controller].classify : param.to_s[/\A(.+)_id\z/, 1]&.classify
++          model = name&.safe_constantize
++          model.find_by(id: value) if model.is_a?(Class) && model < ActiveRecord::Base && @world.rule_for(model)
++        end
++        records.reject { |record| @world.visible?(label, record) }.map { |record| record.class.base_class.name } if records.any?
++      rescue ActionController::RoutingError
++        nil
++      end
++
+       # 경로가 가리키는 레코드의 소유자. /orders/:id 이면 Order.find(id)의 소유자.
+       def page_owner(action)
+         route = Rails.application.routes.recognize_path(action.path, method: :get)
+@@ -276,23 +323,26 @@
+ 
+   # 앱이 누구에게 어떤 행동을 보여 줬는지. 탐색 경로를 따라 누적된다.
+   class Offers
+-    attr_reader :by_key, :viewers
++    attr_reader :by_key, :viewers, :sources
+ 
+-    def initialize(by_key = {}, viewers = {})
++    # campfire_trial: sources remembers one page that rendered each form.
++    def initialize(by_key = {}, viewers = {}, sources = {})
+       @by_key = by_key
+       @viewers = viewers
++      @sources = sources
+     end
+ 
+     def actions = by_key.values
+     def offered?(label, action) = viewers[action.key]&.include?(label) || false
+ 
+-    def add(label, action)
++    def add(label, action, source)
++      sources[action.key] ||= source
+       by_key[action.key] ||= action
+       (viewers[action.key] ||= Set.new) << label
+     end
+ 
+     def +(other)
+-      Offers.new(by_key.merge(other.by_key), viewers.merge(other.viewers) { |_, earlier, now| earlier | now })
++      Offers.new(by_key.merge(other.by_key), viewers.merge(other.viewers) { |_, earlier, now| earlier | now }, sources.merge(other.sources))
+     end
+   end
+ 
+@@ -300,48 +350,91 @@
+   class Discovery
+     BOUNDARY_NUMBERS = %w[ 0 -1 2147483648 9223372036854775808 ].freeze
+ 
+-    def initialize(world, page_limit: 30)
++    def initialize(world, page_limit: 30, per_route: nil)
+       @world = world
+       @page_limit = page_limit
++      @per_route = per_route
+     end
+ 
+     # 현재 상태에서 각 사용자가 링크를 따라가며 보는 페이지와 폼을 모은다.
+     # [ { 사용자 => 페이지 경로 집합 }, 앱이 보여 준 행동들(Offers) ]
++    attr_reader :shown
++
+     def call
+       offers = Offers.new
++      @shown = Hash.new { |hash, label| hash[label] = Set["/"] }
+       pages = @world.labels.to_h do |label|
+-        seen, queue = Set.new, ["/"]
++        seen, queue, visits = Set.new, ["/"], Hash.new(0)
+         while (path = queue.shift) && seen.size < @page_limit
+-          next unless seen.add?(path)
++          @shown[label] << path
++          next if seen.include?(path)
++          # campfire_trial: open only a few pages of each route, so message permalinks don't use up the page limit.
++          next if @per_route && (visits[shape_of(path)] += 1) > @per_route
++          seen << path
+           status, = @world.perform(label, Action.new(:get, path, {}))
+           queue << URI(@world.location(label)).path if status.between?(300, 399)
+           next unless status == 200
+ 
+           document = Nokogiri::HTML5.parse(@world.body(label))
++          # campfire_trial: the sidebar, which holds all of Campfire's navigation, is a lazily loaded frame.
++          document.css("turbo-frame[src]").each { |frame| queue << frame["src"] if frame["src"].start_with?("/") }
+           document.css("a[href]").each { |link| queue << link["href"] if link["href"].start_with?("/") }
+-          document.css("form").each { |form| form_actions(form, path).each { |action| offers.add(label, action) } }
++          document.css("form").each { |form| form_actions(form, path).each { |action| offers.add(label, action, path) } }
+         end
++        @shown[label].merge(queue)
+         [label, seen]
+       end
+       [pages, offers]
+     end
+ 
++    # campfire_trial: would the page that rendered this form for someone render it for this actor too?
++    def offers_to?(label, action, source)
++      return false unless source && @world.perform(label, Action.new(:get, source, {})).first == 200
++      Nokogiri::HTML5.parse(@world.body(label)).css("form").any? { |form| form_actions(form, source).any? { |found| found.key == action.key } }
++    end
++
+     private
++      def shape_of(path)
++        route = Rails.application.routes.recognize_path(path)
++        [route[:controller], route[:action], route.keys.sort]
++      rescue ActionController::RoutingError
++        path
++      end
++
+       # 폼 하나에서 기본 제출 한 번과, 필드 하나씩만 경계값으로 바꾼 제출들을 만든다.
+       def form_actions(form, page)
+         verb = (form["method"] || "get").downcase.to_sym
+         fields = {}
+ 
+-        form.css("input, select, textarea").each do |element|
++        # campfire_trial: lexxy-editor is a form-associated custom element that holds the message body.
++        form.css("input, select, textarea, lexxy-editor").each do |element|
+           name = element["name"]
+-          next if name.nil? || name.empty? || name == "authenticity_token"
++          next if name.nil? || name.empty? || name == "authenticity_token" || element["disabled"]
+ 
+           type = element.name == "input" ? (element["type"] || "text") : element.name
+           case type
+           when "hidden"
+-            name == "_method" ? verb = element["value"].downcase.to_sym : fields[name] = [element["value"].to_s, []]
+-          when "submit", "button", "checkbox", "radio", "file"
++            if name == "_method"
++              verb = element["value"].downcase.to_sym
++            elsif name.end_with?("[]")
++              fields[name] = [(fields[name]&.first || []) + [element["value"].to_s], fields[name]&.last || []]
++            else
++              fields[name] = [element["value"].to_s, []]
++            end
++          when "submit", "button", "file"
+             next
++          when "checkbox", "radio"
++            # campfire_trial: send the boxes that are checked, as a browser does, and toggle one box per variant.
++            value = element["value"] || "on"
++            if name.end_with?("[]")
++              current = fields[name] || [[], []]
++              ticked = element["checked"] ? current[0] + [value] : current[0]
++              fields[name] = [ticked, current[1] + [value]]
++            elsif element["checked"]
++              fields[name] = [value, [fields[name]&.first].compact]
++            else
++              fields[name] = [fields[name]&.first, (fields[name]&.last || []) + [value]]
++            end
+           when "number"
+             default = element["value"].to_s.empty? ? "1" : element["value"]
+             nearby = form.text.scan(/\d+/).map(&:to_i).select { |n| n.between?(1, 100) }.map { |n| (n + 1).to_s }
+@@ -350,37 +443,55 @@
+             options = element.css("option").map { |option| option["value"] || option.text }
+             fields[name] = [options.first.to_s, options.drop(1)]
+           else
+-            words = @world.dictionary(name[/(\w+)\]?\z/, 1])
+-            default = element["value"].to_s.empty? ? (words.first || "x") : element["value"]
++            # campfire_trial: at most three words per field, and an optional field stays as it was rendered.
++            words = @world.dictionary(name[/(\w+)\]?\z/, 1]).first(3)
++            required = element["required"] || element.name == "lexxy-editor"
++            default = element["value"].to_s.empty? ? (required ? words.first || "x" : "") : element["value"]
++            words |= ["x"]
+             fields[name] = [default, (words + [""]).uniq - [default]]
+           end
+         end
+-        return [] if verb == :get
++        return [] unless %i[ post put patch delete ].include?(verb)
+ 
+         path = form["action"].to_s.empty? ? page : form["action"]
+         base = fields.transform_values(&:first)
+-        variants = fields.flat_map { |name, (_, others)| others.map { |value| base.merge(name => value) } }
+-        [base, *variants].map { |params| Action.new(verb, path, params) }
++        variants = fields.flat_map do |name, (chosen, others)|
++          others.map { |value| base.merge(name => chosen.is_a?(Array) ? (chosen.include?(value) ? chosen - [value] : chosen + [value]) : value) }
++        end
++        [base, *variants].map { |params| Action.new(verb, path, submitted(params)) }
++      end
++
++      # "user_ids[]" => ["1"] is sent as "user_ids" => ["1"]; nothing ticked is not sent at all.
++      def submitted(params)
++        params.reject { |_, value| value.nil? || value == [] }.to_h { |name, value| [value.is_a?(Array) ? name.delete_suffix("[]") : name, value] }
+       end
+   end
+ 
+   class Explorer
+-    def initialize(config, depth: 2, budget: 20_000, output: "test/counterexamples")
++    # campfire_trial: page_limit and per_route reach Discovery; leaf_pages is the page limit in the deepest states;
++    # time_limit (seconds) stops exploring and still reports what was found.
++    def initialize(config, depth: 2, budget: 20_000, output: "test/counterexamples", page_limit: 30, per_route: nil, leaf_pages: page_limit, time_limit: nil)
+       @config = config
+       @depth = depth
+       @budget = budget
+       @output = output
++      @page_limit, @per_route, @leaf_pages, @time_limit = page_limit, per_route, leaf_pages, time_limit
+     end
+ 
+     def run
+       Rails.application.eager_load!
+       @world = World.new(@config)
+       @checker = Checker.new(@config, @world)
+-      @discovery = Discovery.new(@world)
++      @discovery = Discovery.new(@world, page_limit: @page_limit, per_route: @per_route)
++      @leaf_discovery = Discovery.new(@world, page_limit: @leaf_pages, per_route: @per_route && 1)
+       @found = {}
+       @seen = {}
+       @stats = Hash.new(0)
+       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++      @deadline = @time_limit && started + @time_limit
++
++      # campfire_trial: sign everyone in before the first snapshot; Campfire stores sessions in the database.
++      @world.labels.each { |label| @world.session(label) }
+ 
+       already_broken = @checker.broken_invariants
+       @world.quietly { explore([], @world.snapshot) }
+@@ -398,13 +509,16 @@
+         @seen[fingerprint] = trail.size
+ 
+         owners = @world.owners(state)
++        viewers = @world.viewers(state)
+         # 지금 화면의 폼뿐 아니라, 지나온 화면에 남아 있던 폼도 다시 제출한다 (두 번 누르기, 열어 둔 탭).
+         offers = look_around(trail, state, owners, offers)
+         return if trail.size >= @depth
+ 
++        doubtful = []
+         @world.labels.each do |label|
+           offers.actions.each do |action|
+             return if @stats[:actions] >= @budget
++            return @stats[:cut_short] = 1 if @deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) > @deadline
+ 
+             branch do
+               status, error = @world.perform(label, action)
+@@ -412,16 +526,26 @@
+               after = @world.snapshot
+               steps = trail + [Step.new(label, action)]
+               offered = offers.offered?(label, action)
+-              record(@checker.check(label, action, status, error, state, after, owners, offered), steps)
++              found = @checker.check(label, action, status, error, state, after, owners, offered, viewers)
++              suspects, found = found.partition { |violation| violation.kind == :write && !offered }
++              record(found, steps)
++              doubtful << [label, action, suspects, steps] if suspects.any?
+               explore(steps, after, offers) if after != state
+             end
++            # campfire_trial: the crawl opens few pages, so before blaming the actor look at the page the form came from.
++            doubtful.each do |who, what, suspects, steps|
++              suspects = suspects.reject { |v| v.message.exclude?("may not see") } if @discovery.offers_to?(who, what, offers.sources[what.key])
++              record(suspects, steps)
++            end
++            doubtful.clear
+           end
+         end
+       end
+ 
+       # 이 상태에서 보이는 페이지를 모두 열어 보고, 한 사용자가 본 페이지는 다른 사용자로도 열어 본다.
+       def look_around(trail, state, owners, offers)
+-        pages, seen = @discovery.call
++        discovery = trail.size >= @depth && @depth > 0 ? @leaf_discovery : @discovery
++        pages, seen = discovery.call
+         every_page = pages.values.reduce(Set.new, :|)
+ 
+         @world.labels.each do |label|
+@@ -429,7 +553,7 @@
+             action = Action.new(:get, path, {})
+             status, error = @world.perform(label, action)
+             @stats[:gets] += 1
+-            offered = pages[label].include?(path)
++            offered = discovery.shown[label].include?(path)
+             record(@checker.check(label, action, status, error, state, state, owners, offered), trail + [Step.new(label, action)])
+           end
+         end
+@@ -476,6 +600,7 @@
+     def to_s
+       lines = ["", "property: 깊이 #{@depth}, 상태 #{stats[:states]}개, 행동 #{stats[:actions]}회, " \
+                    "페이지 열람 #{stats[:gets]}회, #{stats[:seconds]}초"]
++      lines << "campfire_trial: stopped at the time limit; the exploration is incomplete" if stats[:cut_short] == 1
+       @already_broken.each { |name| lines << "시작 상태(fixtures)에서 이미 깨진 불변식: #{name}" }
+       lines << (violations.empty? ? "위반 없음" : "위반 #{violations.size}건")
+       violations.each_with_index do |violation, index|
+@@ -529,25 +654,34 @@
+   module TestHelper
+     def act(label, verb, path, params = {})
+       action = Action.new(verb, path, params)
+-      pages, seen = Discovery.new(property_world).call
++      discovery = Discovery.new(property_world, page_limit: 60, per_route: 2)
++      _, seen = property_world.quietly { discovery.call }
+       @property_offers = (@property_offers || Offers.new) + seen
+-      @property_offered = verb == :get ? pages[label].include?(path) : @property_offers.offered?(label, action)
++      @property_offered = if verb == :get
++        discovery.shown[label].include?(path)
++      else
++        @property_offers.offered?(label, action) || property_world.quietly { discovery.offers_to?(label, action, @property_offers.sources[action.key]) }
++      end
+       @property_step = [label, action]
+-      @property_result = property_world.perform(label, action)
++      @property_result = property_world.quietly { property_world.perform(label, action) }
+     end
+ 
+     # 블록 안의 단계가 어떤 속성도 깨지 않아야 한다.
+     def assert_holds
+       before = property_world.snapshot
+       owners = property_world.owners(before)
++      viewers = property_world.viewers(before)
+       yield
+       after = property_world.snapshot
+       found = Checker.new(Property.config, property_world)
+-        .check(*@property_step, *@property_result, before, after, owners, @property_offered)
++        .check(*@property_step, *@property_result, before, after, owners, @property_offered, viewers)
+       assert found.empty?, found.map { |violation| "[#{KINDS.fetch(violation.kind)}] #{violation.message}" }.join("\n")
+     end
+ 
+     private
+-      def property_world = @property_world ||= World.new(Property.config)
++      # campfire_trial: sign in before assert_holds takes its first snapshot, as the explorer does.
++      def property_world
++        @property_world ||= World.new(Property.config).tap { |world| world.labels.each { |label| world.session(label) } }
++      end
+   end
+ end

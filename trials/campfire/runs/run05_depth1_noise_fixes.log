@@ -1,0 +1,63 @@
+Tue Dec 22 11:19:06 UTC 2026
+Running 1 tests in a single process (parallelization threshold is 50)
+Run options: --seed 15213
+
+# Running:
+
+
+property: 깊이 1, 상태 132개, 행동 423회, 페이지 열람 9822회, 493.8초
+위반 9건
+
+1. [읽기 격리] Kevin 가 David 소유의 rooms#show 페이지를 200으로 받음
+     Kevin    GET /rooms/654632876
+   재현: bin/rails test test/counterexamples/counterexample_01_test.rb
+
+2. [읽기 격리] Kevin 가 David 소유의 rooms/closeds#edit 페이지를 200으로 받음
+     Kevin    GET /rooms/closeds/654632876/edit
+   재현: bin/rails test test/counterexamples/counterexample_02_test.rb
+
+3. [읽기 격리] Kevin 가 David 소유의 rooms/opens#edit 페이지를 200으로 받음
+     Kevin    GET /rooms/opens/201306877/edit
+   재현: bin/rails test test/counterexamples/counterexample_03_test.rb
+
+4. [읽기 격리] Kevin 가 JZ 소유의 users#show 페이지를 200으로 받음
+     Kevin    GET /users/773523953
+   재현: bin/rails test test/counterexamples/counterexample_04_test.rb
+
+5. [쓰기 격리] David 의 요청이 Kevin 소유의 memberships 행을 바꿈 (deleted)
+     David    DELETE http://www.example.com/rooms/directs/699448325
+   재현: bin/rails test test/counterexamples/counterexample_05_test.rb
+
+6. [쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+     Kevin    POST /rooms/654632876/messages  message[client_message_id]=
+   재현: bin/rails test test/counterexamples/counterexample_06_test.rb
+
+7. [쓰기 격리] Kevin 의 요청이 David 소유의 rooms 행을 바꿈 (updated)
+     Kevin    POST /rooms/201306877/messages  message[client_message_id]=
+   재현: bin/rails test test/counterexamples/counterexample_07_test.rb
+
+8. [쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (created)
+     Kevin    POST /rooms/directs?user_ids%5B%5D=773523953
+   재현: bin/rails test test/counterexamples/counterexample_08_test.rb
+
+9. [읽기 격리] David 가 JZ 소유의 rooms/directs#edit 페이지를 200으로 받음
+     JZ       POST /rooms/directs?user_ids%5B%5D=127326141
+     David    GET /rooms/directs/699448326/edit
+   재현: bin/rails test test/counterexamples/counterexample_09_test.rb
+F
+
+Failure:
+PropertyTest#test_no_sequence_of_actions_breaks_a_property [test/property_test.rb:7]:
+Expected false to be truthy.
+
+bin/rails test test/property_test.rb:4
+
+
+
+Finished in 494.623913s, 0.0020 runs/s, 0.0020 assertions/s.
+1 runs, 1 assertions, 1 failures, 0 errors, 0 skips
+
+real	8m18.449s
+user	8m9.175s
+sys	0m6.271s
+Tue Dec 22 11:27:25 UTC 2026

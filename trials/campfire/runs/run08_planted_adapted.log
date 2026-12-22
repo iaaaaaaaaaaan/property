@@ -1,0 +1,53 @@
+Tue Dec 22 11:34:43 UTC 2026
+Running 1 tests in a single process (parallelization threshold is 50)
+Run options: --seed 20280
+
+# Running:
+
+
+property: 깊이 1, 상태 214개, 행동 415회, 페이지 열람 9732회, 560.5초
+campfire_trial: stopped at the time limit; the exploration is incomplete
+위반 6건
+
+1. [읽기 격리] David got 200 for rooms#show but may not see Room
+     David    GET /rooms/340026324
+   재현: bin/rails test test/counterexamples/counterexample_01_test.rb
+
+2. [쓰기 격리] David changed (created) a memberships row they may not see, through rooms/closeds#create
+     David    POST /rooms/closeds  room[name]=New room, user_ids=["773523953"]
+   재현: bin/rails test test/counterexamples/counterexample_02_test.rb
+
+3. [쓰기 격리] David changed (created) a rooms row they may not see, through rooms/closeds#create
+     David    POST /rooms/closeds  room[name]=New room, user_ids=["773523953"]
+   재현: bin/rails test test/counterexamples/counterexample_03_test.rb
+
+4. [불변식] one set of people has at most one direct room
+     David    POST /rooms/directs?user_ids%5B%5D=149087659
+   재현: bin/rails test test/counterexamples/counterexample_04_test.rb
+
+5. [읽기 격리] David got 200 for messages/boosts#new but may not see Message
+     David    PATCH /rooms/closeds/654632876  room[name]=Designers, user_ids=["149087659", "773523953", "712064548"]
+     David    GET /messages/309456473/boosts/new
+   재현: bin/rails test test/counterexamples/counterexample_05_test.rb
+
+6. [읽기 격리] David got 200 for rooms#show but may not see Message
+     David    PATCH /rooms/closeds/654632876  room[name]=Designers, user_ids=["149087659", "773523953", "712064548"]
+     David    GET /rooms/654632876/@309456473
+   재현: bin/rails test test/counterexamples/counterexample_06_test.rb
+F
+
+Failure:
+PropertyTest#test_no_sequence_of_actions_breaks_a_property [test/property_test.rb:13]:
+Expected false to be truthy.
+
+bin/rails test test/property_test.rb:4
+
+
+
+Finished in 561.016955s, 0.0018 runs/s, 0.0018 assertions/s.
+1 runs, 1 assertions, 1 failures, 0 errors, 0 skips
+
+real	9m24.712s
+user	9m12.715s
+sys	0m7.820s
+Tue Dec 22 11:44:09 UTC 2026

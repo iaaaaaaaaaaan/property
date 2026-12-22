@@ -1,0 +1,22 @@
+Running 1 tests in a single process (parallelization threshold is 50)
+Run options: --seed 40505
+
+# Running:
+
+E
+
+Error:
+PropertyTest#test_no_sequence_of_actions_breaks_a_property:
+ActionController::UnknownHttpMethod: DIALOG, accepted HTTP methods are OPTIONS, GET, HEAD, POST, PUT, DELETE, TRACE, CONNECT, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, VERSION-CONTROL, REPORT, CHECKOUT, CHECKIN, UNCHECKOUT, MKWORKSPACE, UPDATE, LABEL, MERGE, BASELINE-CONTROL, MKACTIVITY, ORDERPATCH, ACL, SEARCH, MKCALENDAR, PATCH, and QUERY
+    test/property_test.rb:5:in 'block in <class:PropertyTest>'
+
+bin/rails test test/property_test.rb:4
+
+
+
+Finished in 8.551039s, 0.1169 runs/s, 0.0000 assertions/s.
+1 runs, 0 assertions, 0 failures, 1 errors, 0 skips
+
+real	0m12.274s
+user	0m11.030s
+sys	0m0.989s

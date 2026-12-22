@@ -1,0 +1,24 @@
+Tue Dec 22 11:20:15 UTC 2026
+Running 1 tests in a single process (parallelization threshold is 50)
+Run options: --seed 10479
+
+# Running:
+
+E
+
+Error:
+PropertyTest#test_no_sequence_of_actions_breaks_a_property:
+ActiveRecord::Encryption::Errors::Configuration: Missing Active Record encryption credential: active_record_encryption.primary_key
+    test/property_test.rb:11:in 'block in <class:PropertyTest>'
+
+bin/rails test test/property_test.rb:4
+
+
+
+Finished in 11.342468s, 0.0882 runs/s, 0.0000 assertions/s.
+1 runs, 0 assertions, 0 failures, 1 errors, 0 skips
+
+real	0m15.072s
+user	0m13.919s
+sys	0m0.995s
+Tue Dec 22 11:20:30 UTC 2026

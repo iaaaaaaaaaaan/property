@@ -1,0 +1,84 @@
+Running 9 tests in a single process (parallelization threshold is 50)
+Run options: --seed 11798
+
+# Running:
+
+F
+
+Failure:
+Counterexample06Test#test_[쓰기_격리]_Kevin_의_요청이_David_소유의_memberships_행을_바꿈_(updated) [test/counterexamples/counterexample_06_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (updated)
+
+bin/rails test test/counterexamples/counterexample_06_test.rb:7
+
+F
+
+Failure:
+Counterexample07Test#test_[쓰기_격리]_Kevin_의_요청이_David_소유의_rooms_행을_바꿈_(updated) [test/counterexamples/counterexample_07_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (updated)
+[쓰기 격리] Kevin 의 요청이 David 소유의 rooms 행을 바꿈 (updated)
+
+bin/rails test test/counterexamples/counterexample_07_test.rb:7
+
+F
+
+Failure:
+Counterexample01Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms#show_페이지를_200으로_받음 [test/counterexamples/counterexample_01_test.rb:9]:
+[읽기 격리] Kevin 가 David 소유의 rooms#show 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_01_test.rb:7
+
+F
+
+Failure:
+Counterexample05Test#test_[쓰기_격리]_David_의_요청이_Kevin_소유의_memberships_행을_바꿈_(deleted) [test/counterexamples/counterexample_05_test.rb:9]:
+[쓰기 격리] David 의 요청이 Kevin 소유의 memberships 행을 바꿈 (deleted)
+
+bin/rails test test/counterexamples/counterexample_05_test.rb:7
+
+F
+
+Failure:
+Counterexample04Test#test_[읽기_격리]_Kevin_가_JZ_소유의_users#show_페이지를_200으로_받음 [test/counterexamples/counterexample_04_test.rb:9]:
+[읽기 격리] Kevin 가 JZ 소유의 users#show 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_04_test.rb:7
+
+F
+
+Failure:
+Counterexample09Test#test_[읽기_격리]_David_가_JZ_소유의_rooms/directs#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_09_test.rb:9]:
+[읽기 격리] David 가 JZ 소유의 rooms/directs#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_09_test.rb:7
+
+F
+
+Failure:
+Counterexample08Test#test_[쓰기_격리]_Kevin_의_요청이_JZ_소유의_memberships_행을_바꿈_(created) [test/counterexamples/counterexample_08_test.rb:9]:
+[쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (created)
+
+bin/rails test test/counterexamples/counterexample_08_test.rb:7
+
+F
+
+Failure:
+Counterexample03Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms/opens#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_03_test.rb:9]:
+[읽기 격리] Kevin 가 David 소유의 rooms/opens#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_03_test.rb:7
+
+F
+
+Failure:
+Counterexample02Test#test_[읽기_격리]_Kevin_가_David_소유의_rooms/closeds#edit_페이지를_200으로_받음 [test/counterexamples/counterexample_02_test.rb:9]:
+[읽기 격리] Kevin 가 David 소유의 rooms/closeds#edit 페이지를 200으로 받음
+
+bin/rails test test/counterexamples/counterexample_02_test.rb:7
+
+
+
+Finished in 28.097379s, 0.3203 runs/s, 0.3203 assertions/s.
+9 runs, 9 assertions, 9 failures, 0 errors, 0 skips

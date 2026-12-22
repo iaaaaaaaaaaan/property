@@ -1,0 +1,25 @@
+Running 9 tests in a single process (parallelization threshold is 50)
+Run options: --seed 31787
+
+# Running:
+
+.F
+
+Failure:
+Sixounterexample05Test#test_[쓰기_격리]_David_의_요청이_Kevin_소유의_memberships_행을_바꿈_(deleted) [test/ce06/counterexample_05_test.rb:9]:
+[쓰기 격리] David 의 요청이 Kevin 소유의 memberships 행을 바꿈 (deleted)
+
+bin/rails test test/ce06/counterexample_05_test.rb:7
+
+...F
+
+Failure:
+Sixounterexample04Test#test_[쓰기_격리]_David_의_요청이_JZ_소유의_memberships_행을_바꿈_(created) [test/ce06/counterexample_04_test.rb:9]:
+[쓰기 격리] David 의 요청이 JZ 소유의 memberships 행을 바꿈 (created)
+
+bin/rails test test/ce06/counterexample_04_test.rb:7
+
+...
+
+Finished in 44.552372s, 0.2020 runs/s, 0.2020 assertions/s.
+9 runs, 9 assertions, 2 failures, 0 errors, 0 skips

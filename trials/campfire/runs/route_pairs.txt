@@ -1,0 +1,59 @@
+164
+unimplemented: ["first_runs#new", "first_runs#edit", "first_runs#update", "first_runs#destroy", "sessions#edit", "sessions#show", "sessions#update", "accounts/users#create", "accounts/users#new", "accounts/users#edit", "accounts/users#show", "accounts/bots#show", "accounts#new", "accounts#show", "accounts#destroy", "accounts#create", "users/profiles#new", "users/profiles#edit", "users/profiles#destroy", "users/profiles#create", "users/push_subscriptions#new", "users/push_subscriptions#edit", "users/push_subscriptions#show", "users/push_subscriptions#update", "messages#new", "rooms#create", "rooms#new", "rooms#edit", "rooms#update", "rooms/directs#update", "messages/boosts#edit", "messages/boosts#show", "messages/boosts#update"]
+rails/conductor/action_mailbox/inbound_emails: index create new show
+rails/conductor/action_mailbox/inbound_emails/sources: new create
+rails/conductor/action_mailbox/reroutes: create
+rails/conductor/action_mailbox/incinerates: create
+welcome: show
+first_runs: new edit show update destroy create
+sessions/password_resets: create new show update
+sessions/transfers: show update
+sessions: new edit show update destroy create
+accounts/users: index create new edit show update destroy
+accounts/bots/keys: update
+accounts/bots: index create new edit show update destroy
+accounts/join_codes: create
+accounts/logos: show destroy
+accounts/custom_styles: edit show update
+accounts/custom_emojis: index create destroy
+accounts/imports/retries: create
+accounts/imports: create new show
+accounts: new edit show update destroy create
+users: new create show
+users/email_verifications: new create
+qr_code: show
+users/avatars: show destroy
+users/bans: destroy create
+users/sidebars: show
+users/profiles: new edit show update destroy create
+users/email_address_changes: show update
+users/push_subscriptions/test_notifications: create
+users/push_subscriptions: index create new edit show update destroy
+autocompletable/custom_emojis: index
+autocompletable/users: index
+messages: index create new edit show update destroy
+messages/boosts/by_bots: create destroy
+messages/by_bots: index create update destroy
+rooms/refreshes: show
+rooms/involvements: show update
+rooms: show index create new edit update destroy
+rooms/opens: index create new edit show update destroy
+rooms/closeds: index create new edit show update destroy
+rooms/directs: index create new edit show update destroy
+messages/boosts: index create new edit show update destroy
+searches: clear index create
+unfurl_links: create
+pwa: manifest service_worker
+rails/health: show
+turbo/native/navigation: recede resume refresh
+action_mailbox/ingresses/postmark/inbound_emails: create
+action_mailbox/ingresses/relay/inbound_emails: create
+action_mailbox/ingresses/sendgrid/inbound_emails: create
+action_mailbox/ingresses/mandrill/inbound_emails: health_check create
+action_mailbox/ingresses/mailgun/inbound_emails: create
+active_storage/blobs/redirect: show
+active_storage/blobs/proxy: show
+active_storage/representations/redirect: show
+active_storage/representations/proxy: show
+active_storage/disk: show update
+active_storage/direct_uploads: create

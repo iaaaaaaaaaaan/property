@@ -1,0 +1,27 @@
+Running 2 tests in a single process (parallelization threshold is 50)
+Run options: --seed 18252
+
+# Running:
+
+F
+
+Failure:
+Counterexample01Test#test_[쓰기_격리]_David_changed_(created)_a_memberships_row_they_may_not_see,_through_rooms/closeds#create [test/counterexamples/counterexample_01_test.rb:9]:
+[쓰기 격리] David changed (created) a memberships row they may not see, through rooms/closeds#create
+[쓰기 격리] David changed (created) a rooms row they may not see, through rooms/closeds#create
+
+bin/rails test test/counterexamples/counterexample_01_test.rb:7
+
+F
+
+Failure:
+Counterexample02Test#test_[쓰기_격리]_David_changed_(created)_a_rooms_row_they_may_not_see,_through_rooms/closeds#create [test/counterexamples/counterexample_02_test.rb:9]:
+[쓰기 격리] David changed (created) a memberships row they may not see, through rooms/closeds#create
+[쓰기 격리] David changed (created) a rooms row they may not see, through rooms/closeds#create
+
+bin/rails test test/counterexamples/counterexample_02_test.rb:7
+
+
+
+Finished in 9.374509s, 0.2133 runs/s, 0.2133 assertions/s.
+2 runs, 2 assertions, 2 failures, 0 errors, 0 skips

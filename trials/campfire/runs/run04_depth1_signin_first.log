@@ -1,0 +1,93 @@
+Tue Dec 22 11:08:30 UTC 2026
+Running 1 tests in a single process (parallelization threshold is 50)
+Run options: --seed 22447
+
+# Running:
+
+
+property: 깊이 1, 상태 132개, 행동 423회, 페이지 열람 9822회, 490.7초
+위반 16건
+
+1. [500] messages/boosts#destroy 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Boost with [WHERE "boosts"."message_id" = ? AND "boosts"."id" = ? AND "boosts"."booster_id" = ?])
+     David    DELETE /messages/933434481/boosts/329428235
+   재현: bin/rails test test/counterexamples/counterexample_01_test.rb
+
+2. [500] rooms/closeds#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: room)
+     David    PATCH /rooms/closeds/654632876
+   재현: bin/rails test test/counterexamples/counterexample_02_test.rb
+
+3. [500] rooms/involvements#update 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Membership with [WHERE "memberships"."user_id" = ? AND "memberships"."room_id" = ?])
+     JZ       PUT /rooms/104393281/involvement?involvement=nothing
+   재현: bin/rails test test/counterexamples/counterexample_03_test.rb
+
+4. [500] rooms/opens#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: room)
+     David    PATCH /rooms/opens/201306877
+   재현: bin/rails test test/counterexamples/counterexample_04_test.rb
+
+5. [500] users/profiles#update 가 예외로 끝남 (ActionController::ParameterMissing: param is missing or the value is empty or invalid: user)
+     David    PATCH /users/me/profile
+   재현: bin/rails test test/counterexamples/counterexample_05_test.rb
+
+6. [읽기 격리] Kevin 가 David 소유의 rooms#show 페이지를 200으로 받음
+     Kevin    GET /rooms/654632876
+   재현: bin/rails test test/counterexamples/counterexample_06_test.rb
+
+7. [읽기 격리] Kevin 가 David 소유의 rooms/closeds#edit 페이지를 200으로 받음
+     Kevin    GET /rooms/closeds/654632876/edit
+   재현: bin/rails test test/counterexamples/counterexample_07_test.rb
+
+8. [읽기 격리] Kevin 가 David 소유의 rooms/opens#edit 페이지를 200으로 받음
+     Kevin    GET /rooms/opens/201306877/edit
+   재현: bin/rails test test/counterexamples/counterexample_08_test.rb
+
+9. [읽기 격리] Kevin 가 JZ 소유의 users#show 페이지를 200으로 받음
+     Kevin    GET /users/773523953
+   재현: bin/rails test test/counterexamples/counterexample_09_test.rb
+
+10. [쓰기 격리] David 의 요청이 Kevin 소유의 memberships 행을 바꿈 (deleted)
+     David    DELETE http://www.example.com/rooms/directs/699448325
+   재현: bin/rails test test/counterexamples/counterexample_10_test.rb
+
+11. [쓰기 격리] Kevin 의 요청이 David 소유의 memberships 행을 바꿈 (updated)
+     Kevin    POST /rooms/654632876/messages  message[client_message_id]=
+   재현: bin/rails test test/counterexamples/counterexample_11_test.rb
+
+12. [쓰기 격리] Kevin 의 요청이 David 소유의 rooms 행을 바꿈 (updated)
+     Kevin    POST /rooms/201306877/messages  message[client_message_id]=
+   재현: bin/rails test test/counterexamples/counterexample_12_test.rb
+
+13. [쓰기 격리] Kevin 의 요청이 JZ 소유의 memberships 행을 바꿈 (created)
+     Kevin    POST /rooms/directs?user_ids%5B%5D=773523953
+   재현: bin/rails test test/counterexamples/counterexample_13_test.rb
+
+14. [500] messages/boosts#index 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Message with 'id'="933434482" [WHERE "memberships"."user_id" = ?])
+     David    POST /rooms/699448325/messages  message[client_message_id]=
+     JZ       GET /messages/933434482/boosts
+   재현: bin/rails test test/counterexamples/counterexample_14_test.rb
+
+15. [500] messages/boosts#new 가 예외로 끝남 (ActiveRecord::RecordNotFound: Couldn't find Message with 'id'="933434482" [WHERE "memberships"."user_id" = ?])
+     David    POST /rooms/699448325/messages  message[client_message_id]=
+     JZ       GET /messages/933434482/boosts/new
+   재현: bin/rails test test/counterexamples/counterexample_15_test.rb
+
+16. [읽기 격리] David 가 JZ 소유의 rooms/directs#edit 페이지를 200으로 받음
+     JZ       POST /rooms/directs?user_ids%5B%5D=127326141
+     David    GET /rooms/directs/699448326/edit
+   재현: bin/rails test test/counterexamples/counterexample_16_test.rb
+F
+
+Failure:
+PropertyTest#test_no_sequence_of_actions_breaks_a_property [test/property_test.rb:7]:
+Expected false to be truthy.
+
+bin/rails test test/property_test.rb:4
+
+
+
+Finished in 491.451572s, 0.0020 runs/s, 0.0020 assertions/s.
+1 runs, 1 assertions, 1 failures, 0 errors, 0 skips
+
+real	8m15.091s
+user	8m6.003s
+sys	0m6.141s
+Tue Dec 22 11:16:46 UTC 2026
