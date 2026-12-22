@@ -13,7 +13,7 @@ RSpec.describe "Boards", type: :request do
   it("shows the board") { get board_path(board); expect(response.body).to include("Launch") }
   it("lists cards") { get board_cards_path(board); expect(response.body).to include("Write the copy") }
   it("has a menu") { board; get "/menu"; expect(response.body).to eq("Launch") }
-  it("has stats") { board; get "/stats"; expect(response.body).to eq("Launch") }
+  it("has stats") { board; get "/stats", params: { days: 7 }, as: :json; expect(response.body).to eq("Launch") }
   it("has a page without a cache") { get "/plain"; expect(response).to be_ok }
 
   it("has a front page for visitors") { reset!; board; get "/front"; expect(response.body).to eq("Boards: Launch") }

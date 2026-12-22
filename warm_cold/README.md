@@ -60,6 +60,7 @@ The block may also return request headers.
 - Pages that are wrong even when rendered from scratch.
 - Changes to templates or helpers. It compares data changes only.
 - Caches outside `Rails.cache` and Action Controller: a CDN, page caching to files, `max-age`, Redis used directly, memoized constants.
+- Examples that replace `Rails.cache` with a stub.
 - Controller specs, system tests in a real browser, and Sidekiq workers that are not Active Jobs.
 
 An entry that expires within an hour is reported apart, and does not fail the run.

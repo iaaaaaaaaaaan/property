@@ -23,7 +23,15 @@ module WarmCold
         env["rack.input"] = StringIO.new(input)
       end
       strings = env.select { |name, value| value.is_a?(String) && name.match?(/\A[A-Z]/) }.transform_values(&:dup)
+      strings, input = as_get(strings, input), "" if strings["HTTP_X_HTTP_METHOD_OVERRIDE"] == "GET"
       new(strings.merge("rack.url_scheme" => env["rack.url_scheme"] || "http"), input, Browser.pending_logins.dup)
+    end
+
+    # Rails tests send get(..., params:, as: :json) as a POST that asks to be treated as a GET. Clients send a query string.
+    def self.as_get(env, input)
+      params = JSON.parse(input.presence || "{}")
+      query = [ env["QUERY_STRING"], (params.to_query if params.is_a?(Hash)) ].compact_blank.join("&")
+      env.except("HTTP_X_HTTP_METHOD_OVERRIDE", "CONTENT_TYPE", "CONTENT_LENGTH").merge("REQUEST_METHOD" => "GET", "QUERY_STRING" => query)
     end
 
     def read? = %w[ GET HEAD OPTIONS ].include?(env["REQUEST_METHOD"])
