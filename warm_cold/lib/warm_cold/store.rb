@@ -3,6 +3,8 @@ require "active_support/cache"
 module WarmCold
   # A memory store that remembers what was written and whether anything was served from it.
   class Store < ActiveSupport::Cache::MemoryStore
+    Written = Struct.new(:content, :version, :expires_at)
+
     attr_reader :written, :hits
 
     def initialize
@@ -31,21 +33,26 @@ module WarmCold
     def stale_entry(fresh)
       written.keys.intersection(fresh.written.keys).filter_map do |key|
         old, new = written[key], fresh.written[key]
-        [ key, old ] if old.version == new.version && text(old) != text(new)
-      end.min_by { |_, entry| text(entry).size }
+        [ key, old ] if old.version == new.version && old.content != new.content
+      end.min_by { |_, entry| entry.content.size }
     end
 
     private
       def own_settings(config) = %i[ perform_caching cache_store ].select { |name| config.own_key?(name) }.index_with { |name| config[name] }
 
-      def text(entry) = Diff.tidy(entry.value.is_a?(String) ? entry.value : entry.value.inspect)
+      # Dumped, because a list of records can look the same while a record inside one of its associations is not.
+      def content(value)
+        value.is_a?(String) ? Diff.tidy(value) : Marshal.dump(value)
+      rescue TypeError
+        value.inspect
+      end
 
       def read_entry(key, **options)
         super.tap { |entry| @hits += 1 if entry && !entry.expired? }
       end
 
       def write_entry(key, entry, **options)
-        @written[key] = entry
+        @written[key] = Written.new(content(entry.value), entry.version, entry.expires_at)
         super
       end
   end

@@ -13,12 +13,18 @@ module WarmCold
     def between(warm, cold)
       return [] if warm == cold
       a, b = [ warm, cold ].map { |text| text.lines.map(&:strip).reject(&:empty?) }
-      only_a, only_b = a - b, b - a
+      only_a, only_b = without(a, b), without(b, a)
       if only_a.empty? && only_b.empty? # the same lines in another order
         index = a.zip(b).index { |x, y| x != y } || b.size
         only_a, only_b = [ a[index].to_s ], [ b[index].to_s ]
       end
       [ only_a.size, only_b.size ].max.times.first(200).map { |i| excerpt(only_a[i].to_s, only_b[i].to_s) }.reject { |x, y| x == y }
+    end
+
+    # Like Array#-, but a line that is there twice has to go twice.
+    def without(lines, others)
+      left = others.tally
+      lines.reject { |line| left[line]&.positive? && left[line] -= 1 }
     end
 
     def shape(pair) = pair.map { |text| text.gsub(/\h{8,}|\d+/, "#") }

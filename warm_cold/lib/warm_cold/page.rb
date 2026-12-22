@@ -10,34 +10,34 @@ module WarmCold
     ADDRESSES = 3
     REMEMBERED = 20
 
-    attr_reader :pieces, :client, :base, :endpoint, :spec, :tables, :files, :seen
-    attr_accessor :cached
+    attr_reader :pieces, :client, :base, :endpoint, :spec, :tables, :files, :seen, :cached_for
 
     def self.observe(request, env, trace, spec)
       pieces, values = Address.new(request.env, env["action_dispatch.request.path_parameters"], trace.lookups).parts
       new("pieces" => pieces, "client" => request.env.slice(*CLIENT), "base" => "#{env["rack.url_scheme"]}://#{env["HTTP_HOST"]}", "endpoint" => Browser.endpoint(env),
-        "spec" => spec, "tables" => trace.reads.to_a, "files" => trace.files.to_a, "seen" => [ values ], "cached" => false)
+        "spec" => spec, "tables" => trace.reads.to_a, "files" => trace.files.to_a, "seen" => [ values ], "cached_for" => [])
     end
 
     def self.load(rows) = rows.map { |row| new(row) }.group_by(&:key).map { |_, same| same.reduce(:merge) }
 
     def initialize(row)
-      @pieces, @client, @base, @endpoint, @spec, @cached = row.values_at("pieces", "client", "base", "endpoint", "spec", "cached")
-      @tables, @files, @seen = row.values_at("tables", "files", "seen").map(&:to_set)
+      @pieces, @client, @base, @endpoint, @spec = row.values_at("pieces", "client", "base", "endpoint", "spec")
+      @tables, @files, @seen, @cached_for = row.values_at("tables", "files", "seen", "cached_for").map(&:to_set)
     end
 
     def merge(other)
       tables.merge(other.tables)
       files.merge(other.files)
       other.seen.each { |values| seen << values if seen.size < REMEMBERED }
-      @spec = other.spec if other.cached && !cached # the example in which the page does use its cache
-      self.cached ||= other.cached
+      @spec = other.spec if other.cached? && !cached? # the example in which the page does use its cache
+      cached_for.merge(other.cached_for)
       self
     end
 
+    def cached? = cached_for.any?
     def key = @key ||= Digest::MD5.hexdigest([ pieces, client.values_at("HTTP_ACCEPT", "HTTP_TURBO_FRAME", "HTTP_X_REQUESTED_WITH") ].inspect)
     def label = "GET #{pieces.map { |piece| piece.is_a?(Array) ? "{#{piece.join(".")}}" : piece }.join}"
-    def to_h = { pieces:, client:, base:, endpoint:, spec:, cached:, tables: tables.to_a, files: files.to_a, seen: seen.to_a }
+    def to_h = { pieces:, client:, base:, endpoint:, spec:, cached_for: cached_for.to_a, tables: tables.to_a, files: files.to_a, seen: seen.to_a }
 
     # Addresses that exist in the database right now, the ones the suite opened first.
     def urls

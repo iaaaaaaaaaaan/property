@@ -3,7 +3,7 @@ module WarmCold
   class Checker
     def initialize
       plan = Log.read("plan").first
-      @pages = Page.load(Log.read("pages")).select(&:cached).index_by(&:key)
+      @pages = Page.load(Log.read("pages")).select(&:cached?).index_by(&:key)
       @claims = plan["claims"] # claim => keys of the pages to compare, nil for all of them
       @viewers = plan["viewers"].to_set
       @budget = plan["budget"]
@@ -25,8 +25,10 @@ module WarmCold
         only = @claims.delete(claim)
         tables = response.trace.writes | jobs.writes
         pages = @pages.values.select { |page| (only.nil? || only.include?(page.key)) && page.tables.intersect?(tables) }
-        visits = pages.flat_map { |page| page.urls.map { |url| Comparison::Visit.new(page, url) } }
-        compare("write", response.endpoint, visits, first: request.viewer, later: request.viewer) { request.replay }
+        [ request.viewer, Viewer.anonymous ].uniq.each do |viewer|
+          visits = pages.select { |page| page.cached_for.include?(viewer.kind) }.flat_map { |page| page.urls.map { |url| Comparison::Visit.new(page, url) } }
+          compare("write", response.endpoint, visits, claim:, first: viewer, later: viewer) { request.replay }
+        end
       end
 
       def viewers(request)
@@ -45,12 +47,12 @@ module WarmCold
         end
       end
 
-      def compare(kind, event, visits, **viewers, &change)
+      def compare(kind, event, visits, claim: nil, **viewers, &change)
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @deadline ||= started + @budget if @budget
         skipped = @deadline && started > @deadline
         found = skipped || visits.empty? ? [] : Comparison.run(visits, **viewers, &change)
-        Log.append("comparisons", kind:, event:, spec: Observer.spec, pages: visits.map { |visit| visit.page.key }.uniq, skipped:, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2))
+        Log.append("comparisons", kind:, claim:, event:, spec: Observer.spec, pages: visits.map { |visit| visit.page.key }.uniq, skipped:, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2))
         found.each do |finding|
           Log.append("findings", kind:, event:, spec: Observer.spec, page: finding.visit.page.label, url: finding.visit.url, cause: finding.cause, expires_in: finding.expires_in&.round, diff: finding.diff)
         end

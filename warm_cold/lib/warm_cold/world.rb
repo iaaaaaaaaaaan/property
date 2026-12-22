@@ -21,11 +21,20 @@ module WarmCold
       def drain
         LIMIT.times do
           job = @jobs.shift or break
-          World.savepoint { ActiveJob::Base.execute(job) }
+          World.savepoint { run(job) }
         rescue HARMLESS
           # A job that fails would be retried or dropped in production; its writes are rolled back here.
         end
       end
+
+      private
+        # A job that sends a request to its own app ends the execution context twice under test, and Rails 8.1 is left without one.
+        def run(job)
+          ActiveJob::Base.execute(job)
+        ensure
+          context = ActiveSupport::ExecutionContext
+          context.flush if context.respond_to?(:flush) && context.to_h.nil?
+        end
     end
 
     module QueueSwap

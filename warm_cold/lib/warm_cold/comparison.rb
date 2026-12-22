@@ -5,24 +5,25 @@ module WarmCold
     Visit = Struct.new(:page, :url)
     Finding = Struct.new(:visit, :cause, :expires_in, :diff, :noise)
 
-    # A change is worth reporting unless the page also differs when nothing changed.
+    # A change is worth reporting unless the page also differs when nothing changed, at the same time of day.
     def self.run(visits, first:, later:, &change)
-      found = World.sandbox { new(first, later).compare(visits, &change) }
+      now = Time.now
+      found = World.sandbox { new(first, later, now).compare(visits, &change) }
       return [] if found.empty?
-      control = World.sandbox { new(later, later).compare(found.map(&:visit)) }.group_by(&:visit)
+      control = World.sandbox { new(later, later, now).compare(found.map(&:visit)) }.group_by(&:visit)
       found.each do |finding|
         noise = finding.noise | control.fetch(finding.visit, []).flat_map { |same| same.diff.map { |pair| Diff.shape(pair) } }
         finding.diff = finding.diff.reject { |pair| noise.include?(Diff.shape(pair)) }.first(6)
       end.reject { |finding| finding.diff.empty? }
     end
 
-    def initialize(first, later) = (@first, @later = first, later)
+    def initialize(first, later, now) = (@first, @later, @now = first, later, now)
 
     def compare(visits, &change)
-      primed, now = Store.new, Time.now
-      before = World.at(now) { primed.in_use { visits.index_with { |visit| open(visit, @first) } } }
-      World.at(now + 2) { primed.in_use { World.with_jobs(&change) } } if change
-      World.at(now + 4) { before.filter_map { |visit, seen| check(visit, seen, primed) if seen.ok? || @first != @later } }
+      primed = Store.new
+      before = World.at(@now) { primed.in_use { visits.index_with { |visit| open(visit, @first) } } }
+      World.at(@now + 2) { primed.in_use { World.with_jobs(&change) } } if change
+      World.at(@now + 4) { before.filter_map { |visit, seen| check(visit, seen, primed) if seen.ok? || @first != @later } }
     end
 
     private

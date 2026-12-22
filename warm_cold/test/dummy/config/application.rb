@@ -4,6 +4,7 @@ require "active_record/railtie"
 require "active_job/railtie"
 require "action_controller/railtie"
 require "action_view/railtie"
+require "actionpack/page_caching/railtie"
 require "warm_cold"
 
 # FIXED=1 is the same app without its planted caching bugs.

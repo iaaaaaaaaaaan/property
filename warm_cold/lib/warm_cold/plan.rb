@@ -6,7 +6,7 @@ module WarmCold
     attr_reader :claims, :viewers
 
     def initialize(pages:, writes:, changed: nil)
-      @pages, @writes, @changed = pages.select(&:cached), writes.uniq { |write| write["claim"] }, changed
+      @pages, @writes, @changed = pages.select(&:cached?), writes.uniq { |write| write["claim"] }, changed
       touched = changed ? @pages.select { |page| page.files.intersect?(changed.to_set) } : @pages
       @viewers = touched.map(&:key)
       @claims = changed ? affected(touched) : @writes.to_h { |write| [ write["claim"], nil ] }

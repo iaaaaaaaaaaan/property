@@ -22,17 +22,25 @@ module WarmCold
       def call(env) = Observer.observe(env) { super(env) }
     end
 
+    # Page caching (actionpack-page_caching) writes files to public/, where the suite and the developer would find them.
+    module NoPageFiles
+      def cache_page(...) = (super unless Observer.aside?)
+    end
+
     class << self
+      def aside? = @aside
+
       def install(app)
         Browser.app = app
         Trace.install
         ActiveJob::Base.singleton_class.prepend(World::QueueSwap)
+        [ ActionController::Base, ActionController::Base.singleton_class ].each { |target| target.prepend(NoPageFiles) if target.method_defined?(:cache_page) }
         @worker = WarmCold.mode == "record" ? Recorder.new : Checker.new
         app.singleton_class.prepend(Hook)
       end
 
       def observe(env, &serve)
-        return serve.call if @aside
+        return serve.call if aside?
         @worker.observe(Request.capture(env), env, &serve)
       end
 
@@ -41,7 +49,7 @@ module WarmCold
         @aside, logins = true, Browser.pending_logins.dup
         World.quietly { yield }
       rescue World::HARMLESS => error
-        Log.append("errors", spec:, error: "#{error.class}: #{error.message.lines.first&.strip}", at: error.backtrace&.first(4))
+        Log.append("errors", spec:, error: "#{error.class}: #{error.message.lines.first&.strip}", at: error.backtrace.to_a.grep(%r{#{Regexp.escape(Rails.root.to_s)}/|warm_cold/lib}).first(8))
       ensure
         Browser.pending_logins.replace(logins)
         @aside = false

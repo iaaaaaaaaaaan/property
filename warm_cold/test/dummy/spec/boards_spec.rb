@@ -16,6 +16,8 @@ RSpec.describe "Boards", type: :request do
   it("has stats") { board; get "/stats"; expect(response.body).to eq("Launch") }
   it("has a page without a cache") { get "/plain"; expect(response).to be_ok }
 
+  it("has a front page for visitors") { reset!; board; get "/front"; expect(response.body).to eq("Boards: Launch") }
+
   it("renames") { patch board_path(board), params: { board: { name: "Relaunch" } }; expect(board.reload.name).to eq("Relaunch") }
   it("moves") { patch move_board_path(board), params: { position: 7 }; expect(board.reload.position).to eq(7) }
 

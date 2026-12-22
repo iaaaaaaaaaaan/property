@@ -8,7 +8,7 @@ module WarmCold
 
     def initialize(findings:, comparisons:, errors:, plan:, pages:)
       @by_design, @findings = findings.partition { |finding| finding["expires_in"]&.<=(BY_DESIGN) }
-      @comparisons, @errors, @plan, @pages = comparisons, errors, plan, pages.select(&:cached)
+      @comparisons, @errors, @plan, @pages = comparisons, errors, plan, pages.select(&:cached?)
     end
 
     def compared = @comparisons.reject { |row| row["skipped"] || row["pages"].empty? }
@@ -40,10 +40,10 @@ module WarmCold
 
       def coverage
         writes, viewers = compared.partition { |row| row["kind"] == "write" }
-        reached, skipped = @comparisons.count { |row| row["kind"] == "write" }, @comparisons.count { |row| row["skipped"] }
-        without = @comparisons.count { |row| row["kind"] == "write" && !row["skipped"] && row["pages"].empty? }
+        reached = @comparisons.map { |row| row["claim"] }.compact.uniq
+        done, skipped = writes.map { |row| row["claim"] }.uniq, @comparisons.count { |row| row["skipped"] }
         never = @pages.reject { |page| compared.any? { |row| row["pages"].include?(page.key) } }
-        [ "", "#{writes.size} writes compared (#{@plan.claims.size} planned, #{reached} reached, #{without} had no cached page open to that user), #{viewers.size} next-viewer comparisons, #{@pages.size - never.size} of #{@pages.size} cached pages.",
+        [ "", "#{done.size} writes compared (#{@plan.claims.size} planned, #{reached.size} reached, the rest touched nothing a cached page reads), #{viewers.size} next-viewer comparisons, #{@pages.size - never.size} of #{@pages.size} cached pages.",
           *("Out of budget: #{skipped} comparisons not made." if skipped.positive?),
           *("Never compared: #{never.map(&:label).first(8).join(", ")}#{" and #{never.size - 8} more" if never.size > 8}" if never.any?),
           *("Changed files that no request in the suite runs: #{@plan.unreached.join(", ")}" if @plan.unreached.any?),

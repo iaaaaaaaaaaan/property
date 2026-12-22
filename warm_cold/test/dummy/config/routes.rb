@@ -6,5 +6,6 @@ Rails.application.routes.draw do
   end
   get "stats", to: "boards#stats"
   get "menu", to: "boards#menu"
+  get "front", to: "fronts#show"
   get "plain", to: "boards#plain"
 end

@@ -5,5 +5,6 @@ gemspec
 gem "rails"
 gem "sqlite3"
 gem "rspec-rails"
+gem "actionpack-page_caching"
 gem "minitest"
 gem "rake"

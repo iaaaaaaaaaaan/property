@@ -35,6 +35,8 @@ bundle exec warm_cold --budget 300          # stop comparing after five minutes,
 
 The first run records which pages and writes your suite has, in `tmp/warm_cold`. Keep that directory between CI runs, and run with `--record` now and then. The gem does nothing in a normal test run.
 
+The suite only drives the app in these runs. Every request is replayed, so an example that expects a call exactly once can fail in `tmp/warm_cold/*.log`; that does not count.
+
 It exits with 1 when something goes stale, and also when it compared nothing.
 
 RSpec and Minitest, fixtures and factories. Integration tests, request specs, and Capybara with `rack_test`.
@@ -57,7 +59,7 @@ The block may also return request headers.
 - Pages no test opens, and writes no test sends. The report lists cached pages it never compared.
 - Pages that are wrong even when rendered from scratch.
 - Changes to templates or helpers. It compares data changes only.
-- Caches outside `Rails.cache` and Action Controller: a CDN, `max-age`, Redis used directly, memoized constants.
+- Caches outside `Rails.cache` and Action Controller: a CDN, page caching to files, `max-age`, Redis used directly, memoized constants.
 - Controller specs, system tests in a real browser, and Sidekiq workers that are not Active Jobs.
 
 An entry that expires within an hour is reported apart, and does not fail the run.

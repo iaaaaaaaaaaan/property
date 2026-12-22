@@ -1,10 +1,8 @@
 module WarmCold
   # First run: which pages the suite opens, which of them use a cache, and which writes it sends.
   class Recorder
-    PROBES = 3 # a page may use its cache only once there is something to list
-
     def initialize
-      @pages, @claims, @probes = {}, Set.new, Hash.new(0)
+      @pages, @claims = {}, Set.new
     end
 
     def observe(request, env)
@@ -18,14 +16,15 @@ module WarmCold
         return unless response[0] == 200 && response[1].to_h.transform_keys(&:downcase)["content-type"].to_s.match?(Browser::TEXT)
         page = Page.observe(request, env, trace, Observer.spec)
         known = @pages[page.key]
-        page.cached = known&.cached || uses_cache?(page, request)
+        kind = request.viewer.kind
+        page.cached_for << kind if !known&.cached_for&.include?(kind) && uses_cache?(request)
         before = known&.to_h
         @pages[page.key] = known ? known.merge(page) : page
         Log.append("pages", @pages[page.key].to_h) if before != @pages[page.key].to_h
       end
 
-      def uses_cache?(page, request)
-        return false if (@probes[page.key] += 1) > PROBES
+      # Asked on every visit until the answer is yes: many pages use a cache only once there is something to list, or only for visitors.
+      def uses_cache?(request)
         store = Store.new
         response = store.in_use { World.sandbox { World.with_jobs { request.replay } } }
         response.trace.conditional || store.written.any?

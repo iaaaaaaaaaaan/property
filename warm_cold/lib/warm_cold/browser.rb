@@ -4,6 +4,7 @@ module WarmCold
   # A person or client: cookies, authorization headers, and a pending Warden login (sign_in from Devise).
   Viewer = Struct.new(:headers, :login) do
     def self.anonymous = new({}, [])
+    def kind = self == Viewer.anonymous ? "signed out" : "signed in"
   end
 
   Response = Struct.new(:status, :body, :headers, :env, :trace) do
@@ -26,9 +27,15 @@ module WarmCold
     end
 
     def read? = %w[ GET HEAD OPTIONS ].include?(env["REQUEST_METHOD"])
-    def viewer = Viewer.new(env.select { |name, _| name.start_with?("HTTP_") && !Page::CLIENT.include?(name) }, login)
+
+    # Test clients send some headers empty, a cookie above all.
+    def viewer = Viewer.new(env.select { |name, value| name.start_with?("HTTP_") && !value.empty? && !Page::CLIENT.include?(name) && !IMPERSONAL.include?(name) }, login)
+
     def replay = Browser.call(Rack::MockRequest.env_for("/", input: input.to_s).merge(env), login)
   end
+
+  # Headers that say nothing about who is asking.
+  IMPERSONAL = %w[ HTTP_VERSION HTTP_REFERER HTTP_ORIGIN HTTP_ACCEPT_ENCODING HTTP_CACHE_CONTROL HTTP_CONNECTION ]
 
   module Browser
     TEXT = %r{\A(text/|application/(json|xml|xhtml|javascript|\w[\w.+-]*\+(json|xml)))}

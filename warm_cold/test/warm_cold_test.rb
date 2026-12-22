@@ -16,7 +16,8 @@ class WarmColdTest < Minitest::Test
       assert_match(/BoardsController#show answers 304 Not Modified\n   after BoardsController#move/, output)
       assert_match(/fragment cards\/index, key toolbar\/boards\/.*\n   for someone else after the first viewer/, output)
       assert_match(/Old on purpose, not counted.*\n   cache key stats: 300 s/, output)
-      assert_match(/FAILED: 3 cached things go stale/, output)
+      assert_match(/cache key front\n   after BoardsController#update: GET \/front/, output)
+      assert_match(/FAILED: 4 cached things go stale/, output)
       refute_match(/cache key menu|\/plain|Error in warm_cold/, output)
     end
   end
@@ -79,6 +80,14 @@ class WarmColdTest < Minitest::Test
       assert_equal 1, status, output
       assert_match(/BoardsController#show answers 304 Not Modified/, output)
       assert_match(/example test\/boards_test.rb:\d+/, output)
+    end
+  end
+
+  def test_writes_nothing_outside_its_own_directory
+    App.open do |app|
+      app.commit "start"
+      app.warm_cold
+      assert_empty app.run("git", "status", "--short").first
     end
   end
 
