@@ -194,6 +194,7 @@ module Proven
       rescue Exception => error # rubocop:disable Lint/RescueException
         raise if Runtime.passes_through?(error)
 
+        error = error.error if error.is_a?(Minitest::UnexpectedError)
         problem(:setup, "setup이 실패했습니다: #{error.class}: #{error.message}")
         nil
       end
@@ -648,10 +649,21 @@ module Proven
       # database for the time or for a random number got an answer Proven does not
       # control. A value written to a cache stays there, outside every state.
       def note_unseen
-        @runtime.unexplorable_jobs.each_key do |adapter|
+        @runtime.unexplorable_jobs.each_key do |how|
           problem(:jobs,
-            "탐색하지 못한 작업(Active Job)이 있습니다. 작업을 받은 큐 어댑터: #{adapter}. Proven은 Rails의 test 큐 어댑터가 " \
-            "받아 둔 작업만 '나중에 실행되는 걸음'으로 탐색합니다. 그 밖의 어댑터로 간 작업이 나중에 하는 일은 확인하지 못했습니다.")
+            case how
+            when :performed
+              "탐색하지 못한 작업(Active Job)이 있습니다. 큐에 들어간 작업이 블록 안에서 그 자리에서 실행됐습니다" \
+              "(perform_enqueued_jobs, assert_performed_jobs, assert_performed_with, assert_emails 같은 도우미나 어댑터의 설정). " \
+              "그러면 '그 작업이 나중에 실행되는 경우'가 세계에서 빠집니다. Proven이 기다리는 작업을 걸음으로 실행하니 그 도우미를 지워 주세요. " \
+              "큐에 들어갔는지는 assert_enqueued_with / assert_enqueued_emails로 단언할 수 있습니다."
+            when :removed
+              "탐색하지 못한 작업(Active Job)이 있습니다. 블록이 큐에서 기다리던 작업을 지웠습니다(clear_enqueued_jobs 등). " \
+              "지워진 작업이 나중에 하는 일은 세계에서 빠집니다."
+            else
+              "탐색하지 못한 작업(Active Job)이 있습니다. 작업을 받은 큐 어댑터: #{how}. Proven은 Rails의 test 큐 어댑터가 " \
+              "받아 둔 작업만 '나중에 실행되는 걸음'으로 탐색합니다. 그 밖의 어댑터로 간 작업이 나중에 하는 일은 확인하지 못했습니다."
+            end)
         end
         @runtime.unseen.each do |kind, (what, *more)|
           shown = what.to_s.gsub(/\s+/, " ").strip[0, 160]
@@ -784,8 +796,7 @@ module Proven
         cut = false
         catch(:enough) do
           until queue.empty?
-            path = queue.shift
-            @pursuit.depth = path.size - 1 if path.size.positive? # shortest first: every shorter one is done
+            path = queue.first # it stays in the queue until all that follows it is in there too
             visit(path, visited).each do |step|
               next cut = true if path.size >= longest
 
@@ -793,9 +804,16 @@ module Proven
               queue << longer
               visit(longer, visited) if suspects.include?(step.key)
             end
+            queue.shift
           end
           @pursuit.depth = longest if cut
           @pursuit.exhausted = !cut
+        end
+        # Stopped on the way. Every execution shorter than the first one still in
+        # the queue has been run; those of its own length too, if none of them is left.
+        if (length = queue.first&.size)
+          done = queue.take_while { |path| path.size == length }.all? { |path| visited.key?(path.map(&:key)) }
+          @pursuit.depth = [done ? length : length - 1, 0].max
         end
       rescue Unsupported, DefinitionError => error
         problem(error.is_a?(Unsupported) ? :unsupported : :definition, error.message)

@@ -38,9 +38,9 @@ module Proven
         # First every file is read once, together, so that a mistake in any of them
         # is reported before anything runs.
         plan = Child.run("증명 파일 읽기", database: database) { survey(files) }
-        plan.flat_map do |file, labels|
+        plan.flat_map do |file, proofs|
           database.settle_schema
-          Child.run("#{relative(file)}의 증명 실행", database: database) { prove(file, labels, database, instant) }
+          Child.run("#{relative(file)}의 증명 실행", database: database) { prove(file, proofs, database, instant) }
         end
       ensure
         without_interruption do
@@ -62,13 +62,28 @@ module Proven
         Process.kill(held, Process.pid) if held
       end
 
-      # Loads one file and runs the proofs the survey found in it.
-      def prove(file, labels, database, instant)
+      # Loads one file and runs the proofs the survey found in it. The survey read
+      # all the files together; here the file is read alone. A proof must come out
+      # the same both times: one that declares less when read alone (because some
+      # class it lists was loaded by another file, say) would be run with less than
+      # its author sees in the file.
+      def prove(file, expected, database, instant)
         load_file(file)
-        proofs = labels.map do |label|
-          Proof.descendants.find { |proof| proof.label == label } or raise DefinitionError,
+        proofs = expected.map do |label, declared|
+          proof = Proof.all.find { |candidate| candidate.label == label } or raise DefinitionError,
             "#{relative(file)}: 증명 #{label}은(는) 다른 증명 파일과 함께 읽을 때만 정의됩니다. " \
             "증명 파일은 혼자서도 읽을 수 있어야 합니다(필요한 파일은 그 안에서 require 하세요)."
+          now = proof.declared
+          unless now == declared
+            only_together = declared - now
+            only_alone = now - declared
+            raise DefinitionError,
+              "#{relative(file)}: 증명 #{label}이(가) 선언하는 내용이, 증명 파일을 모두 함께 읽을 때와 이 파일만 읽을 때 서로 다릅니다" \
+              "(#{[("함께 읽을 때만: #{only_together.join(", ")}" if only_together.any?), ("혼자 읽을 때만: #{only_alone.join(", ")}" if only_alone.any?)].compact.join("; ")}). " \
+              "증명이 무엇을 선언하는지가 그때까지 로드된 클래스나 읽는 순서에 따라 달라지면 안 됩니다" \
+              "(예: ApplicationRecord.descendants로 성질을 만들면, 아직 로드되지 않은 모델은 빠집니다)."
+          end
+          proof
         end
         proofs.map do |proof|
           proof.definition.validate!(proof.label)
@@ -81,12 +96,12 @@ module Proven
       # files define is run. A file that defines nothing, or a path that matches
       # nothing, is an error: leaving it out without a word would read as "verified".
       def survey(files)
-        marks = Proof.descendants.to_h { |proof| [proof, proof.own.mark] }
+        marks = Proof.all.to_h { |proof| [proof, proof.own.mark] }
         found = []
         files.each do |file|
           fresh = load_file(file)
           here = []
-          Proof.descendants.each do |proof|
+          Proof.all.each do |proof|
             mark = proof.own.mark
             if !marks.key?(proof)
               here << proof
@@ -109,11 +124,11 @@ module Proven
           proofs = proofs.select { |proof| proof.runnable? || proof.subclasses.empty? }
           proofs = proofs.select { |proof| proof.label.include?(@only) } if @only
           proofs.each { |proof| proof.definition.validate!(proof.label) }
-          labels = proofs.sort_by { |proof| [proof.source_line.to_i, proof.label] }.map(&:label)
-          repeated = labels.tally.find { |_, count| count > 1 }
+          proofs = proofs.sort_by { |proof| [proof.source_line.to_i, proof.label] }
+          repeated = proofs.map(&:label).tally.find { |_, count| count > 1 }
           raise DefinitionError, "#{relative(file)}: 이름이 같은 증명이 둘 있습니다(#{repeated.first})." if repeated
 
-          [file, labels] unless labels.empty?
+          [file, proofs.map { |proof| [proof.label, proof.declared] }] unless proofs.empty?
         end
         if plan.empty?
           raise DefinitionError, @only ? "이름에 #{@only.inspect}이(가) 들어간 증명이 없습니다." : "실행할 증명이 없습니다."

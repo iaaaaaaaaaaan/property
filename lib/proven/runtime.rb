@@ -126,6 +126,10 @@ module Proven
     ROLLBACK = /\A\s*ROLLBACK\b/i
     # An INSERT: 1 the table, 2 the columns it gives values for (if it lists them), 3 DEFAULT VALUES.
     INSERT = /\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?\s*(DEFAULT\s+VALUES\b)?/im
+    # A date function of SQLite. Given the word 'now' (or 'subsec' alone) as a bound
+    # value, it reads the database's clock just as it does when the word is in the text.
+    TIME_FUNCTION = /\b(?:unixepoch|julianday|datetime|date|time|strftime|timediff)\s*\(/i
+    CLOCK_WORD = /\A\s*(?:now|subsec|subsecond)\s*\z/i
     CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit)\.active_support\z/
     NOTHING = [].freeze
 
@@ -163,6 +167,7 @@ module Proven
       @sorted = {}
       @written = {}
       @meanings = {}
+      @expected = []
       @unexplorable_jobs = Hash.new(0)
       @unseen = {}
       @cache_users = []
@@ -274,6 +279,11 @@ module Proven
       raise
     rescue Minitest::Skip
       Check.new(:error, "확인 블록 안에서는 skip을 쓸 수 없습니다. 참인지 거짓인지를 돌려주세요.", where)
+    rescue Minitest::UnexpectedError => wrapped
+      raise wrapped.error if passes_through?(wrapped.error)
+      return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
+
+      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}", location(wrapped.error, property.block))
     rescue *@failures => failure
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
@@ -332,6 +342,9 @@ module Proven
           adapter = payload[:adapter]
           if test_queue?(adapter)
             @queues << adapter unless @queues.any? { |queue| queue.equal?(adapter) }
+            (payload[:jobs] || [payload[:job]]).each do |job|
+              @expected << job.job_id if job.respond_to?(:successfully_enqueued?) && job.successfully_enqueued?
+            end
           else
             @unexplorable_jobs[adapter.class.name] += 1
           end
@@ -345,7 +358,7 @@ module Proven
 
         sql = payload[:sql].to_s
         judged.clear if judged.size > 10_000
-        kind, ordered, written, removed = judged.fetch(sql) do
+        kind, ordered, written, removed, timed = judged.fetch(sql) do
           write = sql.match(WRITE)
           verb = write && write[1].upcase
           judged[sql] = [
@@ -357,9 +370,11 @@ module Proven
             (write[2].downcase if write && verb != "DELETE"),
             if sql.match?(ROLLBACK) then :all
             elsif write && verb != "INSERT" then write[2].downcase
-            end
+            end,
+            sql.match?(TIME_FUNCTION)
           ]
         end
+        kind = :database_clock if kind.nil? && timed && clock_word_bound?(payload)
         @unseen[kind] ||= [sql] if kind
         note_order(sql, ordered, written, removed) unless ordered.empty? && @sorted.empty? && written.nil?
       end
@@ -531,6 +546,16 @@ module Proven
         Outcome.new(:raised, "skip",
           "행동 안에서는 skip을 쓸 수 없습니다(#{skip.message}). 이 상태에서 할 일이 없으면 next로 블록을 끝내세요",
           location(skip, block), assertions.call)
+      rescue Minitest::UnexpectedError => wrapped
+        # Rails' block assertions (assert_difference, assert_nothing_raised, ...) hand
+        # on what their block raised wrapped like this. It is an exception, not a
+        # failed assertion.
+        error = wrapped.error
+        raise error if passes_through?(error)
+
+        Outcome.new(:raised, error.class.name,
+          "#{error.message} (assert_difference 같은 블록 단언 안에서 난 예외입니다. 예상한 예외라면 assert_raises를 예외가 나는 코드 바로 둘레에 쓰세요)",
+          location(error, block), assertions.call)
       rescue *@failures => failure
         Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call)
       rescue Exception => error # rubocop:disable Lint/RescueException
@@ -633,6 +658,7 @@ module Proven
         @sorted = {}
         @written = {}
         @busy_with = doing
+        @expected = []
         load_queues
         guarded = -> { Thread.handle_interrupt(Stuck => :immediate, &block) }
         body = read_only ? -> { ActiveRecord::Base.while_preventing_writes(true, &guarded) } : guarded
@@ -841,7 +867,8 @@ module Proven
       DRAWN = %w[session_id _csrf_token].freeze
 
       def meaning(cookie, settings)
-        @meanings[cookie.raw] ||=
+        @meanings.clear if @meanings.size > 50_000
+        @meanings[[cookie.raw, @clock.reading]] ||=
           begin
             url = "#{settings[1] ? "https" : "http"}://#{settings[0]}/"
             env = Rails.application.env_config.merge(Rack::MockRequest.env_for(url, "HTTP_COOKIE" => cookie.raw))
@@ -931,6 +958,14 @@ module Proven
       end
 
       # ---- SQL that cannot be followed ---------------------------------------------
+
+      def clock_word_bound?(payload)
+        binds = payload[:type_casted_binds]
+        binds = binds.call if binds.respond_to?(:call)
+        Array(binds).any? { |value| value.is_a?(String) && value.match?(CLOCK_WORD) }
+      rescue StandardError
+        false
+      end
 
       # An INSERT that leaves out a column the database then fills with its own clock.
       # Only the list of columns the statement gives values for counts: the column's
@@ -1033,24 +1068,37 @@ module Proven
 
           @queues << adapter unless @queues.any? { |queue| queue.equal?(adapter) }
           adapter.enqueued_jobs << Marshal.load(Marshal.dump(job.entry))
+          @expected << job.entry["job_id"]
         end
       end
 
       # Moves everything that waits out of the test adapters again: what waited
       # before the block and is still there, and what the block added.
+      #
+      # Every job that waited before the block, and every job the block put on the
+      # queue, must be there now. One that is not was run on the spot or thrown
+      # away - by a test helper (perform_enqueued_jobs, assert_performed_jobs,
+      # assert_emails, clear_enqueued_jobs) or by the adapter's own settings. Either
+      # way, what that job does when it runs later is no longer explored.
       def take_jobs
-        @queues.flat_map do |queue|
-          # The adapter was told (by the app's own configuration) to run jobs on the spot.
-          if queue.performed_jobs.any? && (queue.perform_enqueued_jobs || queue.perform_enqueued_at_jobs)
-            @unexplorable_jobs["#{queue.class.name}(perform_enqueued_jobs 설정으로 즉시 실행)"] += 1
-          end
+        performed = []
+        entries = @queues.flat_map do |queue|
+          performed.concat(queue.performed_jobs.map { |entry| entry["job_id"] })
           queue.performed_jobs.clear
-          entries = queue.enqueued_jobs.dup
+          waiting = queue.enqueued_jobs.dup
           queue.enqueued_jobs.clear
-          entries.map do |entry|
-            data = entry.select { |key, _| key.is_a?(String) }
-            Waiting.new(data.except(*RANDOM_JOB_KEYS).freeze, entry)
-          end
+          waiting
+        end
+        missing = @expected - entries.map { |entry| entry["job_id"] } - performed
+        @expected = []
+        unless @looking
+          # (A job run on the spot may be back on the queue by now: retry_on.)
+          @unexplorable_jobs[:performed] += 1 if performed.any?
+          @unexplorable_jobs[:removed] += 1 if missing.any?
+        end
+        entries.map do |entry|
+          data = entry.select { |key, _| key.is_a?(String) }
+          Waiting.new(data.except(*RANDOM_JOB_KEYS).freeze, entry)
         end
       end
 

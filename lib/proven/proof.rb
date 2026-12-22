@@ -101,8 +101,9 @@ module Proven
     self.file_fixture_path = ::Rails.root.join("test/fixtures/files").to_s if defined?(::Rails) && ::Rails.root
 
     # Instance variables the helpers above keep for themselves. They are never part
-    # of a proof's state. Each comes with the kind of value it may hold: a class
-    # name, nil for "nothing but nil", or :any.
+    # of a proof's state. Each comes with the kind of value the helpers put there
+    # (a class name; nil for "nothing but nil"). Anything else in one of them was
+    # put there by the proof, and would not reach the next block.
     FRAMEWORK_VARIABLES = {
       :@assertions => "Integer",
       :@integration_session => "ActionDispatch::Integration::Session",
@@ -112,10 +113,9 @@ module Proven
       :@request => "ActionDispatch::Request",
       :@response => "ActionDispatch::Response",
       :@html_document => "Nokogiri::XML::Node",
-      :@selected => :any,
-      :@routes => :any,
-      :@original_routes => :any,
-      :@named_routes_configured => :any
+      :@selected => nil,
+      :@routes => "ActionDispatch::Routing::RouteSet",
+      :@original_routes => "ActionDispatch::Routing::RouteSet"
     }.freeze
 
     LIBRARY = File.expand_path("..", __dir__)
@@ -126,6 +126,23 @@ module Proven
 
       # The proof file the runner is loading right now (kept on Proven::Proof itself).
       attr_accessor :loading
+
+      # Every proof class there is, in the order they were made. Ruby itself only
+      # remembers subclasses for as long as something else holds on to them: a proof
+      # made in a loop (Class.new(Proven::Proof) { ... }) and kept nowhere would be
+      # gone at the next garbage collection, and with it everything it was to verify.
+      def all
+        Proof.instance_variable_get(:@all) || Proof.instance_variable_set(:@all, [])
+      end
+
+      # What this proof is made of, in words that can be compared between two
+      # processes that each read the proof files for themselves.
+      def declared
+        made = definition
+        made.properties.map { |property| "#{property.kind} #{property.description.inspect}" } +
+          made.actions.map { |action| "action #{action.name}(#{action.domains.keys.join(", ")})" } +
+          ["setup #{made.setups.size}개"]
+      end
 
       # What this class itself declares.
       def own
@@ -217,6 +234,12 @@ module Proven
         raise DefinitionError, "teardown은 쓰지 않습니다. 데이터베이스와 시계는 Proven이 걸음마다 되돌립니다."
       end
 
+      def fixtures(*)
+        raise DefinitionError,
+          "fixtures는 쓰지 않습니다. 증명의 세계는 빈 데이터베이스에서 시작하고, 처음에 있어야 할 것은 setup do ... end 안에서 만듭니다" \
+          "(세계의 시작이 증명 파일에 전부 보이도록)."
+      end
+
       def method_added(name)
         super
         if name == :setup || name == :teardown
@@ -230,6 +253,7 @@ module Proven
 
       def inherited(subclass)
         super
+        Proof.all << subclass
         frames = caller_locations(1)
         loading = Proof.loading
         frame = frames.find { |candidate| candidate.absolute_path == loading } if loading
@@ -257,6 +281,16 @@ module Proven
 
     def app
       ::Rails.application
+    end
+
+    # Rails' block assertions (assert_difference, assert_changes, ...) reach for
+    # these two when their block raises, to log a hint. There is no test log here.
+    def name
+      self.class.label
+    end
+
+    private def tagged_logger
+      nil
     end
 
     # Every Minitest and Rails assertion ends up here. A failure is remembered even

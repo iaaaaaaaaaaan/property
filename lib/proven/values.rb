@@ -70,6 +70,13 @@ module Proven
         unless value.instance_of?(Hash)
           raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다(보통의 Hash로 바꿔 주세요). #{ALLOWED}"
         end
+        # Only the pairs are carried. A Hash that answers for keys it does not hold
+        # would answer differently in the next block.
+        unless value.default.nil? && value.default_proc.nil? && !value.compare_by_identity?
+          raise DefinitionError,
+            "#{what}: 기본값이 있는 Hash(Hash.new(0), Hash.new { ... })나 compare_by_identity인 Hash는 쓸 수 없습니다. " \
+            "다음 블록에는 키와 값만 전달되어, 없는 키를 물었을 때의 답이 달라집니다. 보통의 Hash에 값을 직접 넣어 주세요."
+        end
         { "hash" => value.map { |key, item| [encode(key, what), encode(item, what)] } }
       when Time, ActiveSupport::TimeWithZone then encode_time(value, what)
       else
@@ -77,6 +84,10 @@ module Proven
           encode_record(value, what)
         elsif value.instance_of?(Date)
           { "date" => value.iso8601 }
+        elsif value.is_a?(Proven::Proof)
+          raise DefinitionError,
+            "#{what}: open_session으로 연 두 번째 브라우저는 다음 블록으로 넘길 수 없습니다. 블록 사이에 이어지는 브라우저는 하나뿐입니다. " \
+            "두 번째 브라우저는 그것을 여는 블록 안에서만 쓰세요."
         else
           raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다. #{ALLOWED}"
         end

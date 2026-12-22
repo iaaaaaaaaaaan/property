@@ -380,6 +380,23 @@ TRAPS = [
     says: "InlineAdapter"
   },
   {
+    # 심은 버그는 PLANTED 의 "취소된 주문에도 포인트를 적립함"과 같다. 작업이 나중에 실행되어야만 드러난다.
+    name: "작업을 그 자리에서 실행하는 도우미(perform_enqueued_jobs)가 가린 작업 버그: 증명됐다고 하지 않는다",
+    changes: [{ file: "app/jobs/award_points_job.rb", change: [%(      next unless order.paid? || order.shipped?\n), ""] }],
+    proofs: ["drain_proof.rb"], exit: 2,
+    verdicts: { "취소된 주문에는 적립 기록이 없다" => "unknown" },
+    says: "그 자리에서 실행됐습니다"
+  },
+  {
+    name: "만료되는 세션 쿠키(expire_after): 올바른 앱을 Proven 탓으로 모름이라고 하지 않는다",
+    add: {
+      "config/initializers/session_store.rb" =>
+        %(Rails.application.config.session_store :cookie_store, key: "_shop_session", expire_after: 30.minutes\n)
+    },
+    proofs: ["timeout_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "행동 list 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
     name: "setup 에서 로그인해 둔 브라우저: 권한 검사가 빠진 앱의 버그가 행동에서 보인다",
     changes: [{ file: "app/controllers/documents_controller.rb", change: SHOW_WITHOUT_CHECK }],
     proofs: ["login_in_setup_proof.rb"], exit: 1, proved_ok: true,
@@ -518,9 +535,54 @@ SCENARIOS = [
     verdicts: unknown.("알림 메일은 출금 횟수보다 많지 않다"), says: "보낸 메일"
   },
   {
-    file: "mail_action_proof.rb", exit: 0,
-    why: "메일은 보내는 행동 안에서 Rails의 메일 도우미(assert_emails)로 확인한다",
-    verdicts: { "잔액은 음수가 되지 않는다" => "proved", "행동 withdraw 안의 단언은 언제나 통과한다" => "proved" }
+    file: "mail_action_proof.rb", exit: 2,
+    why: "deliver_later 메일을 assert_emails로 확인하면(배달 작업을 그 자리에서 실행하므로) 모름이라고 하고, assert_enqueued_emails를 권한다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다", "행동 withdraw 안의 단언은 언제나 통과한다"), says: "assert_enqueued_emails"
+  },
+  {
+    file: "mail_now_proof.rb", exit: 0,
+    why: "그 자리에서 보내는 메일(deliver_now)은 보내는 행동 안에서 assert_emails로 확인한다",
+    verdicts: { "알림은 두 번을 넘지 않는다" => "proved", "행동 remind 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
+    file: "job_performed_proof.rb", exit: 2,
+    why: "행동이 작업을 그 자리에서 실행해 버리면(perform_enqueued_jobs, assert_performed_jobs) 나중에 실행되는 경우를 보지 못했으므로 모름이라고 한다",
+    tally: { "unknown" => 5 }, says: "그 자리에서 실행됐습니다"
+  },
+  {
+    file: "job_cleared_proof.rb", exit: 2,
+    why: "행동이 큐를 비우면(clear_enqueued_jobs) 지워진 작업이 하는 일을 보지 못했으므로 모름이라고 한다",
+    verdicts: unknown.("취소된 주문에는 적립 기록이 없다"), says: "작업을 지웠습니다"
+  },
+  {
+    file: "sql_clock_subsec_proof.rb", exit: 2,
+    why: "SQL이 'subsec'이나 값으로 받은 'now'로 DB의 시계를 읽어도 모름이라고 한다",
+    tally: { "unknown" => 2 }, says: "데이터베이스에게 지금 시각을 물었습니다"
+  },
+  {
+    file: "hash_default_proof.rb", exit: 2,
+    why: "기본값이 있는 Hash는 다음 블록에서 다르게 답하므로, 말없이 기본값을 버리지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "기본값이 있는 Hash"
+  },
+  {
+    file: "reserved_selected_proof.rb", exit: 2,
+    why: "Rails 테스트 도우미가 잠깐 쓰는 이름(@selected, @routes)에 증명이 담은 값도 말없이 잃어버리지 않는다",
+    tally: { "unknown" => 2 }, says: ["@selected", "@routes"]
+  },
+  {
+    file: "block_assertion_raise_proof.rb", exit: 2,
+    why: "assert_difference 블록 안에서 난 예외를 엉뚱한 NameError(tagged_logger)가 아니라 그 예외로 보고한다",
+    tally: { "unknown" => 2 }, says: "ActiveRecord::RecordInvalid: Validation failed"
+  },
+  {
+    file: "untracked_tables_proof.rb", exit: 2,
+    why: "상태로 다루지 않는 표(ar_internal_metadata, SQLite 통계)에 쓰는 세계는 판정하지 않고, 그 표들도 실행 전으로 되돌린다",
+    tally: { "unknown" => 2 }, says: ["표(ar_internal_metadata)", "스키마가 바뀌었습니다"]
+  },
+  {
+    file: "second_browser_proof.rb", exit: 2,
+    why: "open_session으로 연 두 번째 브라우저를 다음 블록으로 넘기려 하면 무엇이 안 되는지 알려 준다",
+    verdicts: unknown.("사용자가 있다"), says: "두 번째 브라우저"
   },
   {
     file: "current_setup_proof.rb", exit: 2,
@@ -876,6 +938,17 @@ SCENARIOS = [
   { file: "def_setup_proof.rb", exit: 3, why: "실행되지 않을 def setup을 말없이 무시하지 않는다", says: "def setup은 실행되지 않습니다" },
   { file: "clock_date_proof.rb", exit: 3, why: "clock에 날짜를 주면 추측하지 않고 거절한다", says: "clock에는 시각을 주세요" },
   { file: "multi_drop", exit: 3, why: "증명이 없는 파일을 말없이 건너뛰지 않는다", says: "증명이 없습니다" },
+  { file: "fixtures_proof.rb", exit: 3, why: "fixtures 선언은 받지 않고, setup에서 만들라고 알려 준다", says: "fixtures는 쓰지 않습니다" },
+  {
+    file: "multi_shifting", exit: 3,
+    why: "함께 읽을 때와 혼자 읽을 때 선언이 달라지는 증명을, 성질을 빠뜨린 채 실행하지 않는다",
+    says: "서로 다릅니다"
+  },
+  {
+    file: "multi_collected", exit: 1,
+    why: "반복문으로 만들어 어디에도 담아 두지 않은 증명이 GC에 쓸려 가도 빠짐없이 실행한다",
+    tally: { "refuted" => 6 }
+  },
   { file: "multi_dup", exit: 3, why: "두 파일이 같은 이름의 증명 클래스를 열면 거절한다", says: "다른 파일" },
   {
     file: "multi_generated", exit: 1,

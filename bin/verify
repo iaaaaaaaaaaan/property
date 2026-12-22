@@ -34,7 +34,7 @@ ROOT = File.expand_path("..", __dir__)
 VERIFY = File.join(ROOT, "verify")
 APP = File.join(VERIFY, "app")
 RAILS_LINES = { "8.0" => "Gemfile", "8.1" => "gemfiles/rails_8_1.gemfile" }.freeze
-STAGES = %w[app engine baseline planted variants traps scenarios interrupts].freeze
+STAGES = %w[app engine baseline planted variants traps scenarios interrupts overlaps].freeze
 WORKERS = Integer(ENV.fetch("VERIFY_WORKERS", "4"))
 
 require File.join(VERIFY, "expectations")
@@ -205,6 +205,58 @@ class Verification
     check("그다음 실행: 먼저 DB를 그 실행 전 내용으로 되돌리고, 그렇게 했다고 알린다", problems.empty?, "#{problems.join("; ")}\n#{out}")
   end
 
+  # 두 실행이 같은 데이터베이스를 쓰려 할 때. 거절당한 실행은 아무 흔적도 남기지 않아야 하고,
+  # 같은 파일을 다른 이름(심볼릭 링크)으로 가리켜도 겹친다는 것을 알아봐야 한다.
+  def overlaps
+    section "overlaps: 다른 실행과 겹칠 때"
+    directory = copy_app("w0-overlap")
+    out, status = sh(directory, "bin/rails", "test")
+    raise "복사한 앱의 자체 테스트가 실패했습니다:\n#{out}" unless status.success?
+
+    before = database_fingerprint(directory)
+    still = File.join(VERIFY, "scenarios", "still_world_proof.rb")
+
+    # 이 앱의 두 번째 데이터베이스(test_audit)를 다른 실행이 잡고 있다. 첫 번째 데이터베이스에는 이미
+    # 사본과 잠금을 만들어 둔 뒤에 거절당한다.
+    audit_lock = File.join(directory, "storage", "test_audit.sqlite3.proven-lock")
+    held = File.open(audit_lock, File::RDWR | File::CREAT, 0o644)
+    held.flock(File::LOCK_EX)
+    _, exit_code, out = proven(directory, still)
+    left = leftovers(directory) - [File.basename(audit_lock)]
+    check("다른 실행이 두 번째 DB를 쓰는 중: 거절하고(종료 코드 3), 첫 번째 DB 옆에 사본도 잠금 파일도 남기지 않는다",
+      exit_code == 3 && out.include?("다른 Proven 실행이") && left.empty? && database_fingerprint(directory) == before,
+      "종료 코드 #{exit_code.inspect}, 남은 파일 #{left.inspect}\n#{out}")
+    held.close
+    File.delete(audit_lock)
+
+    # 그 뒤에 개발자가 테스트 DB를 바꿨다. 다음 실행이 거절당한 실행의 옛 사본으로 그것을 덮어쓰면 안 된다.
+    sh(directory, "bin/rails", "runner", "-e", "test", %(User.create!(name: "kept by the developer")))
+    changed = database_fingerprint(directory)
+    _, exit_code, out = proven(directory, still)
+    check("그 뒤에 개발자가 바꾼 테스트 DB를, 다음 실행이 옛 사본으로 덮어쓰지 않는다",
+      exit_code == 0 && changed != before && database_fingerprint(directory) == changed && leftovers(directory).empty?,
+      "종료 코드 #{exit_code.inspect}, DB가 바뀐 채로 남음 #{database_fingerprint(directory) == changed}, 남은 파일 #{leftovers(directory).inspect}\n#{out}")
+
+    # 두 체크아웃이 테스트 DB 파일 하나를 함께 쓴다(한쪽은 심볼릭 링크). 한쪽이 실행 중이면 다른 쪽은 거절해야 한다.
+    linked = copy_app("w0-linked")
+    out, status = sh(linked, "bin/rails", "db:schema:load", env: { "RAILS_ENV" => "test" })
+    raise "스키마를 읽지 못했습니다:\n#{out}" unless status.success?
+
+    FileUtils.rm_f(Dir[File.join(linked, "storage", "test.sqlite3*")])
+    File.symlink(File.join(directory, "storage", "test.sqlite3"), File.join(linked, "storage", "test.sqlite3"))
+    pid, log = started(directory, File.join(VERIFY, "scenarios", "interrupt_proof.rb"))
+    _, exit_code, out = proven(linked, still)
+    Process.kill("INT", -pid)
+    Process.wait(pid)
+    problems = []
+    problems << "종료 코드 #{exit_code.inspect} (기대 3)" unless exit_code == 3
+    problems << "거절하는 말이 없음" unless out.include?("다른 Proven 실행이")
+    problems << "테스트 DB가 실행 전과 다르다" unless database_fingerprint(directory) == changed
+    problems << "임시 파일이 남았다(#{(leftovers(directory) + leftovers(linked)).join(", ")})" unless (leftovers(directory) + leftovers(linked)).empty?
+    check("같은 DB 파일을 심볼릭 링크로 가리키는 다른 체크아웃에서 실행: 겹친다는 것을 알고 거절한다", problems.empty?,
+      "#{problems.join("; ")}\n#{out}\n--- 먼저 시작한 실행 ---\n#{File.read(log)}")
+  end
+
   private
     # ---- expectations -------------------------------------------------------
 
@@ -324,8 +376,9 @@ class Verification
         actual = verdicts.map { |verdict| verdict["status"] }.tally
         problems << "판정 개수 #{actual} (기대 #{expected[:tally]})" unless actual == expected[:tally]
       end
-      if expected[:says] && !"#{report && JSON.generate(report)}\n#{out}".include?(expected[:says])
-        problems << "설명에 #{expected[:says].inspect}이(가) 없음"
+      said = "#{report && JSON.generate(report)}\n#{out}"
+      Array(expected[:says]).each do |words|
+        problems << "설명에 #{words.inspect}이(가) 없음" unless said.include?(words)
       end
       if expected[:states]
         actual = report && report["proofs"].map { |proof| proof["search"]["states"] }
@@ -368,14 +421,7 @@ class Verification
     # Starts proven on the slow proof, waits until it is exploring, sends the signal,
     # and returns how it ended, what it printed and which of its processes are still alive.
     def interrupted(directory, proof, signal, target)
-      log = File.join(directory, "tmp", "interrupt.log")
-      FileUtils.mkdir_p(File.dirname(log))
-      pid = Process.spawn(environment(directory), "bundle", "exec", "proven", proof, chdir: directory, pgroup: true, out: log, err: log)
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 120
-      until leftovers(directory).any? { |file| file.end_with?(".proven-original") } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        sleep 0.05
-      end
-      sleep 1.5
+      pid, log = started(directory, proof)
       case target
       when :group then Process.kill(signal, -pid)
       when :main then Process.kill(signal, pid)
@@ -390,6 +436,19 @@ class Verification
         alive = group(pid)
       end
       [status, File.read(log), alive]
+    end
+
+    # Starts proven (in a process group of its own) and returns once it is exploring.
+    def started(directory, proof)
+      log = File.join(directory, "tmp", "interrupt.log")
+      FileUtils.mkdir_p(File.dirname(log))
+      pid = Process.spawn(environment(directory), "bundle", "exec", "proven", proof, chdir: directory, pgroup: true, out: log, err: log)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 120
+      until leftovers(directory).any? { |file| file.end_with?(".proven-original") } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        sleep 0.05
+      end
+      sleep 1.5
+      [pid, log]
     end
 
     def group(pgid)

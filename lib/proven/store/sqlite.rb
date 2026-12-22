@@ -14,7 +14,8 @@ module Proven
 
       # How SQL asks the database's own clock. That clock neither stands still nor
       # follows travel, so whatever is computed from it is outside what Proven sees.
-      CLOCK = /\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b|'now'|\b(?:unixepoch|julianday|datetime|date|time)\s*\(\s*\)|\bstrftime\s*\(\s*'[^']*'\s*\)/i
+      # ('subsec' given where the time belongs means "now, with its fraction".)
+      CLOCK = /\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b|'\s*(?:now|subsec|subsecond)\s*'|\b(?:unixepoch|julianday|datetime|date|time)\s*\(\s*\)|\bstrftime\s*\(\s*'[^']*'\s*\)/i
 
       ORIGINAL = ".proven-original"
       LOCK = ".proven-lock"
@@ -34,6 +35,9 @@ module Proven
         unless File.exist?(@path)
           raise Unsupported, "데이터베이스 파일이 없습니다: #{@path} (bin/rails db:test:prepare로 만들 수 있습니다)"
         end
+        # The file itself, whatever name it was reached by: two checkouts that share
+        # one database through a link must find each other's lock and copy.
+        @path = File.realpath(@path)
 
         @internal_tables = internal_tables
         @inserts = {}
@@ -76,6 +80,12 @@ module Proven
             @tables.each do |table|
               tables[table.name], parts[table.name] = intern(table.name, db.execute(table.select_sql))
             end
+            unless (now = read_untracked) == @untracked
+              changed = @untracked_tables.reject { |table| now[table] == @untracked[table] }
+              raise Unsupported,
+                "앱이 Proven이 상태로 다루지 않는 표(#{changed.join(", ")})의 내용을 바꿨습니다. " \
+                "Rails가 스키마를 관리하는 표와 SQLite의 통계 표는 걸음마다 되돌리지 않으므로, 그 내용에 기대는 세계는 확인할 수 없습니다."
+            end
             sequences = read_sequences
             header = read_header
           end
@@ -105,6 +115,12 @@ module Proven
 
       def schema_changed?
         schema_version != @schema_version
+      end
+
+      # True if a table that is not part of the state no longer holds what it held
+      # when the run began.
+      def untracked_changed?
+        read_untracked != @untracked
       end
 
       # Makes the database hold exactly +target+. +current+ is what it holds now, if
@@ -137,14 +153,11 @@ module Proven
 
       # Returns a note for the developer if a copy left by an earlier run was used.
       def keep_original
-        @lock = File.open(@path + LOCK, File::RDWR | File::CREAT, 0o644)
-        unless @lock.flock(File::LOCK_EX | File::LOCK_NB)
-          @lock.close
-          @lock = nil
-          raise Unsupported, "다른 Proven 실행이 같은 데이터베이스(#{@path})를 쓰고 있습니다. 끝난 뒤에 다시 실행해 주세요."
-        end
-
+        take_lock
         note = recover_original
+        # From here on the database is as the developer left it, and until the new
+        # copy is in place there is nothing a later run would have to put back.
+        @recovered = true
         sweep(original_path + ".tmp")
         copy = SQLite3::Database.new(original_path + ".tmp")
         begin
@@ -183,6 +196,23 @@ module Proven
         @lock = nil
       end
 
+      # Gives up a keep_original that did not get to its end (or whose run is being
+      # called off before anything was changed). If the database is known to be as
+      # it was found, no copy is left behind. If even that is not known - the run
+      # was stopped while an older copy was being put back - that copy stays, for
+      # the next run to finish the job.
+      def abandon_original
+        return unless @lock
+
+        if @recovered
+          sweep(original_path + ".tmp")
+          sweep(original_path)
+          File.delete(@lock.path) if File.exist?(@lock.path)
+        end
+        @lock.close
+        @lock = nil
+      end
+
       def close
         suspend
         @lock&.close
@@ -190,6 +220,25 @@ module Proven
       end
 
       private
+        # One run at a time. The lock is on a file beside the database; a run that
+        # finishes deletes that file, so having the lock only counts if the file is
+        # still the one at that path.
+        def take_lock
+          3.times do
+            lock = File.open(@path + LOCK, File::RDWR | File::CREAT, 0o644)
+            unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+              lock.close
+              raise Unsupported, "다른 Proven 실행이 같은 데이터베이스(#{@path})를 쓰고 있습니다. 끝난 뒤에 다시 실행해 주세요."
+            end
+            if File.exist?(lock.path) && File.stat(lock.path).ino == lock.stat.ino
+              @lock = lock
+              return
+            end
+            lock.close
+          end
+          raise Unsupported, "데이터베이스(#{@path})의 잠금 파일을 잡지 못했습니다. 다른 Proven 실행이 막 끝나는 중일 수 있습니다. 다시 실행해 주세요."
+        end
+
         # The engine's own connection, opened when first needed.
         def db
           @db ||= begin
@@ -219,6 +268,12 @@ module Proven
             raise Unsupported, "뷰(#{clocked.join(", ")})가 데이터베이스의 현재 시각을 씁니다. 그 시각은 Proven이 멈춰 둔 시계를 따르지 않습니다."
           end
 
+          # Tables that are not part of any state: the ones Rails keeps its own records
+          # in, and SQLite's statistics. Nothing is meant to write to them during a run.
+          @untracked_tables = @schema
+            .select { |type, name, *| type == "table" && (@internal_tables.include?(name) || name.match?(/\Asqlite_stat\d\z/)) }
+            .map { |_, name, *| name }.freeze
+          @untracked = read_untracked
           @has_sequences = @schema.any? { |type, name, *| type == "table" && name == "sqlite_sequence" }
           @clock_defaults = {}
           @time_columns = {}
@@ -272,6 +327,10 @@ module Proven
 
         def schema_version
           db.get_first_value("PRAGMA schema_version")
+        end
+
+        def read_untracked
+          @untracked_tables.to_h { |table| [table, db.execute("SELECT * FROM #{quote(table)} ORDER BY rowid")] }
         end
 
         # Two numbers an app may keep in the file's header. They are state as well.

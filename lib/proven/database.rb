@@ -52,10 +52,19 @@ module Proven
 
     # Sets aside the databases as they were found. From here on put_back returns
     # them to exactly that, whatever happens in between.
+    #
+    # If that cannot be done for every database (another run holds one of them, or
+    # the run is interrupted halfway), nothing has been changed yet, and the copies
+    # already made are taken away again: a copy left lying would be put back by the
+    # next run, over whatever the developer has done to the database since.
     def keep_original
       @stores.each { |store| @notes << store.keep_original }
       @notes.compact!
       @original = snapshot
+    rescue Exception # rubocop:disable Lint/RescueException
+      @stores.each(&:abandon_original)
+      @original = nil
+      raise
     end
 
     # Puts every database back as it was found, and makes sure of it by reading it.
@@ -69,6 +78,7 @@ module Proven
         raise Unsupported, "schema" if @stores.any?(&:schema_changed?)
 
         restore(@original)
+        raise Unsupported, "untracked" if @stores.any?(&:untracked_changed?)
       rescue Proven::Error, SQLite3::Exception
         # The rows could not simply be put back. Copy the files back whole.
         @current = nil
@@ -84,10 +94,11 @@ module Proven
       @original = nil
     end
 
-    # Undoes a change of schema that a proof left behind, so that the next proof
-    # starts from databases the engine can follow.
+    # Undoes what a proof left behind and the engine does not put back step by
+    # step - a change of schema, a write to a table that is not part of the state -
+    # so that the next proof starts from the databases as they were found.
     def settle_schema
-      return unless @original && @stores.any?(&:schema_changed?)
+      return unless @original && @stores.any? { |store| store.schema_changed? || store.untracked_changed? }
 
       @current = nil
       @stores.each(&:restore_original)
@@ -102,6 +113,7 @@ module Proven
       pools.each do |pool|
         config = pool.db_config
         path = config.adapter.to_s == "sqlite3" && File.expand_path(config.database.to_s, Rails.root)
+        path = File.realpath(path) if path && File.exist?(path)
         return "#{config.adapter} #{config.database}" unless path && @stores.any? { |store| store.path == path }
       end
       @known_pools = pools
