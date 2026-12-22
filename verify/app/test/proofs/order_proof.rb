@@ -1,4 +1,6 @@
 # 주문과 재고: 재고는 사라지거나 불어나지 않고, 주문은 정해진 순서로만 상태가 바뀐다.
+# 결제하면 포인트 적립 작업(AwardPointsJob)이 큐에 들어간다. 그 작업은 결제 직후에 실행될 수도,
+# 주문이 배송되거나 취소된 뒤에야 실행될 수도 있다. Proven은 그 모든 순서를 살펴본다.
 class OrderProof < Proven::Proof
   setup do
     @buyer = User.create!(name: "buyer")
@@ -45,6 +47,18 @@ class OrderProof < Proven::Proof
 
   always "주문 수량은 언제나 1 이상이다" do
     Order.where("quantity < 1").none?
+  end
+
+  always "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다" do
+    User.all.all? { |user| user.points == user.orders.where.not(points_awarded_at: nil).sum(:quantity) }
+  end
+
+  always "취소된 주문에는 적립 기록이 없다" do
+    Order.cancelled.where.not(points_awarded_at: nil).none?
+  end
+
+  sometimes "포인트가 적립된다" do
+    User.where("points > 0").exists?
   end
 
   sometimes "주문이 배송까지 간다" do

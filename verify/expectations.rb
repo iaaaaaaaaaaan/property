@@ -14,6 +14,9 @@ BASELINE = {
     "재고와 취소되지 않은 주문 수량을 합치면 언제나 처음 재고(2)다" => "proved_within_bounds",
     "배송된 주문은 취소되지 않는다" => "proved_within_bounds",
     "주문 수량은 언제나 1 이상이다" => "proved_within_bounds",
+    "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다" => "proved_within_bounds",
+    "취소된 주문에는 적립 기록이 없다" => "proved_within_bounds",
+    "포인트가 적립된다" => "proved",
     "주문이 배송까지 간다" => "proved",
     "취소한 뒤 재고가 모두 돌아온다" => "proved"
   },
@@ -77,6 +80,23 @@ PLANTED = [
     change: ["numericality: { only_integer: true, greater_than: 0 }", "numericality: { only_integer: true, greater_than_or_equal_to: 0 }"],
     proof: "order_proof.rb", reenact: "order.rb",
     refutes: "주문 수량은 언제나 1 이상이다"
+  },
+  # 아래 둘은 큐 작업이 "나중에" 실행되는 순서를 탐색해야만 드러난다.
+  {
+    name: "취소된 주문에도 포인트를 적립함(작업이 주문 상태를 다시 확인하지 않음)",
+    file: "app/jobs/award_points_job.rb",
+    change: [%(      next unless order.paid? || order.shipped?\n), ""],
+    proof: "order_proof.rb", reenact: "order.rb",
+    refutes: "취소된 주문에는 적립 기록이 없다",
+    needs_job_step: true
+  },
+  {
+    name: "취소해도 적립한 포인트를 회수하지 않음",
+    file: "app/models/order.rb",
+    change: [%(      user.decrement!(:points, quantity) if points_awarded_at\n), ""],
+    proof: "order_proof.rb", reenact: "order.rb",
+    refutes: "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다",
+    needs_job_step: true
   },
   {
     name: "문서 보기에서 권한 검사를 빠뜨림",
@@ -145,7 +165,7 @@ SCENARIOS = [
     file: "raising_action_proof.rb", exit: 2,
     why: "행동이 예상 못 한 예외로 끝나면 증명됐다고 하지 않는다",
     verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "예외로 끝났습니다"
+    says: "예외로 끝난 행동"
   },
   {
     file: "writing_check_proof.rb", exit: 2,
@@ -187,10 +207,55 @@ SCENARIOS = [
     says: "재현되지 않았습니다"
   },
   {
-    file: "jobs_proof.rb", exit: 2,
-    why: "큐에 들어간 작업이 나중에 할 일은 아직 탐색하지 못하므로 모름이라고 한다",
+    file: "jobs_proof.rb", exit: 0,
+    why: "큐에 들어간 작업은 '나중에 언제든 실행되는 걸음'으로 탐색한다",
+    verdicts: {
+      "잔액은 음수가 되지 않는다" => "proved_within_bounds",
+      "충전을 요청했지만 아직 잔액이 그대로인 순간이 있다" => "proved",
+      "작업이 실행되어 잔액이 늘어난다" => "proved"
+    },
+    says: "(작업) ProvenScenarioTopUpJob(Account#1)"
+  },
+  {
+    file: "job_inline_proof.rb", exit: 2,
+    why: "test 어댑터가 아닌 큐로 간 작업은 탐색할 수 없으므로 모름이라고 한다",
     verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: "Active Job"
+    says: "InlineAdapter"
+  },
+  {
+    file: "job_raising_proof.rb", exit: 2,
+    why: "작업이 예외로 끝나면(다시 시도될지 알 수 없으므로) 증명됐다고 하지 않는다",
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: "예외로 끝난 작업"
+  },
+  {
+    file: "job_id_proof.rb", exit: 2,
+    why: "작업이 무작위 id를 DB에 남기면 모름이라고 한다",
+    verdicts: { "문서는 하나다" => "unknown" },
+    says: "다시 실행했더니 결과가 달랐습니다"
+  },
+  {
+    file: "job_scheduled_proof.rb", exit: 0,
+    why: "예약된 작업은 시계를 예약 시각으로 옮긴 뒤에 실행하고, 그렇게 했다고 알린다",
+    verdicts: { "예약한 작업은 예약 시각보다 먼저 실행되지 않는다" => "proved", "예약한 작업이 실행된다" => "proved" },
+    says: "시계를 그 예약 시각으로 옮김"
+  },
+  {
+    file: "job_in_check_proof.rb", exit: 2,
+    why: "확인 블록이 작업을 큐에 넣으면 모름이라고 한다",
+    verdicts: { "사용자가 있다" => "unknown" },
+    says: "확인 블록이 작업을 큐에 넣었습니다"
+  },
+  {
+    file: "clock_in_check_proof.rb", exit: 2,
+    why: "확인 블록이 시계를 움직이면 모름이라고 한다",
+    verdicts: { "사용자가 있다" => "unknown" },
+    says: "확인 블록이 시계를 움직였습니다"
+  },
+  {
+    file: "fractional_clock_proof.rb", exit: 0,
+    why: "1초보다 잘게 움직인 시계도 정확히 되돌린다",
+    verdicts: { "시계는 문서에 적힌 횟수만큼만 0.25초씩 흘렀다" => "proved", "0.75초가 흐른다" => "proved" }
   },
   {
     file: "frozen_clock_proof.rb", exit: 0,

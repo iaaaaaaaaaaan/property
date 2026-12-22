@@ -3,10 +3,10 @@
 module Proven
   # Everything one proof's run established, and on what footing.
   class Result
-    World = Struct.new(:initial_rows, :actions, :bounds, :clock)
+    World = Struct.new(:initial_rows, :actions, :bounds, :clock, :jobs, :scheduled_jobs)
     Stats = Struct.new(
       :states, :transitions, :cut, :longest_path, :closed, :stopped, :complete_depth,
-      :rechecked, :actions, :seconds
+      :rechecked, :actions, :seconds, :rechecked_checks, :audited
     )
     ActionStats = Struct.new(:runs, :changed, :failed, :raised, :cut, :assertions)
 
@@ -26,8 +26,9 @@ module Proven
       verdicts.any?(&:refuted?)
     end
 
+    # Anything short of a clean answer for everything that was asked.
     def unknown?
-      verdicts.any?(&:unknown?) || verdicts.empty?
+      verdicts.any?(&:unknown?) || verdicts.empty? || problems.any?
     end
   end
 end

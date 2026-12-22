@@ -6,12 +6,16 @@ module Proven
   class Runner
     DEFAULT_GLOBS = ["test/proofs/**/*_proof.rb", "spec/proofs/**/*_proof.rb", "proofs/**/*_proof.rb"].freeze
 
+    # Things the developer should be told that are not about any one proof.
+    attr_reader :notes
+
     def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false)
       @keep_going = keep_going
       @paths = paths
       @budget = budget
       @only = only
       @progress = progress
+      @notes = []
     end
 
     def run
@@ -22,40 +26,103 @@ module Proven
       proofs = load_proofs
       instant = Time.now.utc.change(usec: 0)
       database = Database.open
-      original = database.snapshot
       begin
+        database.keep_original
+        @notes.concat(database.notes)
         proofs.map do |proof|
+          database.settle_schema
           Explorer.new(proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going).run
         end
       ensure
-        database.restore(original)
-        database.close
+        without_interruption do
+          database.put_back
+          database.close
+        end
       end
     end
 
     private
+      # Ctrl-C while the databases are being put back would leave them half done.
+      # The signal is held until that is finished, and then delivered as usual.
+      def without_interruption
+        held = nil
+        previous = %w[INT TERM HUP].to_h { |signal| [signal, Signal.trap(signal) { held ||= signal }] }
+        yield
+      ensure
+        previous&.each { |signal, handler| Signal.trap(signal, handler || "DEFAULT") }
+        Process.kill(held, Process.pid) if held
+      end
+
+      # Everything the given files define is run. A file that defines nothing, or a
+      # path that matches nothing, is an error: leaving it out without a word would
+      # read as "verified".
       def load_proofs
         files = proof_files
-        raise DefinitionError, "증명 파일을 찾지 못했습니다(찾은 곳: #{(@paths.empty? ? DEFAULT_GLOBS : @paths).join(", ")})." if files.empty?
+        marks = Proof.descendants.to_h { |proof| [proof, proof.own.mark] }
+        loaded = []
+        files.each do |file|
+          fresh = load_file(file)
+          found = false
+          Proof.descendants.each do |proof|
+            mark = proof.own.mark
+            if !marks.key?(proof)
+              loaded << proof
+              found = true
+            elsif marks[proof] != mark
+              raise DefinitionError,
+                "#{relative(file)}이(가) 다른 파일(#{relative(proof.source_file)})에서 정의한 증명 #{proof.label}에 내용을 더했습니다. " \
+                "같은 이름의 증명 클래스가 두 파일에 있지 않은지 확인하세요. 증명 하나는 한 파일에 적어 주세요."
+            end
+            marks[proof] = mark
+          end
+          next if found || !fresh
 
-        files.each { |file| require file }
-        proofs = Proof.descendants.select(&:runnable?).select { |proof| files.include?(proof.source_file) }
-        proofs = proofs.select { |proof| proof.name.to_s.include?(@only) } if @only
-        raise DefinitionError, "실행할 증명이 없습니다." if proofs.empty?
+          raise DefinitionError, "#{relative(file)}: 증명이 없습니다(Proven::Proof를 상속한 클래스를 찾지 못했습니다)."
+        end
 
-        proofs.sort_by { |proof| [proof.source_file.to_s, proof.name.to_s] }
+        # A class with nothing to verify is only left out if other proofs build on it.
+        proofs = loaded.select { |proof| proof.runnable? || proof.subclasses.empty? }
+        proofs = proofs.select { |proof| proof.label.include?(@only) } if @only
+        if proofs.empty?
+          raise DefinitionError, @only ? "이름에 #{@only.inspect}이(가) 들어간 증명이 없습니다." : "실행할 증명이 없습니다."
+        end
+
+        proofs.each { |proof| proof.definition.validate!(proof.label) }
+        proofs.sort_by { |proof| [proof.source_file.to_s, proof.source_line.to_i, proof.label] }
+      end
+
+      # Returns false if the file had been loaded before (by another proof file, say).
+      def load_file(file)
+        Proof.loading = file
+        require file
+      rescue ScriptError, StandardError => error
+        raise if error.is_a?(Proven::Error)
+
+        frame = error.backtrace_locations&.find { |candidate| candidate.absolute_path == file }
+        where = frame ? "#{relative(file)}:#{frame.lineno}" : relative(file)
+        raise DefinitionError, "증명 파일을 읽지 못했습니다(#{where}): #{error.class}: #{error.message}"
+      ensure
+        Proof.loading = nil
       end
 
       def proof_files
         patterns = @paths.empty? ? DEFAULT_GLOBS : @paths
-        patterns.flat_map do |pattern|
+        files = patterns.flat_map do |pattern|
           path = File.expand_path(pattern, Rails.root)
-          if File.directory?(path)
-            Dir[File.join(path, "**/*_proof.rb")]
-          else
-            Dir[path]
+          matched = File.directory?(path) ? Dir[File.join(path, "**/*_proof.rb")] : Dir[path]
+          if matched.empty? && !@paths.empty?
+            raise DefinitionError,
+              File.directory?(path) ? "#{pattern} 아래에 증명 파일(*_proof.rb)이 없습니다." : "증명 파일을 찾지 못했습니다: #{pattern}"
           end
-        end.map { |file| File.realpath(file) }.uniq.sort
+          matched
+        end
+        raise DefinitionError, "증명 파일을 찾지 못했습니다(찾은 곳: #{patterns.join(", ")})." if files.empty?
+
+        files.map { |file| File.realpath(file) }.uniq.sort
+      end
+
+      def relative(path)
+        path.to_s.delete_prefix("#{Rails.root}/")
       end
   end
 end

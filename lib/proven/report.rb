@@ -15,9 +15,10 @@ module Proven
     MARKS = { proved: "✔", proved_within_bounds: "✔", refuted: "✘", unknown: "?" }.freeze
     COLORS = { proved: 32, proved_within_bounds: 32, refuted: 31, unknown: 33 }.freeze
 
-    def initialize(results, color: false)
+    def initialize(results, color: false, notes: [])
       @results = results
       @color = color
+      @notes = notes
     end
 
     def text
@@ -27,23 +28,33 @@ module Proven
         lines << ""
       end
       lines << summary_line
+      @notes.each { |note| lines << "#{paint("주의", 33)}  #{note}" }
       lines << unverified_rails unless Proven.verified_rails?
       lines.join("\n")
     end
 
+    # Verdicts by status, plus what stands in the way of calling the run clean:
+    # problems, and proofs that had nothing to verify.
     def summary
       counts = Hash.new(0)
-      @results.each { |result| result.verdicts.each { |verdict| counts[verdict.status] += 1 } }
+      @results.each do |result|
+        result.verdicts.each { |verdict| counts[verdict.status] += 1 }
+        counts[:problems] += result.problems.size
+        counts[:nothing_to_verify] += 1 if result.verdicts.empty?
+      end
       counts
     end
 
     def json
       JSON.pretty_generate(
-        "proven" => VERSION,
-        "rails" => Rails.version,
-        "rails_verified" => Proven.verified_rails?,
-        "summary" => summary.transform_keys(&:to_s),
-        "proofs" => @results.map { |result| result_hash(result) }
+        plain(
+          "proven" => VERSION,
+          "rails" => Rails.version,
+          "rails_verified" => Proven.verified_rails?,
+          "summary" => summary.transform_keys(&:to_s),
+          "notes" => @notes,
+          "proofs" => @results.map { |result| result_hash(result) }
+        )
       )
     end
 
@@ -61,7 +72,7 @@ module Proven
         lines << ""
         result.verdicts.each { |verdict| lines.concat(verdict_lines(verdict)) }
         if result.verdicts.empty?
-          lines << "  #{paint("? 모름", 33)}  확인할 성질이 하나도 없습니다(always, sometimes, 또는 행동 안의 단언)."
+          lines << "  #{paint("? 판정 없음", 33)}  확인할 성질이 하나도 없습니다(always, sometimes, 또는 행동 안의 단언)."
         end
         result.problems.each { |problem, trace| lines.concat(problem_lines(problem, trace)) }
         result.notes.each { |note| lines << "  #{paint("주의", 33)}  #{note}" }
@@ -70,15 +81,25 @@ module Proven
 
       def world_lines(result)
         world = result.world
-        rows = world.initial_rows.map { |table, count| "#{table} #{count}행" }.join(", ")
-        lines = ["  세계   시작: #{rows.empty? ? "빈 데이터베이스" : rows}"]
+        rows =
+          if world.initial_rows.nil? then "(setup이 끝나지 않아 알 수 없음)"
+          elsif world.initial_rows.empty? then "빈 데이터베이스"
+          else world.initial_rows.map { |table, count| "#{table} #{count}행" }.join(", ")
+          end
+        lines = ["  세계   시작: #{rows}"]
         world.actions.each_with_index do |(name, arguments), index|
           shown = arguments.map { |argument, description| "#{argument}: #{description}" }.join(", ")
           lines << "         #{index.zero? ? "행동:" : "     "} #{name}(#{shown})"
         end
         lines << "         행동: 없음" if world.actions.empty?
+        if world.jobs.any?
+          lines << "         작업: #{world.jobs.join(", ")} — 큐에 들어간 뒤 언제든, 다른 걸음들 사이 어느 순서로든 실행될 수 있다고 봄"
+        end
         world.bounds.each { |bound| lines << "         범위: #{bound.inspect}인 상태만" }
         lines << "         시계: #{world.clock.utc.strftime("%Y-%m-%d %H:%M:%S UTC")}에 멈춰 있음"
+        if world.scheduled_jobs
+          lines << "               예약된 작업을 실행할 때는 시계를 그 예약 시각으로 옮김(그 전의 중간 시각에 일어나는 일은 보지 않음)"
+        end
         lines
       end
 
@@ -94,10 +115,12 @@ module Proven
           end
         lines = ["  탐색   상태 #{number(stats.states)}개, 실행 #{number(stats.transitions)}번, 가장 긴 경로 #{stats.longest_path}걸음. #{ending}"]
         stats.cut.each do |bound, count|
-          lines << "         범위 #{bound.inspect} 밖으로 나가는 실행 #{number(count)}번은 따라가지 않음 → 범위 밖에서는 아무것도 확인하지 않았습니다"
+          lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다"
         end
-        if stats.rechecked.positive?
-          lines << "         재확인: 모든 실행을 다른 순서로 다시 → #{number(stats.rechecked)}번 모두 처음과 같은 결과"
+        if stats.audited
+          lines << "         재확인: 모든 실행을 다른 순서로 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
+        elsif stats.closed
+          lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
         end
         lines << "         걸린 시간 #{format("%.1f", stats.seconds)}초"
         lines
@@ -119,7 +142,9 @@ module Proven
       def trace_lines(verdict)
         trace = verdict.trace
         lines = []
-        if trace.reproduced
+        if trace.reproduced && verdict.status == :unknown
+          lines << "      빈 데이터베이스에서 처음부터 다시 실행해도 같았습니다:"
+        elsif trace.reproduced
           lines << "      빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다:"
         elsif trace.steps.any?
           lines << "      다시 실행한 과정(재현되지 않음):"
@@ -127,13 +152,18 @@ module Proven
         lines << "        (setup 직후의 시작 상태)" if trace.steps.empty? && trace.reproduced
         trace.steps.each_with_index do |step, index|
           lines << "        #{index + 1}. #{step.text}#{outcome_text(step.outcome)}"
+          lines << "             시계가 #{duration(step.clock_moved)} 흐름" unless step.clock_moved.to_r.zero?
           step.changes.each { |change| lines << "             #{change_text(change)}" }
-          lines << "             (바뀐 것 없음)" if step.changes.empty?
+          lines << "             (바뀐 것 없음)" if step.changes.empty? && step.clock_moved.to_r.zero?
         end
-        if trace.reproduced && trace.message && verdict.kind != :sometimes
-          lines << "      여기서 깨짐: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
-        elsif trace.reproduced && verdict.kind == :sometimes
+        if !trace.reproduced
+          # nothing to conclude from a run that did not come out the same
+        elsif verdict.status == :unknown
+          lines << "      이 상태에서 확인 블록이 참인지 거짓인지 답을 내지 못합니다(이유는 위에)."
+        elsif verdict.kind == :sometimes
           lines << "      이 상태에서 참이 됩니다."
+        elsif trace.message
+          lines << "      여기서 깨짐: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
         end
         lines
       end
@@ -153,6 +183,7 @@ module Proven
         case outcome.kind
         when :failed then "  → 단언 실패"
         when :raised then "  → 예외 #{outcome.error}"
+        when :missing then "  → 실행할 수 없음(#{outcome.message})"
         else ""
         end
       end
@@ -160,9 +191,28 @@ module Proven
       def change_text(change)
         row = "#{change.table}##{change.id}"
         case change.kind
+        when :header, :counter then "#{change.table}  #{change.details.map { |name, (from, to)| "#{name}: #{from} → #{to}" }.join(", ")}"
         when :insert then "+ #{row}  #{change.details.map { |column, value| "#{column}: #{value.inspect}" }.join(", ")}"
         when :delete then "- #{row}  #{change.details.map { |column, value| "#{column}: #{value.inspect}" }.join(", ")}"
-        else "#{row}  #{change.details.map { |column, (from, to)| "#{column}: #{from.inspect} → #{to.inspect}" }.join(", ")}"
+        else "#{row}  #{change.details.map { |column, (from, to)| "#{column}: #{from_to(from, to)}" }.join(", ")}"
+        end
+      end
+
+      # Two values that print alike but are stored differently are told apart by
+      # how SQLite stores them.
+      def from_to(from, to)
+        return "#{from.inspect} → #{to.inspect}" unless from.inspect == to.inspect
+
+        "#{from.inspect}(#{storage(from)}) → #{to.inspect}(#{storage(to)})"
+      end
+
+      def storage(value)
+        case value
+        when nil then "NULL"
+        when Integer then "INTEGER"
+        when Float then value.zero? && (1 / value).negative? ? "REAL, 음의 0" : "REAL"
+        when String then value.encoding == Encoding::BINARY ? "BLOB" : "TEXT"
+        else value.class.name
         end
       end
 
@@ -174,6 +224,8 @@ module Proven
           "반례 #{counts[:refuted]}",
           "모름 #{counts[:unknown]}"
         ]
+        parts << "문제 #{counts[:problems]}" if counts[:problems].positive?
+        parts << "판정 없는 증명 #{counts[:nothing_to_verify]}" if counts[:nothing_to_verify].positive?
         bold("요약: #{parts.join(", ")}")
       end
 
@@ -186,7 +238,9 @@ module Proven
             "initial_rows" => result.world.initial_rows,
             "actions" => result.world.actions.map { |name, arguments| { "name" => name.to_s, "arguments" => arguments.transform_keys(&:to_s) } },
             "bounds" => result.world.bounds,
-            "clock" => result.world.clock.utc.iso8601
+            "clock" => result.world.clock.utc.iso8601,
+            "jobs" => result.world.jobs,
+            "scheduled_jobs" => result.world.scheduled_jobs ? true : false
           },
           "search" => {
             "states" => stats.states,
@@ -196,7 +250,9 @@ module Proven
             "stopped" => stats.stopped,
             "complete_depth" => stats.complete_depth,
             "cut" => stats.cut,
+            "audited" => stats.audited,
             "rechecked" => stats.rechecked,
+            "rechecked_checks" => stats.rechecked_checks,
             "seconds" => stats.seconds.round(3),
             "actions" => stats.actions.to_h { |name, action| [name.to_s, action.to_h.transform_keys(&:to_s)] }
           },
@@ -228,6 +284,7 @@ module Proven
               "step" => step.text,
               "outcome" => step.outcome.kind.to_s,
               "error" => step.outcome.error,
+              "clock_moved" => step.clock_moved.to_f,
               "changes" => step.changes.map { |change| { "table" => change.table, "kind" => change.kind.to_s, "id" => change.id, "details" => change.details } }
             }
           end
@@ -238,6 +295,32 @@ module Proven
         return "" unless path
 
         path.to_s.delete_prefix("#{Rails.root}/")
+      end
+
+      # The same data with every string made valid UTF-8, which JSON requires.
+      # Bytes that are not text (a blob, a broken string) are shown, not kept.
+      def plain(value)
+        case value
+        when Hash then value.to_h { |key, item| [plain(key), plain(item)] }
+        when Array then value.map { |item| plain(item) }
+        when String
+          text = value.encoding == Encoding::UTF_8 ? value : value.dup.force_encoding(Encoding::UTF_8)
+          text.valid_encoding? ? text : text.scrub("\uFFFD")
+        when Float then value.finite? ? value : value.to_s
+        else value
+        end
+      end
+
+      def duration(seconds)
+        seconds = seconds.to_r
+        whole = seconds.floor
+        parts = []
+        parts << "#{whole / 86_400}일" if whole >= 86_400
+        parts << "#{whole % 86_400 / 3600}시간" if whole % 86_400 >= 3600
+        parts << "#{whole % 3600 / 60}분" if whole % 3600 >= 60
+        rest = seconds - whole + whole % 60
+        parts << "#{rest.denominator == 1 ? rest.to_i : rest.to_f}초" unless rest.zero?
+        parts.join(" ")
       end
 
       def number(value)

@@ -9,28 +9,94 @@ module Proven
     # Display only: these change on almost every write and say little.
     QUIET_COLUMNS = %w[created_at updated_at].freeze
 
-    def self.open
-      handler = ActiveRecord::Base.connection_handler
-      pools = handler.connection_pool_list(:writing)
-      raise Unsupported, "연결된 데이터베이스가 없습니다." if pools.empty?
+    # The numbers Store::Sqlite reads from the file's header, in its order.
+    HEADER = ["PRAGMA user_version", "PRAGMA application_id"].freeze
 
-      stores = pools.map do |pool|
-        adapter = pool.db_config.adapter.to_s
+    # Every database the app is configured to write to in this environment - not
+    # only the ones it happens to be connected to already. A model that lives in a
+    # second database connects when its class is first loaded, which may well be in
+    # the middle of a run.
+    def self.open
+      configs = ActiveRecord::Base.configurations.configs_for(env_name: Rails.env, include_hidden: true).reject(&:replica?)
+      raise Unsupported, "이 환경(#{Rails.env})에 설정된 데이터베이스가 없습니다." if configs.empty?
+
+      internal = [ActiveRecord::Base.schema_migrations_table_name, ActiveRecord::Base.internal_metadata_table_name]
+      stores = configs.map do |config|
+        adapter = config.adapter.to_s
         unless adapter == "sqlite3"
           raise Unsupported, "아직 sqlite3 어댑터만 지원합니다(이 앱: #{adapter}). 지원하지 않는 DB에서는 판정을 내리지 않습니다."
         end
 
-        internal = [pool.schema_migration.table_name, pool.internal_metadata.table_name]
-        Store::Sqlite.new(pool.db_config, internal_tables: internal)
+        Store::Sqlite.new(config, internal_tables: internal)
       end
       new(stores.uniq(&:path))
     end
 
-    attr_reader :stores
+    # +notes+: things the developer should be told about how the databases were found.
+    attr_reader :stores, :notes
 
     def initialize(stores)
       @stores = stores
       @current = nil
+      @notes = []
+      @original = nil
+    end
+
+    # Sets aside the databases as they were found. From here on put_back returns
+    # them to exactly that, whatever happens in between.
+    def keep_original
+      @stores.each { |store| @notes << store.keep_original }
+      @notes.compact!
+      @original = snapshot
+    end
+
+    # Puts every database back as it was found, and makes sure of it by reading it.
+    # Nothing the engine remembers is trusted here: it may have been interrupted.
+    def put_back
+      return unless @original
+
+      @current = nil
+      @stores.each(&:forget)
+      begin
+        raise Unsupported, "schema" if @stores.any?(&:schema_changed?)
+
+        restore(@original)
+      rescue Proven::Error, SQLite3::Exception
+        # The rows could not simply be put back. Copy the files back whole.
+        @current = nil
+        @stores.each(&:restore_original)
+        unless snapshot == @original
+          raise EngineError,
+            "테스트 DB를 실행 전 내용으로 되돌리지 못했습니다. 실행 전의 복사본(*#{Store::Sqlite::ORIGINAL})을 남겨 두었고, 다음 실행이 그것으로 되돌립니다."
+        end
+      end
+
+      @stores.each(&:release_original)
+      @original = nil
+    end
+
+    # Undoes a change of schema that a proof left behind, so that the next proof
+    # starts from databases the engine can follow.
+    def settle_schema
+      return unless @original && @stores.any?(&:schema_changed?)
+
+      @current = nil
+      @stores.each(&:restore_original)
+    end
+
+    # A database the app writes to that is not among the ones kept here: opened in
+    # the middle of a run, from outside the configuration.
+    def stranger
+      pools = ActiveRecord::Base.connection_handler.connection_pool_list(:writing)
+      return nil if pools == @known_pools
+
+      pools.each do |pool|
+        config = pool.db_config
+        path = config.adapter.to_s == "sqlite3" && File.expand_path(config.database.to_s, Rails.root)
+        return "#{config.adapter} #{config.database}" unless path && @stores.any? { |store| store.path == path }
+      end
+      @known_pools = pools
+      nil
     end
 
     # What the databases hold right now. A database the app has not written to
@@ -43,10 +109,13 @@ module Proven
     end
 
     # Puts the databases into exactly +target+, then reads them back to make sure.
+    # Until that reading is done, nothing is assumed about what the databases hold.
     def restore(target)
       current = snapshot
       return if current == target
 
+      @current = nil
+      @stores.each(&:forget)
       @stores.each_with_index do |store, index|
         store.restore(target.images[index], current.images[index])
       end
@@ -57,9 +126,12 @@ module Proven
     end
 
     def empty
-      Snapshot.new(@stores.map do |store|
-        Snapshot::Image.new(store.tables.to_h { |table| [table.name, [].freeze] }.freeze, [].freeze)
-      end)
+      Snapshot.new(@stores.map(&:blank))
+    end
+
+    # Tables whose columns the database itself fills with the current time.
+    def clock_defaults
+      @stores.map(&:clock_defaults).reduce({}, :merge)
     end
 
     def close
@@ -70,20 +142,38 @@ module Proven
       @stores.flat_map { |store| store.tables.map(&:name) }
     end
 
-    # Row-level differences between two snapshots, for showing a trace to a person.
+    # The differences between two snapshots, for showing a trace to a person: rows,
+    # and the two things that are state without being rows (an id counter that moved
+    # although no row stayed, a number in the file's header).
     def changes(before, after)
       @stores.each_with_index.flat_map do |store, index|
-        store.tables.flat_map do |table|
-          old_rows = before.images[index].tables[table.name]
-          new_rows = after.images[index].tables[table.name]
-          next [] if old_rows.equal?(new_rows) || old_rows == new_rows
+        old_image = before.images[index]
+        new_image = after.images[index]
+        old_counters = old_image.sequences.to_h { |_, table, counter| [table, counter] }
+        new_counters = new_image.sequences.to_h { |_, table, counter| [table, counter] }
+        rows = store.tables.flat_map do |table|
+          old_rows = old_image.tables[table.name]
+          new_rows = new_image.tables[table.name]
+          if old_rows.equal?(new_rows)
+            moved = old_counters[table.name] != new_counters[table.name]
+            next moved ? [Change.new(table.name, :counter, nil, { "다음 id" => [old_counters[table.name].to_i + 1, new_counters[table.name].to_i + 1] })] : []
+          end
 
           table_changes(table, old_rows.to_h { |row| [row[0], row] }, new_rows.to_h { |row| [row[0], row] })
         end
+        rows + header_changes(store, old_image.header, new_image.header)
       end
     end
 
     private
+      def header_changes(store, old_header, new_header)
+        details = {}
+        HEADER.each_with_index do |name, position|
+          details[name] = [old_header[position], new_header[position]] unless old_header[position] == new_header[position]
+        end
+        details.empty? ? [] : [Change.new(store.name, :header, nil, details)]
+      end
+
       def table_changes(table, old_rows, new_rows)
         changes = []
         (old_rows.keys | new_rows.keys).sort.each do |id|
@@ -93,17 +183,22 @@ module Proven
             changes << Change.new(table.name, :insert, id, visible(table, new_row))
           elsif new_row.nil?
             changes << Change.new(table.name, :delete, id, visible(table, old_row))
-          elsif old_row != new_row
+          elsif !same?(old_row, new_row)
             details = {}
             table.columns.each_with_index do |column, position|
               from = old_row[position + 1]
               to = new_row[position + 1]
-              details[column] = [from, to] if from != to && !QUIET_COLUMNS.include?(column)
+              details[column] = [from, to] unless same?(from, to) || QUIET_COLUMNS.include?(column)
             end
             changes << Change.new(table.name, :update, id, details) unless details.empty?
           end
         end
         changes
+      end
+
+      # The same value to SQLite, not merely to Ruby ('abc' as text is not 'abc' as a blob).
+      def same?(one, other)
+        one.equal?(other) || Marshal.dump(one) == Marshal.dump(other)
       end
 
       def visible(table, row)

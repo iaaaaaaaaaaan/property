@@ -10,14 +10,17 @@ module Proven
   class Snapshot
     # One database's content. +tables+ maps a table name to its rows; every row
     # starts with the row's physical id (see Store::Sqlite), followed by the column
-    # values in column order.
-    Image = Struct.new(:tables, :sequences)
+    # values in column order. +header+ holds the numbers an app can keep in the
+    # file's header. +exact+ is the whole content as one string, in which values
+    # that Ruby calls equal but SQLite does not (text and blob, 0.0 and -0.0, 1 and
+    # 1.0) stay different.
+    Image = Struct.new(:tables, :sequences, :header, :exact)
 
     attr_reader :images, :key
 
     def initialize(images)
       @images = images.freeze
-      @key = Marshal.dump(images.map { |image| [image.tables, image.sequences] }).freeze
+      @key = Marshal.dump(images.map(&:exact)).freeze
     end
 
     def ==(other)

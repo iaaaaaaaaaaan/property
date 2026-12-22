@@ -139,9 +139,13 @@ class Verification
     report, exit_code, out = proven(mutant, "test/proofs/#{bug[:proof]}")
     verdict = find_verdict(report, bug[:refutes])
     caught = exit_code == 1 && verdict && verdict["status"] == "refuted" && verdict.dig("trace", "reproduced") == true
-    steps = verdict&.dig("trace", "recipe")&.size
-    check("#{bug[:name]}: 반례로 잡힌다 (#{bug[:refutes]})#{steps ? " — #{steps}걸음" : ""}", caught, out)
+    recipe = verdict&.dig("trace", "recipe")
+    check("#{bug[:name]}: 반례로 잡힌다 (#{bug[:refutes]})#{recipe ? " — #{recipe.size}걸음" : ""}", caught, out)
     return unless caught
+
+    if bug[:needs_job_step]
+      check("#{bug[:name]}: 반례에 '큐 작업이 나중에 실행되는 걸음'이 들어 있다", recipe.any? { |step| step.key?("job") }, recipe.inspect)
+    end
 
     trace_file = File.join(mutant, "tmp", "trace.json")
     File.write(trace_file, JSON.generate(verdict["trace"]))

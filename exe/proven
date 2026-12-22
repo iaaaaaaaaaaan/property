@@ -3,4 +3,8 @@
 
 require "proven"
 
-exit Proven::CLI.new(ARGV).run
+status = Proven::CLI.new(ARGV).run
+# Anything loaded along the way that looks at the command line when the process
+# ends (a test framework, say) should find nothing there that was meant for Proven.
+ARGV.clear
+exit status

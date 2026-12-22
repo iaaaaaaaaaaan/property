@@ -12,7 +12,16 @@ module Proven
     class Sqlite
       Table = Struct.new(:name, :columns, :select_sql, :insert_sql, :insert_from, :key_column)
 
-      attr_reader :path, :tables
+      # How SQL asks the database's own clock. That clock neither stands still nor
+      # follows travel, so whatever is computed from it is outside what Proven sees.
+      CLOCK = /\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b|'now'|\b(?:unixepoch|julianday|datetime|date|time)\s*\(\s*\)|\bstrftime\s*\(\s*'[^']*'\s*\)/i
+
+      ORIGINAL = ".proven-original"
+      LOCK = ".proven-lock"
+
+      # +clock_defaults+: { table => [columns] } for columns the database itself
+      # fills with the current time when an INSERT leaves them out.
+      attr_reader :path, :tables, :clock_defaults
 
       def initialize(db_config, internal_tables:)
         database = db_config.database.to_s
@@ -21,7 +30,9 @@ module Proven
         end
 
         @path = File.expand_path(database, Rails.root)
-        raise Unsupported, "데이터베이스 파일이 없습니다: #{@path}" unless File.exist?(@path)
+        unless File.exist?(@path)
+          raise Unsupported, "데이터베이스 파일이 없습니다: #{@path} (bin/rails db:test:prepare로 만들 수 있습니다)"
+        end
 
         @db = SQLite3::Database.new(@path)
         @db.busy_timeout = 5_000
@@ -39,60 +50,168 @@ module Proven
       end
 
       # Reads every table. Also remembers the database's version, so that changed?
-      # can later tell whether anyone else has committed since.
+      # can later tell whether anyone else has committed since. The version is only
+      # remembered once the read is complete: a read that was cut short must not
+      # leave behind the belief that nothing has changed.
       def image
-        tables = {}
-        sequences = nil
-        @version = data_version
-        @db.transaction(:deferred) do
-          @tables.each { |table| tables[table.name] = intern(table.name, @db.execute(table.select_sql)) }
-          sequences = read_sequences
+        guard do
+          version = data_version
+          tables = {}
+          parts = []
+          sequences = header = nil
+          @db.transaction(:deferred) do
+            unless schema_version == @schema_version
+              raise Unsupported,
+                "실행 중에 데이터베이스(#{name})의 스키마가 바뀌었습니다(표나 인덱스를 만들거나 지우는 코드가 실행됨). " \
+                "스키마가 바뀌는 세계는 아직 다루지 못합니다."
+            end
+
+            @tables.each do |table|
+              rows, exact = intern(table.name, @db.execute(table.select_sql))
+              tables[table.name] = rows
+              parts << exact
+            end
+            sequences = read_sequences
+            header = read_header
+          end
+          @version = version
+          Snapshot::Image.new(tables.freeze, sequences, header, Marshal.dump([parts, sequences, header]).freeze)
         end
-        Snapshot::Image.new(tables.freeze, sequences)
+      end
+
+      # The database with every table empty and its id counters gone.
+      def blank
+        tables = {}
+        parts = []
+        @tables.each do |table|
+          rows, exact = intern(table.name, [])
+          tables[table.name] = rows
+          parts << exact
+        end
+        sequences = [].freeze
+        Snapshot::Image.new(tables.freeze, sequences, @header, Marshal.dump([parts, sequences, @header]).freeze)
       end
 
       # True if another connection (that is, the app) has committed a change since
       # the last image. SQLite tracks this exactly; our own writes do not count.
       def changed?
-        data_version != @version
+        @version.nil? || data_version != @version
+      end
+
+      # After this, the next image is read from the database whatever happened before.
+      def forget
+        @version = nil
+      end
+
+      def schema_changed?
+        schema_version != @schema_version
       end
 
       # Makes the database hold exactly +target+. +current+ is what it holds now, if
-      # known; tables that already match are left alone.
+      # known; tables that already hold the very same content are left alone.
       def restore(target, current = nil)
-        changed = @tables.reject { |table| current && current.tables[table.name] == target.tables[table.name] }
-        return if changed.empty? && current && current.sequences == target.sequences
+        return if current && current.exact == target.exact
 
-        @db.transaction(:immediate) do
-          changed.each do |table|
-            @db.execute("DELETE FROM #{quote(table.name)}")
-            statement = (@inserts[table.name] ||= @db.prepare(table.insert_sql))
-            target.tables[table.name].each { |row| statement.execute(*row.drop(table.insert_from)) }
+        changed = @tables.reject { |table| current && current.tables[table.name].equal?(target.tables[table.name]) }
+        guard do
+          @db.transaction(:immediate) do
+            changed.each do |table|
+              @db.execute("DELETE FROM #{quote(table.name)}")
+              statement = (@inserts[table.name] ||= @db.prepare(table.insert_sql))
+              target.tables[table.name].each { |row| statement.execute(*row.drop(table.insert_from)) }
+            end
+            write_sequences(target.sequences)
+            write_header(target.header) unless current && current.header == target.header
           end
-          write_sequences(target.sequences)
         end
+      end
+
+      # ---- the database as it was found ----------------------------------------
+      #
+      # Before anything runs, the whole file - pages, schema, header - is copied to a
+      # file beside it. Normally the rows are simply put back at the end, like after
+      # every step. The copy is for when that is not enough or not possible: a block
+      # changed the schema, the engine was interrupted, or Proven was killed (then
+      # the copy stays, and the next run puts it back first). Copying it back does
+      # not depend on anything the engine remembers.
+
+      # Returns a note for the developer if a copy left by an earlier run was used.
+      def keep_original
+        @lock = File.open(@path + LOCK, File::RDWR | File::CREAT, 0o644)
+        unless @lock.flock(File::LOCK_EX | File::LOCK_NB)
+          @lock.close
+          @lock = nil
+          raise Unsupported, "다른 Proven 실행이 같은 데이터베이스(#{@path})를 쓰고 있습니다. 끝난 뒤에 다시 실행해 주세요."
+        end
+
+        note = recover_original
+        sweep(original_path + ".tmp")
+        copy = SQLite3::Database.new(original_path + ".tmp")
+        begin
+          guard { page_copy(@db, copy) }
+          # The copy inherits write-ahead logging from the file it was taken from;
+          # as a single plain file it needs no companions (and SQLite keeps the
+          # journal mode of the database it is later copied back into).
+          copy.execute("PRAGMA journal_mode = DELETE")
+        ensure
+          copy.close
+        end
+        File.rename(original_path + ".tmp", original_path)
+        note
+      end
+
+      # Puts the file back as it was found. The copy is kept until release_original.
+      def restore_original
+        saved = SQLite3::Database.new(original_path, readonly: true)
+        begin
+          guard { page_copy(saved, @db) }
+        ensure
+          saved.close
+        end
+        forget
+        # The schema is the original one again. SQLite numbers it anew on every
+        # copy, so the number to compare against is read again.
+        @schema_version = schema_version
+      end
+
+      def release_original
+        sweep(original_path)
+        return unless @lock
+
+        File.delete(@lock.path) if File.exist?(@lock.path)
+        @lock.close
+        @lock = nil
       end
 
       def close
         @inserts.each_value(&:close)
         @inserts.clear
         @db.close
+        @lock&.close
+        @lock = nil
       end
 
       private
         def load_schema
-          objects = @db.execute("SELECT type, name, sql FROM sqlite_master")
+          @schema = @db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+          @schema_version = schema_version
+          @header = read_header
 
-          triggers = objects.select { |type, _, _| type == "trigger" }.map { |_, name, _| name }
+          triggers = @schema.select { |type, *| type == "trigger" }.map { |_, name, *| name }
           unless triggers.empty?
             raise Unsupported, "데이터베이스에 트리거(#{triggers.join(", ")})가 있어 상태를 정확히 되돌릴 수 없습니다."
           end
 
-          @has_sequences = objects.any? { |type, name, _| type == "table" && name == "sqlite_sequence" }
-          @tables = objects
-            .select { |type, name, _| type == "table" && !name.start_with?("sqlite_") && !@internal_tables.include?(name) }
-            .sort_by { |_, name, _| name }
-            .map { |_, name, sql| build_table(name, sql.to_s) }
+          clocked = @schema.select { |type, _, _, sql| type == "view" && sql.to_s.match?(CLOCK) }.map { |_, name, *| name }
+          unless clocked.empty?
+            raise Unsupported, "뷰(#{clocked.join(", ")})가 데이터베이스의 현재 시각을 씁니다. 그 시각은 Proven이 멈춰 둔 시계를 따르지 않습니다."
+          end
+
+          @has_sequences = @schema.any? { |type, name, *| type == "table" && name == "sqlite_sequence" }
+          @clock_defaults = {}
+          @tables = @schema
+            .select { |type, name, *| type == "table" && !name.start_with?("sqlite_") && !@internal_tables.include?(name) }
+            .map { |_, name, _, sql| build_table(name, sql.to_s) }
             .freeze
         end
 
@@ -107,6 +226,9 @@ module Proven
           taken = info.map { |column| column[1].downcase }
           rowid = %w[_rowid_ rowid oid].find { |candidate| !taken.include?(candidate) }
           raise Unsupported, "테이블 #{name}의 rowid를 읽을 수 없습니다." unless rowid
+
+          clocked = info.select { |column| column[4].to_s.match?(CLOCK) }.map { |column| column[1] }
+          @clock_defaults[name] = clocked.freeze unless clocked.empty?
 
           # An INTEGER PRIMARY KEY column is the rowid itself. Otherwise the hidden
           # rowid is part of the state too: it decides the order of unordered scans.
@@ -129,6 +251,20 @@ module Proven
           @db.get_first_value("PRAGMA data_version")
         end
 
+        def schema_version
+          @db.get_first_value("PRAGMA schema_version")
+        end
+
+        # Two numbers an app may keep in the file's header. They are state as well.
+        def read_header
+          [@db.get_first_value("PRAGMA user_version"), @db.get_first_value("PRAGMA application_id")].freeze
+        end
+
+        def write_header(header)
+          @db.execute("PRAGMA user_version = #{Integer(header[0])}")
+          @db.execute("PRAGMA application_id = #{Integer(header[1])}")
+        end
+
         def read_sequences
           return [].freeze unless @has_sequences
 
@@ -146,10 +282,91 @@ module Proven
         end
 
         # Most states share most of their tables; keep one copy of each table content.
+        # Contents are told apart by their exact dump, never by ==: to Ruby the text
+        # 'abc' equals the blob x'616263', and 0.0 equals -0.0, but to SQLite - and so
+        # to the app - they are different values.
         def intern(name, rows)
-          rows.each(&:freeze)
-          rows.freeze
-          @interned[name][rows] ||= rows
+          exact = Marshal.dump(rows)
+          @interned[name][exact] ||= [rows.each(&:freeze).freeze, exact.freeze].freeze
+        end
+
+        # Copies every page of +source+ over +destination+ (SQLite's online backup).
+        def page_copy(source, destination)
+          backup = SQLite3::Backup.new(destination, "main", source, "main")
+          waited = 0.0
+          loop do
+            case backup.step(-1)
+            when SQLite3::Constants::ErrorCode::DONE then break
+            when SQLite3::Constants::ErrorCode::BUSY, SQLite3::Constants::ErrorCode::LOCKED
+              raise SQLite3::BusyException, "database is locked" if waited >= 5.0
+
+              sleep 0.05
+              waited += 0.05
+            else
+              raise EngineError, "데이터베이스 파일(#{name})을 통째로 복사하지 못했습니다."
+            end
+          end
+        ensure
+          backup&.finish
+        end
+
+        # A copy left behind means an earlier run was killed before it could put the
+        # database back. It is put back now - unless the database has been rebuilt
+        # since (db:test:prepare, a new migration): then the database is as the
+        # developer wants it, and the copy is what is out of date.
+        def recover_original
+          return nil unless File.exist?(original_path)
+
+          saved = SQLite3::Database.new(original_path, readonly: true)
+          same =
+            begin
+              same_database?(saved)
+            rescue SQLite3::Exception
+              false
+            end
+          if same
+            guard { page_copy(saved, @db) }
+            saved.close
+            forget
+            load_schema
+            "이전 실행이 끝까지 가지 못해서 테스트 DB(#{name})에 탐색하던 내용이 남아 있었습니다. 그 실행 전의 내용으로 되돌렸습니다."
+          else
+            saved.close
+            sweep(original_path)
+            "이전 실행이 남긴 복사본(#{File.basename(original_path)})은 쓰지 않고 지웠습니다. 그 뒤에 테스트 DB를 새로 만든 것으로 보입니다."
+          end
+        end
+
+        # Rails writes down, inside the database, which migrations it has run and when
+        # the database was built. Proven never touches those tables and neither does
+        # an app, so they tell a database that was merely left dirty (the same, to the
+        # second) from one that was built anew. Without them, the schema has to do.
+        def same_database?(saved)
+          records = lambda do |database|
+            tables = database.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").flatten & @internal_tables
+            tables.map { |table| [table, database.execute("SELECT * FROM #{quote(table)} ORDER BY rowid")] }
+          end
+          mine = records.call(@db)
+          return mine == records.call(saved) unless mine.empty?
+
+          saved.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name") == @schema
+        end
+
+        # Removes a database file together with whatever SQLite may have put beside it.
+        def sweep(file)
+          ["", "-journal", "-wal", "-shm"].each { |suffix| File.delete(file + suffix) if File.exist?(file + suffix) }
+        end
+
+        def original_path
+          @path + ORIGINAL
+        end
+
+        def guard
+          yield
+        rescue SQLite3::BusyException, SQLite3::LockedException
+          raise Unsupported,
+            "데이터베이스(#{name})가 잠겨 있어 읽거나 되돌릴 수 없습니다. 다른 프로세스가 같은 테스트 DB를 쓰고 있거나, " \
+            "블록이 트랜잭션을 연 채로 끝났을 수 있습니다."
         end
 
         def quote(identifier)

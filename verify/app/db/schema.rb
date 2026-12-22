@@ -10,13 +10,22 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.0].define(version: 2026_12_22_000004) do
+ActiveRecord::Schema[8.0].define(version: 2026_12_22_000006) do
   create_table "accounts", force: :cascade do |t|
     t.integer "user_id", null: false
     t.integer "balance", default: 0, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.index ["user_id"], name: "index_accounts_on_user_id"
+  end
+
+  create_table "coupons", force: :cascade do |t|
+    t.string "code", null: false
+    t.integer "uses", default: 0, null: false
+    t.integer "max_uses", default: 1, null: false
+    t.datetime "expires_at", null: false
+    t.datetime "deleted_at"
+    t.index ["code"], name: "index_coupons_on_code", unique: true
   end
 
   create_table "documents", force: :cascade do |t|
@@ -37,6 +46,7 @@ ActiveRecord::Schema[8.0].define(version: 2026_12_22_000004) do
     t.datetime "shipped_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "points_awarded_at"
     t.index ["product_id"], name: "index_orders_on_product_id"
     t.index ["user_id"], name: "index_orders_on_user_id"
   end
@@ -47,6 +57,11 @@ ActiveRecord::Schema[8.0].define(version: 2026_12_22_000004) do
     t.integer "price", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+  end
+
+  create_table "tokens", force: :cascade do |t|
+    t.string "label", null: false
+    t.binary "digest", null: false
   end
 
   create_table "transfers", force: :cascade do |t|
@@ -64,6 +79,7 @@ ActiveRecord::Schema[8.0].define(version: 2026_12_22_000004) do
     t.boolean "admin", default: false, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.integer "points", default: 0, null: false
     t.index ["name"], name: "index_users_on_name", unique: true
   end
 

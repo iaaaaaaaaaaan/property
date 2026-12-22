@@ -15,8 +15,9 @@ module Proven
   class Verdict
     STATUSES = %i[proved proved_within_bounds refuted unknown].freeze
 
-    # One step of a reproduced run: what was done, how it ended, what it changed.
-    Step = Struct.new(:step, :outcome, :changes) do
+    # One step of a reproduced run: what was done, how it ended, what it changed,
+    # and by how many seconds it moved the clock.
+    Step = Struct.new(:step, :outcome, :changes, :clock_moved) do
       def text
         step.to_s
       end
@@ -28,7 +29,7 @@ module Proven
     Trace = Struct.new(:steps, :message, :location, :reproduced) do
       # The bare steps, as data that `proven --replay` can run again.
       def recipe
-        steps.map { |shown| { "action" => shown.step.action.to_s, "args" => shown.step.args.transform_keys(&:to_s) } }
+        steps.map { |shown| shown.step.recipe }
       end
     end
 

@@ -8,7 +8,21 @@ abort "DB가 비어 있지 않습니다" unless [ User, Product, Order ].all? { 
 buyer = User.create!(name: "buyer")
 Product.create!(name: "Mug", stock: 2, price: 1200)
 
+# 큐에서 기다리는 작업 하나를, 워커가 하듯이 꺼내 실행한다.
+work = lambda do |step|
+  queue = ActiveJob::Base.queue_adapter
+  entry = queue.enqueued_jobs.find { |job| job["job_class"] == step.fetch("job") && job["arguments"] == step.fetch("arguments") }
+  abort "큐에 그런 작업이 없습니다: #{step.inspect}" unless entry
+  queue.enqueued_jobs.delete(entry)
+  ActiveJob::Base.execute(entry.select { |key, _| key.is_a?(String) })
+end
+
 trace.fetch("recipe").each do |step|
+  if step.key?("job")
+    work.call(step)
+    next
+  end
+
   arguments = step.fetch("args")
   begin
     case step.fetch("action")
@@ -33,6 +47,13 @@ violated =
     sql.select_value("SELECT COUNT(*) FROM orders WHERE status = 'cancelled' AND shipped_at IS NOT NULL").positive?
   when "주문 수량은 언제나 1 이상이다"
     sql.select_value("SELECT COUNT(*) FROM orders WHERE quantity < 1").positive?
+  when "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다"
+    sql.select_value(<<~SQL).positive?
+      SELECT COUNT(*) FROM users
+      WHERE points <> (SELECT COALESCE(SUM(quantity), 0) FROM orders WHERE user_id = users.id AND points_awarded_at IS NOT NULL)
+    SQL
+  when "취소된 주문에는 적립 기록이 없다"
+    sql.select_value("SELECT COUNT(*) FROM orders WHERE status = 'cancelled' AND points_awarded_at IS NOT NULL").positive?
   else abort "모르는 성질: #{property}"
   end
 puts JSON.generate(violated: violated)

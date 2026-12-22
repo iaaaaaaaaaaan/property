@@ -13,6 +13,9 @@ module Proven
   # An honest verdict cannot be produced in this setup, so we refuse to run.
   class Unsupported < Error; end
 
+  # A block of the proof did not come back within the time limit.
+  class Stuck < Unsupported; end
+
   # One of the engine's own invariants broke. Never reported as a verdict.
   class EngineError < Error; end
 

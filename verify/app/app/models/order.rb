@@ -1,4 +1,5 @@
 # pending -> paid -> shipped, and pending/paid -> cancelled (which returns the stock).
+# Paying earns loyalty points a little later (AwardPointsJob); cancelling takes them back.
 class Order < ApplicationRecord
   class OutOfStock < StandardError; end
   class InvalidTransition < StandardError; end
@@ -29,6 +30,7 @@ class Order < ApplicationRecord
 
       update!(status: :paid)
     end
+    AwardPointsJob.perform_later(self)
   end
 
   def ship!
@@ -45,7 +47,8 @@ class Order < ApplicationRecord
 
       product.lock!
       product.update!(stock: product.stock + quantity)
-      update!(status: :cancelled)
+      user.decrement!(:points, quantity) if points_awarded_at
+      update!(status: :cancelled, points_awarded_at: nil)
     end
   end
 end

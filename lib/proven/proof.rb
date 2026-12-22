@@ -32,8 +32,16 @@ module Proven
     Property = Struct.new(:kind, :description, :block)
 
     Definition = Struct.new(:setups, :actions, :properties, :budget, :clock) do
-      def copy
-        Definition.new(setups.dup, actions.dup, properties.dup, budget.dup, clock)
+      def self.blank
+        new([], [], [], {}, nil)
+      end
+
+      # This definition, followed by what a subclass adds to it.
+      def +(other)
+        Definition.new(
+          setups + other.setups, actions + other.actions, properties + other.properties,
+          budget.merge(other.budget), other.clock || clock
+        )
       end
 
       def action(name)
@@ -42,6 +50,21 @@ module Proven
 
       def of(kind)
         properties.select { |property| property.kind == kind }
+      end
+
+      # How much has been declared so far. Changes whenever something is added.
+      def mark
+        [setups.size, actions.size, properties.size, budget.dup, clock]
+      end
+
+      # A subclass and its parent are written at different times, so two of them can
+      # end up declaring the same thing without either noticing.
+      def validate!(label)
+        repeated = actions.map(&:name).tally.find { |_, count| count > 1 }
+        raise DefinitionError, "#{label}: 행동 #{repeated.first}이 두 번 정의되었습니다." if repeated
+
+        repeated = properties.map { |property| [property.kind, property.description] }.tally.find { |_, count| count > 1 }
+        raise DefinitionError, "#{label}: #{repeated.first.first} #{repeated.first.last.inspect}이 두 번 정의되었습니다." if repeated
       end
     end
 
@@ -61,26 +84,45 @@ module Proven
     include ActiveSupport::Testing::Assertions
     include ActionDispatch::Integration::Runner
 
-    # Instance variables the helpers above set on their own; never part of a proof's state.
-    FRAMEWORK_VARIABLES = %i[
-      @assertions @integration_session @app @root_session @controller @request @response @html_document
-    ].freeze
+    # Instance variables the helpers above keep for themselves, with the kind of
+    # value each of them holds. They are never part of a proof's state.
+    FRAMEWORK_VARIABLES = {
+      :@assertions => "Integer",
+      :@integration_session => "ActionDispatch::Integration::Session",
+      :@app => nil,
+      :@root_session => "Proven::Proof",
+      :@controller => "AbstractController::Base",
+      :@request => "ActionDispatch::Request",
+      :@response => "ActionDispatch::Response",
+      :@html_document => "Nokogiri::XML::Node"
+    }.freeze
+
+    LIBRARY = File.expand_path("..", __dir__)
 
     class << self
+      # Where the class was written. Known for classes without a name, too.
+      attr_reader :source_file, :source_line
+
+      # The proof file the runner is loading right now (kept on Proven::Proof itself).
+      attr_accessor :loading
+
+      # What this class itself declares.
+      def own
+        @own ||= Definition.blank
+      end
+
+      # Everything a proof of this class is made of: what its ancestors declare, then
+      # what it declares itself. Put together when asked, so that it does not matter
+      # in which order a parent and its subclasses were written.
       def definition
-        @definition ||=
-          if superclass.respond_to?(:definition)
-            superclass.definition.copy
-          else
-            Definition.new([], [], [], {}, nil)
-          end
+        (superclass.respond_to?(:definition) ? superclass.definition : Definition.blank) + own
       end
 
       # How the world starts. Runs against an empty database, like a test's setup.
       def setup(&block)
         raise DefinitionError, "setup에는 블록이 필요합니다." unless block
 
-        definition.setups << block
+        own.setups << block
       end
 
       # Something that can happen. Each keyword names an argument and the values it
@@ -91,7 +133,7 @@ module Proven
         raise DefinitionError, "행동 #{name}이 두 번 정의되었습니다." if definition.actions.any? { |action| action.name == name }
 
         built = domains.to_h { |argument, spec| [argument, Domain.build(name, argument, spec)] }
-        definition.actions << Action.new(name, built, block)
+        own.actions << Action.new(name, built, block)
       end
 
       # Must be true in every state the world can reach.
@@ -112,22 +154,67 @@ module Proven
 
       # Stop exploring after this many states or seconds; the verdict is then "모름".
       def budget(states: nil, seconds: nil)
-        definition.budget[:states] = Integer(states) if states
-        definition.budget[:seconds] = Float(seconds) if seconds
+        if states
+          raise DefinitionError, "budget states:에는 1 이상의 정수를 주세요(받은 것: #{states.inspect})." unless states.is_a?(Integer) && states.positive?
+
+          own.budget[:states] = states
+        end
+        if seconds
+          raise DefinitionError, "budget seconds:에는 0보다 큰 수를 주세요(받은 것: #{seconds.inspect})." unless seconds.is_a?(Numeric) && seconds.positive?
+
+          own.budget[:seconds] = seconds.to_f
+        end
       end
 
       # The instant the clock stands at. Defaults to the moment the run starts.
       def clock(time)
-        definition.clock = time
+        unless time.is_a?(Time) || time.is_a?(DateTime)
+          raise DefinitionError, "clock에는 시각을 주세요(예: Time.utc(2027, 1, 1)). 받은 것: #{time.inspect}"
+        end
+
+        own.clock = time.to_time.utc
       end
 
       def runnable?
         definition.properties.any? { |property| property.kind != :bound } || definition.actions.any?
       end
 
-      def source_file
-        file, = Object.const_source_location(name) if name
-        file
+      # What to call this proof in a report.
+      def label
+        name || "이름 없는 증명(#{File.basename(source_file.to_s)}:#{source_line})"
+      end
+
+      # Words a test would use here. Ignoring them silently would leave a proof that
+      # checks less than its author believes.
+      def test(*)
+        raise DefinitionError,
+          "test는 Proven에서 쓰지 않습니다. 언제나 참이어야 하는 것은 always \"...\" do ... end, " \
+          "일어날 수 있어야 하는 것은 sometimes, 일어날 수 있는 일은 action으로 적어 주세요."
+      end
+
+      def teardown(*)
+        raise DefinitionError, "teardown은 쓰지 않습니다. 데이터베이스와 시계는 Proven이 걸음마다 되돌립니다."
+      end
+
+      def method_added(name)
+        super
+        if name == :setup || name == :teardown
+          raise DefinitionError,
+            "def #{name}은 실행되지 않습니다. #{name == :setup ? "setup do ... end 블록으로 적어 주세요." : "teardown은 필요 없습니다(Proven이 걸음마다 되돌립니다)."}"
+        end
+        return unless name.to_s.start_with?("test_")
+
+        raise DefinitionError, "def #{name}은 실행되지 않습니다. always / sometimes / action으로 적어 주세요."
+      end
+
+      def inherited(subclass)
+        super
+        frames = caller_locations(1)
+        loading = Proof.loading
+        frame = frames.find { |candidate| candidate.absolute_path == loading } if loading
+        frame ||= frames.find { |candidate| candidate.absolute_path && !candidate.absolute_path.start_with?(LIBRARY) }
+        subclass.instance_variable_set(:@source_file, loading || frame&.absolute_path)
+        subclass.instance_variable_set(:@source_line, frame&.lineno)
       end
 
       private
@@ -139,7 +226,7 @@ module Proven
             raise DefinitionError, "#{kind} #{description.inspect}이 두 번 정의되었습니다."
           end
 
-          definition.properties << Property.new(kind, description, block)
+          own.properties << Property.new(kind, description, block)
         end
     end
 
@@ -147,13 +234,59 @@ module Proven
       ::Rails.application
     end
 
-    # Moves the clock, as in a Rails test. Only meaningful inside setup and actions.
-    def travel(duration)
-      travel_to(Time.now + duration)
+    # Every Minitest and Rails assertion ends up here. A failure is remembered even
+    # if something keeps it from ending the block (a broad rescue, another thread).
+    def assert(test, message = nil)
+      super
+    rescue Minitest::Assertion => failure
+      Runtime.current&.note_failure(failure)
+      raise
     end
 
-    def travel_to(time)
-      Runtime.current.clock.set(time)
+    # An assertion failure the block asked for is not a failure.
+    def assert_raises(*expected, &block)
+      runtime = Runtime.current
+      mark = runtime&.failures_noted
+      raised = super
+      runtime&.forget_failures_since(mark) if raised.is_a?(Minitest::Assertion)
+      raised
+    end
+
+    # Moves the clock, with the meaning these have in a Rails test (including that a
+    # fraction of a second is dropped unless with_usec is given). The clock then
+    # stays where it was put; with a block, it is put back when the block ends.
+    # Only setup and actions may leave the clock moved.
+    def travel(duration, with_usec: false, &block)
+      travel_to(Time.now + duration, with_usec: with_usec, &block)
+    end
+
+    def travel_to(time, with_usec: false)
+      clock = Runtime.current.clock
+      before = clock.reading
+      clock.travel_to(time, with_usec: with_usec)
+      return unless block_given?
+
+      begin
+        yield
+      ensure
+        clock.set(Clock.time_at(before))
+      end
+    end
+
+    # The clock already stands still, so this is all freeze_time has left to do.
+    def freeze_time
+      yield if block_given?
+    end
+
+    def travel_back
+      raise DefinitionError, "travel_back / unfreeze_time은 쓸 수 없습니다. Proven에서는 시계가 늘 멈춰 있고, 걸음마다 Proven이 되돌립니다."
+    end
+    alias unfreeze_time travel_back
+
+    # The class names of the jobs waiting on the queue right now. Lets a property
+    # speak about settled states only: `pending_jobs.any? || everything_adds_up?`
+    def pending_jobs
+      Runtime.current.waiting.map { |job| job.shape["job_class"] }
     end
   end
 end

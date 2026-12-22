@@ -5,18 +5,27 @@ module Proven
   # listed again in every state (so "every account" means the accounts that exist
   # in that state).
   class Domain
+    # More values than this for one argument cannot be meant to be run one by one.
+    LIMIT = 10_000
+
     def self.build(action, name, spec)
       what = "행동 #{action}의 인자 #{name}"
       case spec
       when Range
-        begin
-          values = spec.to_a
-        rescue RangeError, TypeError
+        if spec.end.nil? || spec.begin.nil?
           raise DefinitionError, "#{what}: 끝이 없는 범위는 모든 값을 실행해 볼 수 없습니다. 끝을 정해 주세요."
+        end
+        begin
+          values = spec.first(LIMIT + 1)
+        rescue RangeError, TypeError
+          raise DefinitionError, "#{what}: #{spec.inspect}은(는) 값을 하나씩 셀 수 없는 범위입니다. 정수 범위나 값의 목록을 써 주세요."
+        end
+        if values.size > LIMIT
+          raise DefinitionError, "#{what}: 값이 #{LIMIT}개를 넘습니다. 모든 값을 실행해 볼 수 있을 만큼 범위를 좁혀 주세요."
         end
         new(what, spec.inspect, fixed: values)
       when Array
-        new(what, "{#{spec.map(&:inspect).join(", ")}}", fixed: spec)
+        new(what, nil, fixed: spec)
       when Proc
         new(what, "(블록이 고른 값)", block: spec)
       when Class
@@ -37,8 +46,8 @@ module Proven
 
     def initialize(what, description, fixed: nil, relation: nil, block: nil)
       @what = what
-      @description = description
-      @fixed = fixed&.map { |value| Values.encode(value, what) }&.uniq
+      @fixed = fixed && distinct(fixed.map { |value| Values.encode(value, what) })
+      @description = description || "{#{@fixed.map { |value| Values.show(value) }.join(", ")}}"
       @relation = relation
       @block = block
     end
@@ -56,13 +65,22 @@ module Proven
         else
           wanted = @block.parameters.filter_map { |kind, name| name if %i[keyreq key].include?(kind) }
           result = context.instance_exec(**bound.slice(*wanted).transform_values { |encoded| Values.decode(encoded) }, &@block)
+          if result.nil?
+            raise DefinitionError, "#{@what}: 블록이 nil을 돌려주었습니다. 값의 목록을 돌려줘야 합니다(고를 값이 없으면 [])."
+          end
           result = result.to_a if result.respond_to?(:to_a) && !result.is_a?(Array)
           unless result.is_a?(Array)
             raise DefinitionError, "#{@what}: 블록은 값의 목록을 돌려줘야 합니다(받은 것: #{result.class})."
           end
           result
         end
-      listed.map { |value| Values.encode(value, @what) }.uniq
+      distinct(listed.map { |value| Values.encode(value, @what) })
     end
+
+    private
+      # Values that are the same value, not merely equal: 0.0 and -0.0 are two.
+      def distinct(values)
+        values.uniq { |value| Marshal.dump(value) }
+      end
   end
 end

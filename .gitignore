@@ -3,3 +3,7 @@
 *.gem
 .bundle/
 /verify/copy-*/
+/.claude/worktrees/
+# Left beside a test database only while a run is in progress (or was killed).
+*.proven-original*
+*.proven-lock
