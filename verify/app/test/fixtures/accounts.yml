@@ -1,0 +1,7 @@
+alice:
+  user: alice
+  balance: 100
+
+bob:
+  user: bob
+  balance: 20

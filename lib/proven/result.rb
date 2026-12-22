@@ -1,0 +1,33 @@
+# frozen_string_literal: true
+
+module Proven
+  # Everything one proof's run established, and on what footing.
+  class Result
+    World = Struct.new(:initial_rows, :actions, :bounds, :clock)
+    Stats = Struct.new(
+      :states, :transitions, :cut, :longest_path, :closed, :stopped, :complete_depth,
+      :rechecked, :actions, :seconds
+    )
+    ActionStats = Struct.new(:runs, :changed, :failed, :raised, :cut, :assertions)
+
+    attr_reader :proof, :file, :world, :stats, :verdicts, :problems, :notes
+
+    def initialize(proof:, file:, world:, stats:, verdicts:, problems:, notes:)
+      @proof = proof
+      @file = file
+      @world = world
+      @stats = stats
+      @verdicts = verdicts
+      @problems = problems
+      @notes = notes
+    end
+
+    def refuted?
+      verdicts.any?(&:refuted?)
+    end
+
+    def unknown?
+      verdicts.any?(&:unknown?) || verdicts.empty?
+    end
+  end
+end

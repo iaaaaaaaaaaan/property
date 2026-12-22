@@ -1,0 +1,60 @@
+# frozen_string_literal: true
+
+module Proven
+  # What Proven is willing to say about one property.
+  #
+  #   :proved               every case of the declared world was run, and it held
+  #   :proved_within_bounds the same, but only for the part of the world inside the
+  #                         declared bounds; outside them nothing is claimed
+  #   :refuted              a concrete case breaks it, and that case was reproduced
+  #                         from an empty database
+  #   :unknown              none of the above could be established
+  #
+  # There is no way to construct a "proved" verdict except through Explorer, which
+  # only does so after the state space closed and the re-run audit agreed.
+  class Verdict
+    STATUSES = %i[proved proved_within_bounds refuted unknown].freeze
+
+    # One step of a reproduced run: what was done, how it ended, what it changed.
+    Step = Struct.new(:step, :outcome, :changes) do
+      def text
+        step.to_s
+      end
+    end
+
+    # A run from an empty database that shows a property false (or, for
+    # "sometimes", true). +reproduced+ is true only if a second, from-scratch run
+    # of the same steps showed the same thing.
+    Trace = Struct.new(:steps, :message, :location, :reproduced) do
+      # The bare steps, as data that `proven --replay` can run again.
+      def recipe
+        steps.map { |shown| { "action" => shown.step.action.to_s, "args" => shown.step.args.transform_keys(&:to_s) } }
+      end
+    end
+
+    attr_reader :kind, :description, :status, :reasons, :trace, :location
+
+    def initialize(kind:, description:, status:, reasons: [], trace: nil, location: nil)
+      raise EngineError, "알 수 없는 판정: #{status.inspect}" unless STATUSES.include?(status)
+
+      @kind = kind
+      @description = description
+      @status = status
+      @reasons = reasons
+      @trace = trace
+      @location = location
+    end
+
+    def proved?
+      status == :proved || status == :proved_within_bounds
+    end
+
+    def refuted?
+      status == :refuted
+    end
+
+    def unknown?
+      status == :unknown
+    end
+  end
+end

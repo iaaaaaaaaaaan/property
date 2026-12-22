@@ -1,0 +1,17 @@
+source "https://rubygems.org"
+
+# The same app is verified on every supported Rails line: RAILS_VERSION=8.0 (default) or 8.1.
+rails_line = ENV.fetch("RAILS_VERSION", "8.0")
+gem "rails", "~> #{rails_line}.0"
+# Use sqlite3 as the database for Active Record
+gem "sqlite3", ">= 2.1"
+# Use the Puma web server [https://github.com/puma/puma]
+gem "puma", ">= 5.0"
+
+# Windows does not include zoneinfo files, so bundle the tzinfo-data gem
+gem "tzinfo-data", platforms: %i[ windows jruby ]
+
+group :development, :test do
+  # The gem under development, exercised against this app on every change.
+  gem "proven", path: "../.."
+end

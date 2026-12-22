@@ -1,0 +1,11 @@
+alice_diary:
+  owner: alice
+  title: Diary
+  body: private thoughts
+  confidential: true
+
+alice_flyer:
+  owner: alice
+  title: Flyer
+  body: come to the party
+  confidential: false

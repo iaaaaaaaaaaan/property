@@ -1,0 +1,9 @@
+alice:
+  name: alice
+
+bob:
+  name: bob
+
+root:
+  name: root
+  admin: true

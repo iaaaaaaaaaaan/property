@@ -1,0 +1,7 @@
+/.bundle
+/log/*
+/tmp/*
+!/tmp/.keep
+/storage/*
+!/storage/.keep
+/config/master.key

@@ -1,0 +1,296 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# 실제 Rails 8 앱으로 Proven을 검증한다. 코드를 바꿀 때마다 실행한다.
+#
+#   bin/verify              지원하는 모든 Rails 줄(8.0, 8.1)에서 전부
+#   bin/verify 8.1          한 줄만
+#   bin/verify 8.0 planted  한 단계만 (app, engine, baseline, planted, variants, scenarios)
+#
+# 확인하는 것:
+#   app        검증 대상 앱이 진짜로 도는 앱인가 (자체 테스트 통과)
+#   engine     상태를 읽고 되돌리는 부분이 정확한가
+#   baseline   올바른 앱에서 기대한 판정이 나오는가, 그리고 앱(소스와 테스트 DB)이 그대로인가
+#   planted    일부러 심은 버그를 반례로 잡는가, 그 반례가 Proven 없이도 실제 앱에서 재현되는가
+#   variants   설정이 다른 앱에서도 판정이 같은가
+#   scenarios  증명할 수 없는 것을 증명했다고 말하지 않는가 (모름이어야 할 때 모름인가)
+
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = nil
+
+require "json"
+require "fileutils"
+require "open3"
+require "digest"
+require "sqlite3"
+
+ROOT = File.expand_path("..", __dir__)
+VERIFY = File.join(ROOT, "verify")
+APP = File.join(VERIFY, "app")
+RAILS_LINES = { "8.0" => "Gemfile", "8.1" => "gemfiles/rails_8_1.gemfile" }.freeze
+STAGES = %w[app engine baseline planted variants scenarios].freeze
+
+require File.join(VERIFY, "expectations")
+
+class String
+  def underscore
+    gsub(/([a-z])([A-Z])/, '\\1_\\2').downcase
+  end
+end
+
+class Verification
+  def initialize(line)
+    @line = line
+    @gemfile = RAILS_LINES.fetch(line)
+    @passed = 0
+    @failures = []
+  end
+
+  attr_reader :failures, :passed
+
+  def run(stages)
+    say "\n=== Rails #{@line} (#{rails_version}) ==="
+    stages.each { |stage| send(stage) }
+  ensure
+    FileUtils.rm_rf(Dir[File.join(VERIFY, "copy-*")])
+  end
+
+  # ---- stages -------------------------------------------------------------
+
+  def app
+    section "app: 검증 대상 앱의 자체 테스트"
+    out, status = sh(APP, "bin/rails", "test")
+    check("앱 자체 테스트가 통과한다", status.success?, out.lines.last(3).join)
+  end
+
+  def engine
+    section "engine: 상태를 읽고 되돌리는 부분"
+    listed, = sh(APP, "bundle", "exec", "ruby", "-e", "require 'proven'; print Proven::VERIFIED_RAILS.join(' ')")
+    check("Proven이 '검증했다'고 말하는 Rails 줄과 여기서 실제로 검증하는 줄이 같다", listed.split == RAILS_LINES.keys, listed)
+    out, status = sh(APP, "bin/rails", "runner", "-e", "test", File.join(VERIFY, "engine_checks.rb"))
+    check("저장소 정확성 검사가 모두 통과한다", status.success?, out)
+    out.lines.grep(/^  ok /).each { |line| say "      #{line.strip}" }
+  end
+
+  def baseline
+    section "baseline: 올바른 앱"
+    sh(APP, "bin/rails", "test") # 테스트 DB를 평소 상태(픽스처가 들어 있는 상태)로 둔다
+    sources_before = source_fingerprint(APP)
+    database_before = database_fingerprint(APP)
+
+    report, exit_code, out = proven(APP)
+    check("종료 코드 0 (모두 증명됨)", exit_code == 0, out)
+    expect_verdicts(report, BASELINE)
+    expect_rechecked(report)
+
+    check("앱 소스가 한 글자도 바뀌지 않았다", source_fingerprint(APP) == sources_before)
+    check("테스트 DB 내용이 실행 전과 똑같다", database_fingerprint(APP) == database_before)
+    _, status = sh(APP, "bin/rails", "test")
+    check("실행 뒤에도 앱 자체 테스트가 통과한다", status.success?)
+  end
+
+  def planted
+    section "planted: 일부러 심은 버그"
+    pristine = copy_app("pristine")
+    PLANTED.each { |bug| expect_caught(bug, pristine) }
+  end
+
+  def variants
+    section "variants: 설정이 다른 앱"
+    VARIANTS.each_with_index do |variant, index|
+      say "    #{variant[:name]}"
+      pristine = copy_app("variant-#{index}")
+      plant(pristine, variant)
+      report, _, out = proven(pristine, *variant[:proofs].map { |proof| "test/proofs/#{proof.underscore}.rb" })
+      check("판정이 원래 앱과 같다", !report.nil?, out)
+      expect_verdicts(report, BASELINE.slice(*variant[:proofs])) if report
+      PLANTED.select { |bug| variant[:planted].include?(bug[:name]) }.each { |bug| expect_caught(bug, pristine, [variant]) }
+    end
+  end
+
+  def scenarios
+    section "scenarios: 정직함"
+    SCENARIOS.each do |scenario|
+      arguments = [File.join(VERIFY, "scenarios", scenario[:file]), *scenario.fetch(:options, [])]
+      report, exit_code, out = proven(APP, *arguments)
+      ok = exit_code == scenario[:exit]
+      problems = []
+      problems << "종료 코드 #{exit_code} (기대 #{scenario[:exit]})" unless ok
+      scenario[:verdicts].each do |description, expected|
+        verdict = report && find_verdict(report, description)
+        actual = verdict && verdict["status"]
+        problems << "#{description}: #{actual.inspect} (기대 #{expected})" unless actual == expected
+      end
+      if scenario[:says]
+        everything = report ? JSON.generate(report) : out
+        problems << "설명에 #{scenario[:says].inspect}이(가) 없음" unless everything.include?(scenario[:says])
+      end
+      check("#{scenario[:file]}: #{scenario[:why]}", problems.empty?, problems.join("; ") + "\n" + out)
+    end
+  end
+
+  # ---- helpers ------------------------------------------------------------
+
+  # 버그를 심은 복사본에서: 반례로 잡히고, 그 반례가 Proven 없이도 재현되고,
+  # 버그가 없는 앱에서는 같은 걸음으로 재현되지 않아야 한다.
+  def expect_caught(bug, pristine, also = [])
+    mutant = copy_app("mutant")
+    (also + [bug]).each { |change| plant(mutant, change) }
+    report, exit_code, out = proven(mutant, "test/proofs/#{bug[:proof]}")
+    verdict = find_verdict(report, bug[:refutes])
+    caught = exit_code == 1 && verdict && verdict["status"] == "refuted" && verdict.dig("trace", "reproduced") == true
+    steps = verdict&.dig("trace", "recipe")&.size
+    check("#{bug[:name]}: 반례로 잡힌다 (#{bug[:refutes]})#{steps ? " — #{steps}걸음" : ""}", caught, out)
+    return unless caught
+
+    trace_file = File.join(mutant, "tmp", "trace.json")
+    File.write(trace_file, JSON.generate(verdict["trace"]))
+    violated = reenact(mutant, bug, trace_file)
+    check("#{bug[:name]}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
+    healthy = reenact(pristine, bug, trace_file)
+    check("#{bug[:name]}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
+  end
+
+  def proven(directory, *arguments)
+    json = File.join(directory, "tmp", "proven.json")
+    FileUtils.rm_f(json)
+    out, status = sh(directory, "bundle", "exec", "proven", *arguments, "--json", json)
+    report = File.exist?(json) ? JSON.parse(File.read(json)) : nil
+    [report, status.exitstatus, out]
+  end
+
+  def expect_verdicts(report, expected)
+    expected.each do |proof_name, properties|
+      proof = report && report["proofs"].find { |candidate| candidate["proof"] == proof_name }
+      check("#{proof_name}: 실행됐다", !proof.nil?)
+      next unless proof
+
+      properties.each do |description, status|
+        verdict = proof["verdicts"].find { |candidate| candidate["description"] == description }
+        check("#{proof_name}: #{description} → #{status}", verdict && verdict["status"] == status, "실제: #{verdict && verdict["status"]}")
+      end
+      extra = proof["verdicts"].map { |verdict| verdict["description"] } - properties.keys
+      check("#{proof_name}: 기대 목록에 없는 판정이 없다", extra.empty?, extra.join(", "))
+    end
+  end
+
+  # 증명됨은 반드시 "모든 실행을 한 번 더" 거친 뒤에만 나온다.
+  def expect_rechecked(report)
+    report["proofs"].each do |proof|
+      search = proof["search"]
+      next unless proof["verdicts"].any? { |verdict| verdict["status"].start_with?("proved") && verdict["kind"] != "sometimes" }
+
+      whole_rounds = search["transitions"].positive? && (search["rechecked"] % search["transitions"]).zero? && search["rechecked"] >= 64
+      check("#{proof["proof"]}: 닫혔고, 실행 #{search["transitions"]}번을 전부 다시 실행했다(재실행 #{search["rechecked"]}번)", search["closed"] && whole_rounds)
+    end
+  end
+
+  def find_verdict(report, description)
+    return nil unless report
+
+    report["proofs"].flat_map { |proof| proof["verdicts"] }.find { |verdict| verdict["description"] == description }
+  end
+
+  def copy_app(name)
+    target = File.join(VERIFY, "copy-#{name}")
+    FileUtils.rm_rf(target)
+    FileUtils.mkdir_p(target)
+    system("tar", "cf", "-", "--exclude=./log", "--exclude=./tmp", "--exclude=./storage", ".", chdir: APP, out: IO.popen(["tar", "xf", "-"], "w", chdir: target))
+    Process.waitall
+    %w[log tmp storage].each { |directory| FileUtils.mkdir_p(File.join(target, directory)) }
+    target
+  end
+
+  def plant(directory, bug)
+    path = File.join(directory, bug[:file])
+    source = File.read(path)
+    before, after = bug[:change]
+    raise "바꿀 자리를 찾지 못했거나 여러 곳입니다: #{bug[:name]}" unless source.scan(before).size == 1
+
+    File.write(path, source.sub(before) { after })
+  end
+
+  # Proven을 전혀 쓰지 않는 스크립트로, 갓 만든 DB에서 반례의 걸음을 그대로 밟는다.
+  def reenact(directory, bug, trace_file)
+    FileUtils.rm_f(Dir[File.join(directory, "storage", "test.sqlite3*")])
+    _, status = sh(directory, "bin/rails", "db:schema:load", env: { "RAILS_ENV" => "test" })
+    return "schema load failed" unless status.success?
+
+    script = File.join(VERIFY, "reenact", bug[:reenact])
+    out, status = sh(directory, "bin/rails", "runner", "-e", "test", script, trace_file, bug[:refutes])
+    return "failed: #{out}" unless status.success?
+
+    JSON.parse(out.lines.last)["violated"]
+  end
+
+  def source_fingerprint(directory)
+    files = Dir.glob("**/*", File::FNM_DOTMATCH, base: directory).reject do |file|
+      file.start_with?("log/", "tmp/", "storage/") || File.directory?(File.join(directory, file))
+    end
+    Digest::SHA256.hexdigest(files.sort.map { |file| "#{file}\0#{Digest::SHA256.file(File.join(directory, file)).hexdigest}" }.join("\n"))
+  end
+
+  def database_fingerprint(directory)
+    database = SQLite3::Database.new(File.join(directory, "storage", "test.sqlite3"), readonly: true)
+    tables = database.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").flatten
+    content = tables.map { |table| [table, database.execute(%(SELECT * FROM "#{table}" ORDER BY rowid))] }
+    Digest::SHA256.hexdigest(Marshal.dump(content))
+  ensure
+    database&.close
+  end
+
+  def rails_version
+    @rails_version ||= sh(APP, "bundle", "exec", "ruby", "-e", "require 'rails'; print Rails.version").first.strip
+  end
+
+  def sh(directory, *command, env: {})
+    environment = { "BUNDLE_GEMFILE" => File.join(directory, @gemfile), "RAILS_ENV" => nil, "RUBYOPT" => nil, "LANG" => "C.UTF-8" }.merge(env)
+    Open3.capture2e(environment, *command, chdir: directory)
+  end
+
+  def section(title)
+    say "\n  #{title}"
+  end
+
+  def check(name, ok, detail = nil)
+    if ok
+      @passed += 1
+      say "    ✔ #{name}"
+    else
+      @failures << "Rails #{@line}: #{name}"
+      say "    ✘ #{name}"
+      detail.to_s.lines.last(40).each { |line| say "        #{line.rstrip}" }
+    end
+  end
+
+  def say(text)
+    puts text
+    $stdout.flush
+  end
+end
+
+lines = ARGV.select { |argument| RAILS_LINES.key?(argument) }
+lines = RAILS_LINES.keys if lines.empty?
+stages = ARGV.select { |argument| STAGES.include?(argument) }
+stages = STAGES if stages.empty?
+unknown = ARGV - RAILS_LINES.keys - STAGES
+abort "모르는 인자: #{unknown.join(" ")}" unless unknown.empty?
+
+started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+verifications = lines.map do |line|
+  verification = Verification.new(line)
+  verification.run(stages)
+  verification
+end
+failures = verifications.flat_map(&:failures)
+passed = verifications.sum(&:passed)
+seconds = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round
+
+puts
+if failures.empty?
+  puts "검증 통과: #{passed}개 확인, 실패 0 (#{seconds}초)"
+else
+  puts "검증 실패: #{failures.size}개 (통과 #{passed}개, #{seconds}초)"
+  failures.each { |failure| puts "  - #{failure}" }
+  exit 1
+end
