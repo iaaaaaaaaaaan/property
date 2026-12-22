@@ -1,0 +1,69 @@
+diff --git a/demo/shop/app/controllers/orders_controller.rb b/demo/shop/app/controllers/orders_controller.rb
+index ef73813..4e553d0 100644
+--- a/demo/shop/app/controllers/orders_controller.rb
++++ b/demo/shop/app/controllers/orders_controller.rb
+@@ -3,26 +3,28 @@ class OrdersController < ApplicationController
+     @orders = current_user.orders.order(:id)
+   end
+ 
+-  # 심어 둔 버그 3: 주문의 소유자를 확인하지 않는다 (show, pay).
+   def show
+-    @order = Order.find(params[:id])
++    @order = current_user.orders.find(params[:id])
+   end
+ 
+   def coupon
+-    order = current_user.orders.find(params[:id])
++    order = current_user.orders.cart.find(params[:id])
+     order.update!(coupon: Coupon.find_by(code: params[:code]))
+     order.recalculate!
+     redirect_to order
+   end
+ 
+   def pay
+-    order = Order.find(params[:id])
+-    # 심어 둔 버그 4: 재고가 충분한지 확인하지 않는다.
+-    order.line_items.each { |item| item.product.decrement!(:stock, item.quantity) }
+-    # 심어 둔 버그 5: 이미 결제된 주문도 다시 결제된다.
+-    Payment.create!(order: order, amount_cents: order.total_cents)
+-    # 심어 둔 버그 6: 검증을 건너뛰어 paid_at 없는 결제 주문이 저장된다.
+-    order.update_columns(status: "paid")
++    order = current_user.orders.find(params[:id])
++    Order.transaction do
++      order.lock!
++      next if order.paid?
++      next if order.line_items.group_by(&:product).any? { |product, items| items.sum(&:quantity) > product.stock }
++
++      order.line_items.each { |item| item.product.decrement!(:stock, item.quantity) }
++      Payment.create!(order: order, amount_cents: order.total_cents)
++      order.update!(status: :paid, paid_at: Time.current)
++    end
+     redirect_to order
+   end
+ end
+diff --git a/demo/shop/app/models/line_item.rb b/demo/shop/app/models/line_item.rb
+index d89c9ed..4e855cd 100644
+--- a/demo/shop/app/models/line_item.rb
++++ b/demo/shop/app/models/line_item.rb
+@@ -2,6 +2,5 @@ class LineItem < ApplicationRecord
+   belongs_to :order
+   belongs_to :product
+ 
+-  # 심어 둔 버그 2: 상한이 없어서 큰 수량은 검증을 통과한 뒤 저장에서 터진다.
+-  validates :quantity, numericality: { only_integer: true, greater_than: 0 }
++  validates :quantity, numericality: { only_integer: true, greater_than: 0, less_than_or_equal_to: 100 }
+ end
+diff --git a/demo/shop/app/models/order.rb b/demo/shop/app/models/order.rb
+index fd188ec..25b2c22 100644
+--- a/demo/shop/app/models/order.rb
++++ b/demo/shop/app/models/order.rb
+@@ -12,8 +12,7 @@ class Order < ApplicationRecord
+     line_items.sum { |item| item.product.price_cents * item.quantity }
+   end
+ 
+-  # 심어 둔 버그 1: 쿠폰이 소계보다 크면 합계가 음수가 된다.
+   def recalculate!
+-    update!(total_cents: subtotal_cents - (coupon&.amount_cents || 0))
++    update!(total_cents: [ subtotal_cents - (coupon&.amount_cents || 0), 0 ].max)
+   end
+ end

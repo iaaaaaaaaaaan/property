@@ -1,24 +1,5 @@
-# README
+# shop
 
-This README would normally document whatever steps are necessary to get the
-application up and running.
+Property 탐색기를 시험하기 위한 작은 쇼핑 앱입니다. 버그 여섯 개를 일부러 심어 두었고, 자리마다 `심어 둔 버그` 주석이 있습니다.
 
-Things you may want to cover:
-
-* Ruby version
-
-* System dependencies
-
-* Configuration
-
-* Database creation
-
-* Database initialization
-
-* How to run the test suite
-
-* Services (job queues, cache servers, search engines, etc.)
-
-* Deployment instructions
-
-* ...
+실행 방법은 저장소 루트의 README를 보세요. `fixes.patch`는 탐색기가 찾은 버그 여덟 개를 모두 고칩니다.
