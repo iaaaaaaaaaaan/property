@@ -13,8 +13,8 @@ module Proven
     # values in column order. +header+ holds the numbers an app can keep in the
     # file's header. +exact+ is the whole content as one string, in which values
     # that Ruby calls equal but SQLite does not (text and blob, 0.0 and -0.0, 1 and
-    # 1.0) stay different.
-    Image = Struct.new(:tables, :sequences, :header, :exact)
+    # 1.0) stay different; +parts+ is the same for each table on its own.
+    Image = Struct.new(:tables, :sequences, :header, :exact, :parts)
 
     attr_reader :images, :key
 

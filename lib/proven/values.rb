@@ -1,34 +1,49 @@
 # frozen_string_literal: true
 
+require "date"
+
 module Proven
-  # Action arguments and setup variables are stored as plain data, never as live
-  # objects: a record is remembered as "which record" and read again from the
-  # database whenever it is needed. That is what lets a step be run again later, in
-  # a fresh database, by another process.
+  # Action arguments and a proof's instance variables are stored as plain data,
+  # never as live objects: a record is remembered as "which record" and read again
+  # from the database whenever it is needed. That is what lets a step be run again
+  # later, in a fresh database, by another process.
   module Values
+    ALLOWED = "레코드, 정수, 실수, 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date)와 그것들의 배열·해시만 쓸 수 있습니다."
+
     module_function
 
     def encode(value, what)
       case value
-      when nil, true, false, Integer, String then value
+      when nil, true, false, Integer then value
+      when String then value.frozen? ? value : value.dup.freeze
       when Float
         raise DefinitionError, "#{what}: NaN/Infinity는 쓸 수 없습니다." unless value.finite?
         value
       when Symbol then { "symbol" => value.to_s }
       when Array then value.map { |item| encode(item, what) }
+      when Hash
+        unless value.instance_of?(Hash)
+          raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다(보통의 Hash로 바꿔 주세요). #{ALLOWED}"
+        end
+        { "hash" => value.map { |key, item| [encode(key, what), encode(item, what)] } }
+      when Time, ActiveSupport::TimeWithZone then encode_time(value, what)
       else
         if value.is_a?(ActiveRecord::Base)
           encode_record(value, what)
+        elsif value.instance_of?(Date)
+          { "date" => value.iso8601 }
         else
-          raise DefinitionError,
-            "#{what}: #{value.class} 값은 쓸 수 없습니다. 레코드, 정수, 실수, 문자열, 심볼, true/false/nil과 그 배열만 쓸 수 있습니다."
+          raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다. #{ALLOWED}"
         end
       end
     end
 
     # A record is remembered by the class its table belongs to (so that a row whose
-    # STI type changes is still found) and its primary key.
+    # STI type changes is still found) and its primary key. A record that has been
+    # destroyed is remembered as nothing: that is what reading it again would give.
     def encode_record(record, what)
+      return nil if record.destroyed?
+
       id = record.id
       unless record.persisted? && record.class.primary_key.is_a?(String) && (id.is_a?(Integer) || id.is_a?(String))
         raise DefinitionError, "#{what}: 저장된 레코드만 쓸 수 있습니다(#{record.class.name}, id=#{id.inspect})."
@@ -37,20 +52,68 @@ module Proven
       { "record" => record.class.base_class.name, "id" => id }
     end
 
+    # An instant, to the nanosecond, with the zone it was expressed in.
+    def encode_time(time, what)
+      nanoseconds = time.to_r * 1_000_000_000
+      raise DefinitionError, "#{what}: 나노초보다 잘게 쪼개진 시각은 쓸 수 없습니다." unless nanoseconds.denominator == 1
+
+      if time.is_a?(ActiveSupport::TimeWithZone)
+        { "time" => nanoseconds.to_i, "zone" => time.time_zone.name }
+      else
+        { "time" => nanoseconds.to_i, "offset" => time.utc? ? "UTC" : time.utc_offset }
+      end
+    end
+
     # Records come back freshly loaded, whatever default scope the model has. For a
     # record whose row is gone, the block decides what to hand over (nil without one).
     def decode(encoded, &gone)
       case encoded
       when Array then encoded.map { |item| decode(item, &gone) }
       when Hash
-        if encoded.key?("symbol")
-          encoded["symbol"].to_sym
+        if encoded.key?("symbol") then encoded["symbol"].to_sym
+        elsif encoded.key?("hash") then encoded["hash"].to_h { |key, item| [decode(key, &gone), decode(item, &gone)] }
+        elsif encoded.key?("date") then Date.iso8601(encoded["date"])
+        elsif encoded.key?("time") then decode_time(encoded)
         else
           record = find(encoded.fetch("record").constantize, encoded.fetch("id"))
           record.nil? && gone ? gone.call(encoded) : record
         end
+      when String then encoded.dup
+      else encoded
+      end
+    end
+
+    def decode_time(encoded)
+      seconds, nanoseconds = encoded["time"].divmod(1_000_000_000)
+      if encoded.key?("zone")
+        Time.at(seconds, nanoseconds, :nsec).utc.in_time_zone(encoded["zone"])
+      elsif encoded["offset"] == "UTC"
+        Time.at(seconds, nanoseconds, :nsec).utc
       else
-        encoded.frozen? || !encoded.is_a?(String) ? encoded : encoded.dup
+        Time.at(seconds, nanoseconds, :nsec, in: encoded["offset"])
+      end
+    end
+
+    # The same data with every record that no longer exists replaced by nil.
+    def settle(encoded)
+      case encoded
+      when Array then encoded.map { |item| settle(item) }
+      when Hash
+        if encoded.key?("hash") then { "hash" => encoded["hash"].map { |key, item| [settle(key), settle(item)] } }
+        elsif encoded.key?("record") then find(encoded["record"].constantize, encoded["id"]) && encoded
+        else encoded
+        end
+      else encoded
+      end
+    end
+
+    # True if the data names a record anywhere.
+    def records?(encoded)
+      case encoded
+      when Array then encoded.any? { |item| records?(item) }
+      when Hash
+        encoded.key?("record") || (encoded.key?("hash") && encoded["hash"].any? { |pair| records?(pair) })
+      else false
       end
     end
 
@@ -87,7 +150,12 @@ module Proven
       case encoded
       when Array then "[#{encoded.map { |item| show(item) }.join(", ")}]"
       when Hash
-        encoded.key?("symbol") ? ":#{encoded["symbol"]}" : "#{encoded["record"]}##{encoded["id"]}"
+        if encoded.key?("symbol") then ":#{encoded["symbol"]}"
+        elsif encoded.key?("hash") then "{#{encoded["hash"].map { |key, item| "#{show(key)} => #{show(item)}" }.join(", ")}}"
+        elsif encoded.key?("date") then encoded["date"]
+        elsif encoded.key?("time") then decode_time(encoded).utc.strftime("%Y-%m-%d %H:%M:%S.%6N UTC").sub(".000000", "")
+        else "#{encoded["record"]}##{encoded["id"]}"
+        end
       else
         encoded.inspect
       end

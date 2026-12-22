@@ -6,7 +6,7 @@ module Proven
     World = Struct.new(:initial_rows, :actions, :bounds, :clock, :jobs, :scheduled_jobs)
     Stats = Struct.new(
       :states, :transitions, :cut, :longest_path, :closed, :stopped, :complete_depth,
-      :rechecked, :actions, :seconds, :rechecked_checks, :audited
+      :rechecked, :actions, :seconds, :rechecked_checks, :audited, :fresh_starts
     )
     ActionStats = Struct.new(:runs, :changed, :failed, :raised, :cut, :assertions)
 

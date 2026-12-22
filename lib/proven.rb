@@ -26,6 +26,7 @@ module Proven
   autoload :Database, "proven/database"
   autoload :Snapshot, "proven/snapshot"
   autoload :Runtime, "proven/runtime"
+  autoload :Child, "proven/child"
   autoload :Explorer, "proven/explorer"
   autoload :Verdict, "proven/verdict"
   autoload :Result, "proven/result"

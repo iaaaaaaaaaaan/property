@@ -1,8 +1,14 @@
 # frozen_string_literal: true
 
 module Proven
-  # Loads proof files and runs each proof against the app's test database, which is
-  # put back exactly as it was found when the run ends - whatever happens.
+  # Finds the proof files and has each proof run against the app's test database,
+  # which is put back exactly as it was found when the run ends - whatever happens.
+  #
+  # The process that holds the Runner boots the app and looks after the database.
+  # It loads no proof file and runs no code of the app. Each proof file is loaded,
+  # and its proofs run, in a process of its own (see Child), so that nothing a file
+  # does when it is loaded - a helper it requires, a class it reopens - can reach
+  # the proofs of another file.
   class Runner
     DEFAULT_GLOBS = ["test/proofs/**/*_proof.rb", "spec/proofs/**/*_proof.rb", "proofs/**/*_proof.rb"].freeze
 
@@ -23,15 +29,18 @@ module Proven
         raise Unsupported, "Proven은 test 환경에서만 실행합니다(지금: #{Rails.env}). 다른 환경의 데이터는 건드리지 않습니다."
       end
 
-      proofs = load_proofs
+      files = proof_files
       instant = Time.now.utc.change(usec: 0)
       database = Database.open
       begin
         database.keep_original
         @notes.concat(database.notes)
-        proofs.map do |proof|
+        # First every file is read once, together, so that a mistake in any of them
+        # is reported before anything runs.
+        plan = Child.run("증명 파일 읽기", database: database) { survey(files) }
+        plan.flat_map do |file, labels|
           database.settle_schema
-          Explorer.new(proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going).run
+          Child.run("#{relative(file)}의 증명 실행", database: database) { prove(file, labels, database, instant) }
         end
       ensure
         without_interruption do
@@ -53,21 +62,34 @@ module Proven
         Process.kill(held, Process.pid) if held
       end
 
-      # Everything the given files define is run. A file that defines nothing, or a
-      # path that matches nothing, is an error: leaving it out without a word would
-      # read as "verified".
-      def load_proofs
-        files = proof_files
+      # Loads one file and runs the proofs the survey found in it.
+      def prove(file, labels, database, instant)
+        load_file(file)
+        proofs = labels.map do |label|
+          Proof.descendants.find { |proof| proof.label == label } or raise DefinitionError,
+            "#{relative(file)}: 증명 #{label}은(는) 다른 증명 파일과 함께 읽을 때만 정의됩니다. " \
+            "증명 파일은 혼자서도 읽을 수 있어야 합니다(필요한 파일은 그 안에서 require 하세요)."
+        end
+        proofs.map do |proof|
+          proof.definition.validate!(proof.label)
+          database.settle_schema
+          Explorer.new(proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going).run
+        end
+      end
+
+      # Which proofs each file holds: [[file, [labels]], ...]. Everything the given
+      # files define is run. A file that defines nothing, or a path that matches
+      # nothing, is an error: leaving it out without a word would read as "verified".
+      def survey(files)
         marks = Proof.descendants.to_h { |proof| [proof, proof.own.mark] }
-        loaded = []
+        found = []
         files.each do |file|
           fresh = load_file(file)
-          found = false
+          here = []
           Proof.descendants.each do |proof|
             mark = proof.own.mark
             if !marks.key?(proof)
-              loaded << proof
-              found = true
+              here << proof
             elsif marks[proof] != mark
               raise DefinitionError,
                 "#{relative(file)}이(가) 다른 파일(#{relative(proof.source_file)})에서 정의한 증명 #{proof.label}에 내용을 더했습니다. " \
@@ -75,20 +97,29 @@ module Proven
             end
             marks[proof] = mark
           end
-          next if found || !fresh
+          if here.empty? && fresh
+            raise DefinitionError, "#{relative(file)}: 증명이 없습니다(Proven::Proof를 상속한 클래스를 찾지 못했습니다)."
+          end
 
-          raise DefinitionError, "#{relative(file)}: 증명이 없습니다(Proven::Proof를 상속한 클래스를 찾지 못했습니다)."
+          found << [file, here]
         end
 
-        # A class with nothing to verify is only left out if other proofs build on it.
-        proofs = loaded.select { |proof| proof.runnable? || proof.subclasses.empty? }
-        proofs = proofs.select { |proof| proof.label.include?(@only) } if @only
-        if proofs.empty?
+        plan = found.filter_map do |file, proofs|
+          # A class with nothing to verify is only left out if other proofs build on it.
+          proofs = proofs.select { |proof| proof.runnable? || proof.subclasses.empty? }
+          proofs = proofs.select { |proof| proof.label.include?(@only) } if @only
+          proofs.each { |proof| proof.definition.validate!(proof.label) }
+          labels = proofs.sort_by { |proof| [proof.source_line.to_i, proof.label] }.map(&:label)
+          repeated = labels.tally.find { |_, count| count > 1 }
+          raise DefinitionError, "#{relative(file)}: 이름이 같은 증명이 둘 있습니다(#{repeated.first})." if repeated
+
+          [file, labels] unless labels.empty?
+        end
+        if plan.empty?
           raise DefinitionError, @only ? "이름에 #{@only.inspect}이(가) 들어간 증명이 없습니다." : "실행할 증명이 없습니다."
         end
 
-        proofs.each { |proof| proof.definition.validate!(proof.label) }
-        proofs.sort_by { |proof| [proof.source_file.to_s, proof.source_line.to_i, proof.label] }
+        plan
       end
 
       # Returns false if the file had been loaded before (by another proof file, say).

@@ -7,8 +7,11 @@ module Proven
   # Every block runs the way Rails runs the body of a test - wrapped the same way,
   # on a fresh instance of the proof class - but with its own real commits.
   #
-  # It also keeps the one part of the world that does not live in the database:
-  # the jobs the app has put on its queue and that no worker has picked up yet.
+  # It also keeps the part of the world that does not live in the database or on
+  # the clock, the "scene": what a Rails test would carry from one line to the
+  # next on its own instance and in its process. That is the jobs the app has put
+  # on its queue, the proof's instance variables, its browser (the cookies and
+  # settings of its integration session), and the locale and time zone in force.
   class Runtime
     # A step the developer declared: an action with one choice of arguments.
     Step = Struct.new(:action, :args) do
@@ -29,8 +32,7 @@ module Proven
     # the waiting jobs and runs it. +job+ is the job without its random id.
     JobStep = Struct.new(:job) do
       def to_s
-        arguments = Array(job["arguments"]).map { |argument| Values.show_job_argument(argument) }.join(", ")
-        "(작업) #{job["job_class"]}(#{arguments})"
+        "(작업) #{Runtime.show_job(job)}"
       end
 
       def label
@@ -43,8 +45,17 @@ module Proven
     end
 
     # A job waiting on the queue. +shape+ is everything about it except the ids that
-    # are drawn at random; two jobs of the same shape are interchangeable.
-    Waiting = Struct.new(:shape, :data)
+    # are drawn at random; two jobs of the same shape are interchangeable. +entry+
+    # is the job as Rails' test adapter keeps it.
+    Waiting = Struct.new(:shape, :entry)
+
+    # See the class comment. A scene is never changed once made.
+    Scene = Struct.new(:jobs, :variables, :browser, :ambient)
+
+    # What lasts from one request to the next in an integration session. +key+
+    # tells two browsers apart by what the app would see in them; +shown+ is the
+    # same for a person to read.
+    Browser = Struct.new(:settings, :cookies, :key, :shown)
 
     # How one step ended:
     #   :ok       the block ran to its end
@@ -67,67 +78,135 @@ module Proven
     # A check block's answer. status is :true, :false, or :error (no answer).
     Check = Struct.new(:status, :message, :location)
 
+    # Raised when a block that may only look reaches for the list of sent mail.
+    # Not a StandardError, so that no rescue in the app takes it for its own.
+    class Peeked < Exception; end # rubocop:disable Lint/InheritException
+
+    # Stands where the list of sent mail is while a block that may only look runs.
+    # Sent mail is not part of any state, so there is nothing true to show.
+    class Outbox < BasicObject
+      def initialize(runtime)
+        @runtime = runtime
+      end
+
+      def method_missing(name, *)
+        @runtime.peeked(
+          "보낸 메일을 보거나 메일을 보내려 했습니다(deliveries.#{name}). 보낸 메일은 상태가 아니어서 확인 블록에서는 볼 수 없습니다. " \
+          "메일은 보내는 행동 안에서 단언하세요"
+        )
+      end
+
+      %i[== != ! equal? instance_eval instance_exec].each do |name|
+        define_method(name) { |*| method_missing(name) }
+      end
+    end
+
     RANDOM_JOB_KEYS = %w[job_id provider_job_id].freeze
 
     # SQL that asks the database for a random value, and SQL that makes storage
     # belonging to one connection only. Neither can be followed.
     CHANCE = /\b(?:random|randomblob)\s*\(/i
     ELSEWHERE = /\A\s*ATTACH\b|\bCREATE\s+TEMP(?:ORARY)?\b/i
+    ORDER_BY = /\bORDER\s+BY\b/i
+    NAME = /(?:["`\[]?(\w+)["`\]]?\s*\.\s*)?["`\[]?(\w+)["`\]]?/
+    WRITE = /\A\s*(INSERT|REPLACE|UPDATE|DELETE)\b(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+["`\[]?(\w+)/i
+    ROLLBACK = /\A\s*ROLLBACK\b/i
+    CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit)\.active_support\z/
+    NOTHING = [].freeze
 
     class << self
       attr_accessor :current
+
+      def show_job(job)
+        arguments = Array(job["arguments"]).map { |argument| Values.show_job_argument(argument) }.join(", ")
+        "#{job["job_class"]}(#{arguments})"
+      end
+
+      # exit, a failed require, endless recursion: each ends a block as surely as any
+      # exception, and none of them may end Proven. Signals and Proven's own errors may.
+      def passes_through?(error)
+        error.is_a?(SignalException) || error.is_a?(NoMemoryError) || error.is_a?(Proven::Error)
+      end
     end
 
-    # +unseen+: what the app did that Proven cannot follow, with the SQL that did
-    # it ({ database_clock: "SELECT ...", ... }).
-    attr_reader :proof, :clock, :waiting, :unexplorable_jobs, :unseen, :busy_since, :busy_with
+    # +unseen+: what the app did that Proven cannot follow, with what shows it
+    # ({ database_clock: ["SELECT ..."], ... }).
+    attr_reader :proof, :clock, :unexplorable_jobs, :unseen, :busy_since, :busy_with
 
     def initialize(proof, database:, clock:)
       @proof = proof
       @definition = proof.definition
       @database = database
       @clock = clock
-      @variables = {}
       @waiting = []
+      @variables = {}.freeze
+      @browser = nil
+      @ambient = nil
       @queues = []
       @noted = []
+      @ordered = {}
+      @sorted = {}
+      @written = {}
+      @meanings = {}
       @unexplorable_jobs = Hash.new(0)
       @unseen = {}
       @failures = [Minitest::Assertion]
       @failures << RSpec::Expectations::ExpectationNotMetError if defined?(RSpec::Expectations::ExpectationNotMetError)
     end
 
-    # Empties the database and the queue, sets the clock, and runs the setup blocks.
+    # Empties the database and the scene, sets the clock, and runs the setup blocks.
     def start(instant)
       @database.restore(@database.empty)
       @clock.set(instant)
       @waiting = []
+      @variables = {}.freeze
+      @browser = nil
+      self.ambient = @home
+      before = @database.snapshot
       instance = @proof.new
-      unit("setup") { @definition.setups.each { |block| instance.instance_exec(&block) } }
+      unit("setup") do
+        @definition.setups.each { |block| instance.instance_exec(&block) }
+        refuse_leftovers(instance)
+      end
       raise @noted.first if @noted.any? # an assertion failed in setup and was swallowed
 
-      @waiting.concat(@arrived)
-      @variables = setup_variables(instance)
+      @waiting = @arrived
+      keep(instance, "setup")
+      note_ties(before)
     end
 
-    def variables
-      @variables
+    # ---- the scene ---------------------------------------------------------------
+
+    def scene
+      Scene.new(@waiting.dup.freeze, @variables, @browser, @ambient)
     end
 
-    def waiting=(jobs)
-      @waiting = jobs.dup
+    def scene=(scene)
+      @waiting = scene.jobs.dup
+      @variables = scene.variables
+      @browser = scene.browser
+      @ambient = scene.ambient
     end
 
-    # The queue as part of the state: which jobs wait, not in which order they came.
-    def waiting_key
-      @waiting.map { |job| Marshal.dump(job.shape) }.sort
+    # Tells two scenes apart. The queue counts as which jobs wait, not in which
+    # order they came.
+    def scene_key
+      [waiting_key(@waiting), Marshal.dump(@variables.to_a), @browser&.key, @ambient]
     end
+
+    # The class names of the jobs waiting right now, the running block's included.
+    def pending_jobs
+      @queues.flat_map { |queue| queue.enqueued_jobs.map { |entry| entry["job_class"] } }
+    end
+
+    # ---- taking steps ------------------------------------------------------------
 
     # Every step that can be taken from the current state: each action with each
     # choice of arguments, and each waiting job.
     def steps
+      before = @database.snapshot
       instance = context
-      declared, disturbed = look("행동의 인자 고르기") do
+      declared, disturbed = look("행동의 인자 고르기", instance) do
         @definition.actions.flat_map do |action|
           combinations = action.domains.reduce([{}]) do |chosen, (name, domain)|
             chosen.flat_map { |bound| domain.values(instance, bound).map { |value| bound.merge(name => value) } }
@@ -137,32 +216,28 @@ module Proven
       end
       raise DefinitionError, "행동의 인자를 고르는 블록은 읽기만 해야 하는데 #{disturbed}." if disturbed
 
+      note_ties(before)
       declared + @waiting.map(&:shape).uniq.map { |shape| JobStep.new(shape) }
     end
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
     # that a job whose effect depends on its id shows up as unrepeatable.
     def perform(step, fresh_job_id: false)
-      return work(step, fresh_job_id) if step.is_a?(JobStep)
-
-      action = @definition.action(step.action)
-      instance = context
-      gone = nil
-      args = step.args.transform_values { |encoded| Values.decode(encoded) { |record| gone ||= record } }
-      if gone
-        return Outcome.new(:missing, nil, "#{gone["record"]}##{gone["id"]}이(가) 이 상태에는 없습니다", nil, 0)
-      end
-
-      finish(step.to_s, instance.method(:assertions), action.block) { call(instance, action.block, args) }
+      before = @database.snapshot
+      outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
+      note_ties(before)
+      outcome
     end
 
     # Evaluates a check block (always / sometimes / bound). The block may only look:
-    # if it writes, enqueues or moves the clock, there is no answer. Its answer is
-    # true or false and nothing else - a truthy relation or a count is no answer.
+    # if it writes, enqueues, moves the clock or changes the scene, there is no
+    # answer. Its answer is true or false and nothing else - a truthy relation or
+    # a count is no answer.
     def check(property)
-      instance = context
+      before = @database.snapshot
       where = block_location(property.block)
-      value, disturbed = look(property.description) { instance.instance_exec(&property.block) }
+      instance = context
+      value, disturbed = look(property.description, instance) { instance.instance_exec(&property.block) }
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{disturbed}.", where) if disturbed
 
       if (failure = @noted.first)
@@ -189,35 +264,50 @@ module Proven
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
       Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}", location(error, property.block))
+    ensure
+      note_ties(before) if before
     end
 
     # Runs +path+ from an empty database, one step after another, with nothing
     # restored behind the app's back. This is what "reproduced" means.
     def replay(instant, path)
       start(instant)
-      previous = @database.snapshot
+      rows = @database.snapshot
+      around = scene
       path.map do |step|
         before = @clock.reading
         outcome = perform(step)
-        current = @database.snapshot
-        shown = Verdict::Step.new(step, outcome, @database.changes(previous, current), @clock.reading - before)
-        previous = current
-        shown
+        now_rows = @database.snapshot
+        now_around = scene
+        changes = @database.changes(rows, now_rows) + scene_changes(around, now_around, step)
+        rows = now_rows
+        around = now_around
+        Verdict::Step.new(step, outcome, changes, @clock.reading - before)
       end
     end
 
-    # Listens, for as long as the block runs, to two things the app announces by
-    # itself (Active Support notifications; nothing in the app is touched).
+    # Listens, for as long as the block runs, to what the app announces by itself
+    # (Active Support notifications; nothing in the app is touched).
     #
     # Jobs. In the test environment Rails gives jobs to its test adapter, which
     # keeps them without running them. Those are taken from there after every
-    # block and become part of the state. A job handed to any other adapter is out
+    # block and become part of the scene. A job handed to any other adapter is out
     # of reach (it ran at once, or went to a real queue), and is only counted.
     #
     # SQL. Some statements make the result depend on something Proven neither
     # holds still nor sees: the database's own clock, its random numbers, storage
-    # that belongs to one connection. They are remembered, and no proof is claimed.
+    # that belongs to one connection, the order of rows that tie on a time.
+    #
+    # Cache. A value written to a real cache store stays there, outside every state.
+    #
+    # Each of these is remembered, and then no proof is claimed.
     def watch
+      @home = ambient_now
+      find_outbox
+      @time_columns = @database.time_columns
+      @time_tables = Hash.new { |hash, column| hash[column] = [] }
+      @time_columns.each { |table, columns| columns.each { |column| @time_tables[column.downcase] << table } }
+
       subscribers = %w[enqueue.active_job enqueue_at.active_job enqueue_all.active_job].map do |event|
         ActiveSupport::Notifications.subscribe(event) do |_name, _start, _finish, _id, payload|
           adapter = payload[:adapter]
@@ -236,14 +326,33 @@ module Proven
 
         sql = payload[:sql].to_s
         judged.clear if judged.size > 10_000
-        kind = judged.fetch(sql) do
-          judged[sql] =
+        kind, ordered, written, removed = judged.fetch(sql) do
+          write = sql.match(WRITE)
+          verb = write && write[1].upcase
+          judged[sql] = [
             if sql.match?(Store::Sqlite::CLOCK) || fills_in_time?(sql, clock_defaults) then :database_clock
             elsif sql.match?(CHANCE) then :database_chance
             elsif sql.match?(ELSEWHERE) then :connection_storage
+            end,
+            ordered_columns(sql),
+            (write[2].downcase if write && verb != "DELETE"),
+            if sql.match?(ROLLBACK) then :all
+            elsif write && verb != "INSERT" then write[2].downcase
             end
+          ]
         end
-        @unseen[kind] ||= sql if kind
+        @unseen[kind] ||= [sql] if kind
+        note_order(sql, ordered, written, removed) unless ordered.empty? && @sorted.empty? && written.nil?
+      end
+      subscribers << ActiveSupport::Notifications.subscribe(CACHE) do |name, _start, _finish, _id, payload|
+        store = payload[:store].to_s
+        next if store.empty? || store.end_with?("NullStore")
+        # Reading counts only if something was there: a value left by an earlier run
+        # (a file, a server) is as much outside the state as one written now.
+        next if name.start_with?("cache_read.") && !payload[:hit]
+        next if name.start_with?("cache_read_multi.") && Array(payload[:hits]).empty?
+
+        @unseen[:cache] ||= [store, payload[:key].to_s]
       end
       remember_default_queue
       # See look: a write that Rails refuses inside a check block is noticed at the
@@ -278,41 +387,82 @@ module Proven
       @noted.slice!(mark..)
     end
 
-    # exit, a failed require, endless recursion: each ends a block as surely as any
-    # exception, and none of them may end Proven. Signals and Proven's own errors may.
-    def self.passes_through?(error)
-      error.is_a?(SignalException) || error.is_a?(NoMemoryError) || error.is_a?(Proven::Error)
+    # Called when a block that may only look reaches for a record of what happened
+    # earlier (sent mail, performed jobs). Such records are not part of any state.
+    def peeked(what)
+      @peeked ||= what
+      raise Peeked, what
+    end
+
+    # True while a block that may only look is running.
+    def looking?
+      @looking ? true : false
     end
 
     private
+      # ---- one block on its instance -------------------------------------------
+
+      # A new instance of the proof, holding what a test's instance would hold at
+      # this point: the instance variables and the browser of the current scene.
       def context
+        self.ambient = @ambient
         instance = @proof.new
-        @variables.each do |name, encoded|
-          value = Values.decode(encoded) do |gone|
-            raise DefinitionError,
-              "setup에서 #{name}에 담아 둔 #{gone["record"]}##{gone["id"]}이(가) 이 상태에는 없습니다. " \
-              "행동이 지울 수 있는 레코드는 setup 변수에 담지 말고, 블록 안에서 그때그때 찾아 쓰세요(예: User.find_by(name: \"alice\"))."
-          end
-          instance.instance_variable_set(name, value)
-        end
+        @variables.each { |name, encoded| instance.instance_variable_set(name, Values.decode(encoded)) }
+        open_browser(instance) if @browser
         instance
       end
 
-      # What setup left on its instance is handed to every later block. A name that
-      # Rails' test helpers use for themselves would silently not arrive.
-      def setup_variables(instance)
+      # Takes over what the block left on its instance and around it.
+      def keep(instance, doing)
+        @variables = settled(variables_of(instance, doing))
+        @browser = browser_of(instance)
+        @ambient = ambient_now
+      end
+
+      # A variable that names a record whose row is gone holds nothing from then on:
+      # that is what the next block would be handed anyway.
+      def settled(variables)
+        return variables unless variables.any? { |_, encoded| Values.records?(encoded) }
+
+        now = variables.transform_values { |encoded| Values.settle(encoded) }
+        Marshal.dump(now.to_a) == Marshal.dump(variables.to_a) ? variables : now.freeze
+      end
+
+      # What a block left on its instance goes on to every later block, as in a
+      # test. A record is handed on as "which record", and read again each time.
+      # A name that Rails' test helpers use for themselves would not arrive.
+      def variables_of(instance, doing)
         Proof::FRAMEWORK_VARIABLES.each do |name, kind|
-          next unless instance.instance_variable_defined?(name)
+          next if kind == :any || !instance.instance_variable_defined?(name)
 
           value = instance.instance_variable_get(name)
           next if value.nil? || (kind && Object.const_defined?(kind) && value.is_a?(Object.const_get(kind)))
 
           raise DefinitionError,
-            "setup이 #{name}에 값을 담았습니다. 이 이름은 Rails의 테스트 도우미가 쓰는 이름이라 다른 블록으로 전달되지 않습니다. 다른 이름을 써 주세요."
+            "#{doing}이(가) #{name}에 값을 담았습니다. 이 이름은 Rails의 테스트 도우미가 쓰는 이름이라 다른 블록으로 전달되지 않습니다. 다른 이름을 써 주세요."
         end
 
-        names = instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys
-        names.to_h { |name| [name, Values.encode(instance.instance_variable_get(name), "setup의 #{name}")] }
+        names = (instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys).sort
+        encoded = names.to_h do |name|
+          [name, Values.encode(instance.instance_variable_get(name), "#{doing}의 #{name}")]
+        rescue DefinitionError => error
+          raise DefinitionError, "#{error.message} 인스턴스 변수는 다음 블록으로 이어집니다. 블록 안에서만 쓰는 값이면 지역 변수에 담으세요."
+        end
+        Marshal.dump(encoded.to_a) == Marshal.dump(@variables.to_a) ? @variables : encoded.freeze
+      end
+
+      def act(step)
+        action = @definition.action(step.action)
+        instance = context
+        gone = nil
+        args = step.args.transform_values { |encoded| Values.decode(encoded) { |record| gone ||= record } }
+        if gone
+          return Outcome.new(:missing, nil, "#{gone["record"]}##{gone["id"]}이(가) 이 상태에는 없습니다", nil, 0)
+        end
+
+        outcome = finish(step.to_s, instance.method(:assertions), action.block) { call(instance, action.block, args) }
+        keep(instance, step.to_s) if outcome.completed?
+        outcome
       end
 
       def call(instance, block, args)
@@ -327,15 +477,21 @@ module Proven
       # way every queue backend does: ActiveJob::Base.execute. If the job is due
       # later, time passes until then first.
       def work(step, fresh_job_id)
+        self.ambient = @ambient
         index = @waiting.index { |job| job.shape == step.job }
         return Outcome.new(:missing, nil, "이 작업은 큐에 없습니다", nil, 0) unless index
 
         job = @waiting.delete_at(index)
-        data = Marshal.load(Marshal.dump(job.data))
+        data = Marshal.load(Marshal.dump(job.entry)).select { |key, _| key.is_a?(String) }
         data["job_id"] = SecureRandom.uuid if fresh_job_id
         due = data["scheduled_at"] && Time.iso8601(data["scheduled_at"])
         @clock.set(due) if due && due > Time.now
-        finish(step.to_s, -> { 0 }, nil) { ActiveJob::Base.execute(data) }
+        outcome = finish(step.to_s, -> { 0 }, nil) { ActiveJob::Base.execute(data) }
+        if outcome.completed?
+          @ambient = ambient_now
+          @variables = settled(@variables)
+        end
+        outcome
       end
 
       def finish(doing, assertions, block)
@@ -358,7 +514,7 @@ module Proven
 
         Outcome.new(:raised, error.class.name, error.message, location(error, block), assertions.call)
       ensure
-        @waiting.concat(@arrived) if @arrived
+        @waiting = @arrived if @arrived
       end
 
       def passes_through?(error)
@@ -372,31 +528,64 @@ module Proven
       # exception, and the block - or the app code it calls - may rescue it, so the
       # raise itself is watched for. A write that gets past Rails' refusal shows up
       # as a database that is no longer the same.
-      def look(doing)
+      def look(doing, instance)
         time = @clock.reading
         rows = @database.snapshot
+        waiting = waiting_key(@waiting)
         @refused = nil
+        @peeked = nil
         @disturbed = nil
         value = nil
+        mailer = outbox
+        sent = mailer&.deliveries
         begin
+          mailer.deliveries = Outbox.new(self) if mailer
           @looking = true
           value = unit(doing, read_only: true) { yield }
         ensure
           @looking = false
-          blocked = @refused
-          moved = @clock.reading != time
-          @clock.set(Clock.time_at(time)) if moved
-          changed = @database.snapshot != rows
-          @database.restore(rows) if changed
-          @disturbed =
-            if blocked
-              "데이터베이스에 쓰려고 했습니다(#{blocked.message.to_s.lines.first.to_s.strip[0, 160]})"
-            elsif changed then "데이터베이스를 바꿨습니다"
-            elsif @arrived&.any? then "작업을 큐에 넣었습니다"
-            elsif moved then "시계를 움직였습니다"
-            end
+          mailer.deliveries = sent if mailer
+          @disturbed = disturbance(instance, time, rows, waiting)
         end
         [value, @disturbed]
+      end
+
+      # Puts back what a look-only block moved, and says what that was (nil if nothing).
+      #
+      # What a request made in such a block does to the browser's cookies, or to the
+      # locale and time zone, is simply dropped with the block: the next block starts
+      # from the scene again. Those are not for the block's author to avoid.
+      def disturbance(instance, time, rows, waiting)
+        blocked = @refused
+        moved = @clock.reading != time
+        @clock.set(Clock.time_at(time)) if moved
+        changed = @database.snapshot != rows
+        @database.restore(rows) if changed
+        queue = waiting_key(@arrived || [])
+        self.ambient = @ambient
+
+        if blocked
+          "데이터베이스에 쓰려고 했습니다(#{blocked.message.to_s.lines.first.to_s.strip[0, 160]})"
+        elsif changed then "데이터베이스를 바꿨습니다"
+        elsif (queue - waiting).any? then "작업을 큐에 넣었습니다"
+        elsif queue != waiting then "큐에서 기다리던 작업을 실행하거나 지웠습니다"
+        elsif moved then "시계를 움직였습니다"
+        elsif @peeked then @peeked
+        elsif (name = variable_changed(instance))
+          "인스턴스 변수 #{name}을(를) 바꿨습니다. 확인 블록에서 바꾼 값은 다음 블록으로 이어지지 않습니다(블록 안에서만 쓰는 값은 지역 변수에 담으세요)"
+        end
+      end
+
+      # The name of an instance variable that no longer holds what the block was given.
+      def variable_changed(instance)
+        names = (instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys) | @variables.keys
+        names.find do |name|
+          next true unless instance.instance_variable_defined?(name) && @variables.key?(name)
+
+          Marshal.dump(Values.encode(instance.instance_variable_get(name), name)) != Marshal.dump(@variables[name])
+        rescue DefinitionError
+          true
+        end
       end
 
       def not_an_answer(value)
@@ -406,7 +595,8 @@ module Proven
       end
 
       # Wraps a block exactly as Rails wraps a test (see the railtie of Active Support):
-      # in the executor when the app says so, and otherwise between two resets.
+      # in the executor when the app says so, and otherwise between the resets Rails'
+      # own test helpers make.
       # Not executor.wrap: that one is for entry points such as a request or a job. A
       # request made inside it ends it early, and an exception passing through it is
       # handed to the app's error reporter.
@@ -415,7 +605,11 @@ module Proven
       def unit(doing, read_only: false, &block)
         @arrived = nil
         @noted = []
+        @ordered = {}
+        @sorted = {}
+        @written = {}
         @busy_with = doing
+        load_queues
         guarded = -> { Thread.handle_interrupt(Stuck => :immediate, &block) }
         body = read_only ? -> { ActiveRecord::Base.while_preventing_writes(true, &guarded) } : guarded
         finished = false
@@ -425,37 +619,81 @@ module Proven
             if Rails.application.config.active_support.executor_around_test_case
               Rails.application.executor.perform(&body)
             else
-              forget
-              begin
-                body.call
-              ensure
-                forget
-              end
+              between_resets(&body)
             end
           finished = true
           value
         ensure
           @busy_since = nil
           @arrived = take_jobs
+          clear_mail unless @looking
           complaint = settle
           # If the block is already ending with an exception, that is what gets reported.
           raise Unsupported, complaint if complaint && finished
         end
       end
 
-      def forget
-        ActiveSupport::CurrentAttributes.clear_all
-        ActiveSupport::ExecutionContext.clear
+      # What Rails does around a test in an app that does not want its tests wrapped
+      # in the executor. Rails' own helpers are called, not copied: what they reset,
+      # and how, differs from one Rails line to the next.
+      def between_resets
+        @resets ||= begin
+          require "active_support/current_attributes/test_helper"
+          require "active_support/execution_context/test_helper"
+          hooks = Module.new do
+            def before_setup; end
+
+            def after_teardown; end
+          end
+          Class.new do
+            include hooks
+            include ActiveSupport::CurrentAttributes::TestHelper
+            include ActiveSupport::ExecutionContext::TestHelper
+          end.new
+        end
+        @resets.before_setup
+        begin
+          yield
+        ensure
+          @resets.after_teardown
+        end
+      end
+
+      # A value that setup put into Current is gone when setup ends, as it is when a
+      # request ends. A test would still see it; here every block is a unit of its
+      # own. Saying nothing would leave actions that run as nobody.
+      def refuse_leftovers(instance)
+        session = instance.instance_variable_get(:@integration_session)
+        return if session && session.request_count.to_i.positive? # a request sets Current as the app means it to
+
+        left = current_attributes_set
+        return if left.empty?
+
+        raise DefinitionError,
+          "setup이 끝날 때 #{left.join(", ")}에 값이 남아 있습니다. Current에 넣은 값은 블록이 끝나면 지워지므로" \
+          "(요청 하나가 끝날 때처럼) 행동과 확인 블록에서는 보이지 않습니다. 그 값이 필요한 블록 안에서 넣어 주세요. " \
+          "setup 안에서만 필요했다면 Current.set(...) do ... end로 감싸면 됩니다."
+      end
+
+      def current_attributes_set
+        instances = ActiveSupport::CurrentAttributes.send(:current_instances) || {}
+        instances.values.flat_map do |current|
+          defaults = current.class.defaults
+          current.attributes.filter_map do |name, value|
+            default = defaults[name]
+            next if value.nil? || default.is_a?(Proc) || value == default
+
+            "#{current.class.name}.#{name}"
+          end
+        end
+      rescue StandardError
+        []
       end
 
       # What a Rails test's teardown does for the test-only stand-ins, and a look at
       # whether the block left the world in a shape that can be judged at all.
       # Returns what is wrong, if anything.
       def settle
-        if defined?(ActionMailer::Base) && ActionMailer::Base.delivery_method == :test
-          ActionMailer::Base.deliveries.clear
-        end
-
         connections = ActiveRecord::Base.connection_handler.connection_pool_list(:writing).flat_map(&:connections)
         open = connections.select { |connection| connection.transaction_open? || raw_transaction?(connection) }
         if open.any?
@@ -484,6 +722,183 @@ module Proven
         raw.respond_to?(:transaction_active?) && raw.transaction_active?
       end
 
+      # ---- sent mail -------------------------------------------------------------
+
+      # Where mail goes in the test environment. In an app with Action Mailer, the
+      # mail library's test mailer is loaded up front (Action Mailer itself is not):
+      # were it first loaded in the middle of a look-only block, that block would
+      # read a list nobody guards.
+      def outbox
+        return @outbox if defined?(@outbox) && @outbox
+        return nil unless defined?(::Mail) && ::Mail.autoload?(:TestMailer).nil? && ::Mail.const_defined?(:TestMailer, false)
+
+        @outbox = ::Mail::TestMailer
+      end
+
+      def find_outbox
+        return unless defined?(::ActionMailer)
+
+        require "mail"
+        @outbox = ::Mail::TestMailer
+      end
+
+      # Every block starts with an empty outbox, as a mailer test does.
+      def clear_mail
+        outbox&.deliveries&.clear
+      end
+
+      # ---- the locale and the time zone ------------------------------------------
+
+      # Both outlive a request that sets them without setting them back (they belong
+      # to the thread, not the request), so they are carried like everything else.
+      def ambient_now
+        [I18n.locale, Time.zone&.name]
+      end
+
+      def ambient=(wanted)
+        return if wanted.nil? || wanted == ambient_now
+
+        I18n.locale = wanted[0]
+        Time.zone = wanted[1] == Time.zone_default&.name ? nil : wanted[1]
+      end
+
+      # ---- the browser -----------------------------------------------------------
+
+      # What the block's integration session holds now. A session the block never
+      # touched is the one it was given.
+      def browser_of(instance)
+        session = instance.instance_variable_get(:@integration_session)
+        return @browser if session.nil?
+
+        settings = [session.host, session.https? ? true : false, session.remote_addr, session.accept, session.default_url_options].freeze
+        cookies = session.cookies.instance_variable_get(:@cookies)
+        unless cookies.is_a?(Array) && cookies.all? { |cookie| cookie.respond_to?(:raw) && cookie.respond_to?(:to_h) }
+          raise Unsupported, "통합 세션의 쿠키를 읽을 수 없습니다(이 rack-test 버전은 다루지 못합니다). 쿠키가 이어지는 세계는 확인할 수 없습니다."
+        end
+        return nil if cookies.empty? && settings == pristine_settings
+
+        meanings = cookies.map { |cookie| [cookie.name, cookie.to_h.reject { |name, _| name == "value" }, meaning(cookie, settings)] }
+        key =
+          begin
+            Marshal.dump([settings, meanings])
+          rescue TypeError
+            raise Unsupported, "통합 세션의 설정(default_url_options 등)에 상태로 담을 수 없는 값이 있습니다."
+          end
+        return @browser if @browser && @browser.key == key
+
+        Browser.new(settings, cookies.dup.freeze, key, shown_browser(settings, meanings))
+      end
+
+      def open_browser(instance)
+        session = instance.integration_session
+        host, https, remote_addr, accept, url_options = @browser.settings
+        session.host!(host)
+        session.https!(https)
+        session.remote_addr = remote_addr
+        session.accept = accept
+        session.default_url_options = Marshal.load(Marshal.dump(url_options)) unless session.default_url_options == url_options
+        jar = session.cookies
+        @browser.cookies.each { |cookie| jar << cookie }
+      end
+
+      def pristine_settings
+        @pristine_settings ||= begin
+          fresh = @proof.new.integration_session
+          [fresh.host, false, fresh.remote_addr, fresh.accept, fresh.default_url_options].freeze
+        end
+      end
+
+      # What the app would read from a cookie. Rails encrypts a cookie afresh every
+      # time it writes it, so the bytes differ even when nothing changed; the same
+      # goes for the id a session is given when it starts, which is drawn at random.
+      # Two browsers are the same browser when the app reads the same from both.
+      def meaning(cookie, settings)
+        @meanings[cookie.raw] ||=
+          begin
+            url = "#{settings[1] ? "https" : "http"}://#{settings[0]}/"
+            env = Rails.application.env_config.merge(Rack::MockRequest.env_for(url, "HTTP_COOKIE" => cookie.raw))
+            jar = ActionDispatch::Request.new(env).cookie_jar
+            kind = :encrypted
+            value = jar.encrypted[cookie.name]
+            if value.nil?
+              kind = :signed
+              value = jar.signed[cookie.name]
+            end
+            if value.nil?
+              [:plain, cookie.value]
+            else
+              value = value.except("session_id") if value.is_a?(Hash) && cookie.name == session_cookie
+              Marshal.dump(value)
+              [kind, value]
+            end
+          rescue StandardError
+            [:plain, cookie.value]
+          end
+      end
+
+      # The name of the cookie that holds the whole session, if the app keeps its
+      # sessions in a cookie (Rails' default).
+      def session_cookie
+        return @session_cookie if defined?(@session_cookie)
+
+        config = Rails.application.config
+        store = config.session_store
+        @session_cookie =
+          if store.is_a?(Class) && store <= ActionDispatch::Session::CookieStore
+            config.session_options[:key].to_s
+          end
+      end
+
+      def shown_browser(settings, meanings)
+        shown = {}
+        %w[host https remote_addr accept default_url_options].each_with_index do |name, position|
+          shown[name] = settings[position].inspect unless settings[position] == pristine_settings[position]
+        end
+        meanings.each { |name, _, (_, value)| shown["쿠키 #{name}"] = value.is_a?(String) ? value[0, 60].inspect : value.inspect }
+        shown
+      end
+
+      # ---- what a step changed besides rows, for a person to read ------------------
+
+      def scene_changes(before, after, step)
+        changes = []
+        gone = before.jobs.map(&:shape)
+        gone.delete_at(gone.index(step.job) || gone.size) if step.is_a?(JobStep)
+        came = after.jobs.map(&:shape)
+        gone.each { |shape| (index = came.index(shape)) ? came.delete_at(index) : changes << note("큐", "- #{Runtime.show_job(shape)}") }
+        came.each { |shape| changes << note("큐", "+ #{Runtime.show_job(shape)}") }
+
+        (before.variables.keys | after.variables.keys).each do |name|
+          from = before.variables[name]
+          to = after.variables[name]
+          next if Marshal.dump(from) == Marshal.dump(to)
+
+          changes << note("변수", "#{name}: #{before.variables.key?(name) ? Values.show(from) : "(없음)"} → #{after.variables.key?(name) ? Values.show(to) : "(없음)"}")
+        end
+
+        from = before.browser&.shown || {}
+        to = after.browser&.shown || {}
+        (from.keys | to.keys).each do |name|
+          changes << note("브라우저", "#{name}: #{from.fetch(name, "(없음)")} → #{to.fetch(name, "(없음)")}") unless from[name] == to[name]
+        end
+
+        unless before.ambient == after.ambient
+          names = ["I18n.locale", "Time.zone"]
+          2.times do |position|
+            next if before.ambient[position] == after.ambient[position]
+
+            changes << note("환경", "#{names[position]}: #{before.ambient[position].inspect} → #{after.ambient[position].inspect}")
+          end
+        end
+        changes
+      end
+
+      def note(about, text)
+        Database::Change.new(about, :note, nil, text)
+      end
+
+      # ---- SQL that cannot be followed ---------------------------------------------
+
       # An INSERT that leaves out a column the database then fills with its own clock.
       def fills_in_time?(sql, clock_defaults)
         return false if clock_defaults.empty?
@@ -493,7 +908,62 @@ module Proven
         columns.any? { |column| !sql.include?(column) }
       end
 
+      # The time columns a statement sorts by: [[table, column], ...]. When the
+      # statement does not say which table a column belongs to, every table that has
+      # such a column and is named in the statement counts (all of them, if none is).
+      def ordered_columns(sql)
+        return NOTHING if @time_tables.empty? || !sql.match?(ORDER_BY)
+
+        pairs = []
+        sql.split(ORDER_BY).drop(1).each do |rest|
+          rest.split(/\b(?:LIMIT|OFFSET)\b/i, 2).first.to_s.scan(NAME) do |qualifier, name|
+            tables = @time_tables.fetch(name.downcase, nil) or next
+            owners = tables.select { |table| qualifier && table.casecmp?(qualifier) }
+            owners = tables.select { |table| sql.match?(/\b#{Regexp.escape(table)}\b/i) } if owners.empty?
+            owners = tables if owners.empty?
+            owners.each { |table| pairs << [table, @time_columns[table].find { |column| column.casecmp?(name) }] }
+          end
+        end
+        pairs.uniq.freeze
+      end
+
+      # Called for every statement of the running block that sorts by a time, or that
+      # writes. The rows are looked at when the block has ended (see note_ties). That
+      # misses one thing: rows that tied only in the middle of the block - written by
+      # it, sorted, and then changed, removed or rolled back before it ended. Such a
+      # block is reported without looking.
+      def note_order(sql, ordered, written, removed)
+        if removed && !@sorted.empty?
+          sorted = @sorted.find { |(table, _), _| removed == :all || table.downcase == removed }
+          @unseen[:time_ties] ||= [sorted[1], sorted[0].join("."), nil] if sorted
+        end
+        ordered.each do |pair|
+          @ordered[pair] ||= sql
+          @sorted[pair] ||= sql if @written[pair[0].downcase]
+        end
+        @written[written] = true if written
+      end
+
+      # Two rows with the same time in a column the app sorted by: in which order the
+      # database hands them out is not for the app to rely on. And where the tie only
+      # exists because the clock stands still, the real order would be another.
+      def note_ties(before)
+        return if @ordered.empty? || @unseen.key?(:time_ties)
+
+        after = @database.snapshot
+        @ordered.each do |(table, column), sql|
+          value = @database.tie(before, table, column) || @database.tie(after, table, column) or next
+          @unseen[:time_ties] = [sql, "#{table}.#{column}", value.to_s]
+          break
+        end
+        @ordered = {}
+      end
+
       # ---- the queue -----------------------------------------------------------
+
+      def waiting_key(jobs)
+        jobs.map { |job| Marshal.dump(job.shape) }.sort
+      end
 
       def test_queue?(adapter)
         defined?(ActiveJob::QueueAdapters::TestAdapter) && adapter.is_a?(ActiveJob::QueueAdapters::TestAdapter)
@@ -512,17 +982,35 @@ module Proven
         @unexplorable_jobs.clear
       end
 
-      # Moves what the app has enqueued since the last block out of the test adapter.
+      # While a block runs, the waiting jobs are where a test would find them: in
+      # the test adapter of their class. (A copy each time: the app may change what
+      # it finds there.)
+      def load_queues
+        @waiting.each do |job|
+          adapter = job.entry[:job].queue_adapter
+          unless test_queue?(adapter)
+            raise Unsupported, "#{job.shape["job_class"]}의 큐 어댑터가 실행 중에 바뀌었습니다(#{adapter.class.name}). 기다리던 작업을 이어서 탐색할 수 없습니다."
+          end
+
+          @queues << adapter unless @queues.any? { |queue| queue.equal?(adapter) }
+          adapter.enqueued_jobs << Marshal.load(Marshal.dump(job.entry))
+        end
+      end
+
+      # Moves everything that waits out of the test adapters again: what waited
+      # before the block and is still there, and what the block added.
       def take_jobs
         @queues.flat_map do |queue|
           # The adapter was told (by the app's own configuration) to run jobs on the spot.
-          @unexplorable_jobs["#{queue.class.name}(perform_enqueued_jobs 설정으로 즉시 실행)"] += 1 if queue.performed_jobs.any?
+          if queue.performed_jobs.any? && (queue.perform_enqueued_jobs || queue.perform_enqueued_at_jobs)
+            @unexplorable_jobs["#{queue.class.name}(perform_enqueued_jobs 설정으로 즉시 실행)"] += 1
+          end
           queue.performed_jobs.clear
           entries = queue.enqueued_jobs.dup
           queue.enqueued_jobs.clear
           entries.map do |entry|
             data = entry.select { |key, _| key.is_a?(String) }
-            Waiting.new(data.except(*RANDOM_JOB_KEYS).freeze, data)
+            Waiting.new(data.except(*RANDOM_JOB_KEYS).freeze, entry)
           end
         end
       end

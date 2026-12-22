@@ -21,7 +21,8 @@ module Proven
 
       # +clock_defaults+: { table => [columns] } for columns the database itself
       # fills with the current time when an INSERT leaves them out.
-      attr_reader :path, :tables, :clock_defaults
+      # +time_columns+: { table => [columns] } for columns that hold a date and time.
+      attr_reader :path, :tables, :clock_defaults, :time_columns
 
       def initialize(db_config, internal_tables:)
         database = db_config.database.to_s
@@ -34,15 +35,21 @@ module Proven
           raise Unsupported, "데이터베이스 파일이 없습니다: #{@path} (bin/rails db:test:prepare로 만들 수 있습니다)"
         end
 
-        @db = SQLite3::Database.new(@path)
-        @db.busy_timeout = 5_000
-        # Rows are put back exactly as they were read, in any table order, so the
-        # engine's own connection must not enforce (or cascade) foreign keys.
-        @db.execute("PRAGMA foreign_keys = OFF")
         @internal_tables = internal_tables
         @inserts = {}
         @interned = Hash.new { |hash, name| hash[name] = {} }
         load_schema
+      end
+
+      # Closes the engine's connection. The next use opens a new one. A connection
+      # must not be carried into a forked process, and each process that works on
+      # the database (see Explorer) opens its own.
+      def suspend
+        @inserts.each_value(&:close)
+        @inserts.clear
+        @db&.close
+        @db = nil
+        @version = nil
       end
 
       def name
@@ -57,9 +64,9 @@ module Proven
         guard do
           version = data_version
           tables = {}
-          parts = []
+          parts = {}
           sequences = header = nil
-          @db.transaction(:deferred) do
+          db.transaction(:deferred) do
             unless schema_version == @schema_version
               raise Unsupported,
                 "실행 중에 데이터베이스(#{name})의 스키마가 바뀌었습니다(표나 인덱스를 만들거나 지우는 코드가 실행됨). " \
@@ -67,29 +74,22 @@ module Proven
             end
 
             @tables.each do |table|
-              rows, exact = intern(table.name, @db.execute(table.select_sql))
-              tables[table.name] = rows
-              parts << exact
+              tables[table.name], parts[table.name] = intern(table.name, db.execute(table.select_sql))
             end
             sequences = read_sequences
             header = read_header
           end
           @version = version
-          Snapshot::Image.new(tables.freeze, sequences, header, Marshal.dump([parts, sequences, header]).freeze)
+          build_image(tables, parts, sequences, header)
         end
       end
 
       # The database with every table empty and its id counters gone.
       def blank
         tables = {}
-        parts = []
-        @tables.each do |table|
-          rows, exact = intern(table.name, [])
-          tables[table.name] = rows
-          parts << exact
-        end
-        sequences = [].freeze
-        Snapshot::Image.new(tables.freeze, sequences, @header, Marshal.dump([parts, sequences, @header]).freeze)
+        parts = {}
+        @tables.each { |table| tables[table.name], parts[table.name] = intern(table.name, []) }
+        build_image(tables, parts, [].freeze, @header)
       end
 
       # True if another connection (that is, the app) has committed a change since
@@ -112,12 +112,12 @@ module Proven
       def restore(target, current = nil)
         return if current && current.exact == target.exact
 
-        changed = @tables.reject { |table| current && current.tables[table.name].equal?(target.tables[table.name]) }
+        changed = @tables.reject { |table| current && current.parts[table.name] == target.parts[table.name] }
         guard do
-          @db.transaction(:immediate) do
+          db.transaction(:immediate) do
             changed.each do |table|
-              @db.execute("DELETE FROM #{quote(table.name)}")
-              statement = (@inserts[table.name] ||= @db.prepare(table.insert_sql))
+              db.execute("DELETE FROM #{quote(table.name)}")
+              statement = (@inserts[table.name] ||= db.prepare(table.insert_sql))
               target.tables[table.name].each { |row| statement.execute(*row.drop(table.insert_from)) }
             end
             write_sequences(target.sequences)
@@ -148,7 +148,7 @@ module Proven
         sweep(original_path + ".tmp")
         copy = SQLite3::Database.new(original_path + ".tmp")
         begin
-          guard { page_copy(@db, copy) }
+          guard { page_copy(db, copy) }
           # The copy inherits write-ahead logging from the file it was taken from;
           # as a single plain file it needs no companions (and SQLite keeps the
           # journal mode of the database it is later copied back into).
@@ -164,7 +164,7 @@ module Proven
       def restore_original
         saved = SQLite3::Database.new(original_path, readonly: true)
         begin
-          guard { page_copy(saved, @db) }
+          guard { page_copy(saved, db) }
         ensure
           saved.close
         end
@@ -184,16 +184,28 @@ module Proven
       end
 
       def close
-        @inserts.each_value(&:close)
-        @inserts.clear
-        @db.close
+        suspend
         @lock&.close
         @lock = nil
       end
 
       private
+        # The engine's own connection, opened when first needed.
+        def db
+          @db ||= begin
+            handle = SQLite3::Database.new(@path)
+            # Waits for a lock without holding Ruby's global lock, so that a thread of
+            # the app that is in the middle of a write can finish it.
+            handle.busy_handler_timeout = 5_000
+            # Rows are put back exactly as they were read, in any table order, so the
+            # engine's own connection must not enforce (or cascade) foreign keys.
+            handle.execute("PRAGMA foreign_keys = OFF")
+            handle
+          end
+        end
+
         def load_schema
-          @schema = @db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+          @schema = db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
           @schema_version = schema_version
           @header = read_header
 
@@ -209,6 +221,7 @@ module Proven
 
           @has_sequences = @schema.any? { |type, name, *| type == "table" && name == "sqlite_sequence" }
           @clock_defaults = {}
+          @time_columns = {}
           @tables = @schema
             .select { |type, name, *| type == "table" && !name.start_with?("sqlite_") && !@internal_tables.include?(name) }
             .map { |_, name, _, sql| build_table(name, sql.to_s) }
@@ -221,7 +234,7 @@ module Proven
 
           # cid, name, type, notnull, default, pk, hidden. Generated columns (hidden 2
           # or 3) are recomputed by SQLite and cannot be inserted.
-          info = @db.execute("PRAGMA table_xinfo(#{quote(name)})")
+          info = db.execute("PRAGMA table_xinfo(#{quote(name)})")
           columns = info.select { |column| column[6] == 0 }.map { |column| column[1] }
           taken = info.map { |column| column[1].downcase }
           rowid = %w[_rowid_ rowid oid].find { |candidate| !taken.include?(candidate) }
@@ -229,6 +242,8 @@ module Proven
 
           clocked = info.select { |column| column[4].to_s.match?(CLOCK) }.map { |column| column[1] }
           @clock_defaults[name] = clocked.freeze unless clocked.empty?
+          timed = info.select { |column| column[6] == 0 && column[2].to_s.match?(/datetime|timestamp/i) }.map { |column| column[1] }
+          @time_columns[name] = timed.freeze unless timed.empty?
 
           # An INTEGER PRIMARY KEY column is the rowid itself. Otherwise the hidden
           # rowid is part of the state too: it decides the order of unordered scans.
@@ -247,29 +262,33 @@ module Proven
           )
         end
 
+        def build_image(tables, parts, sequences, header)
+          Snapshot::Image.new(tables.freeze, sequences, header, Marshal.dump([parts.values, sequences, header]).freeze, parts.freeze)
+        end
+
         def data_version
-          @db.get_first_value("PRAGMA data_version")
+          db.get_first_value("PRAGMA data_version")
         end
 
         def schema_version
-          @db.get_first_value("PRAGMA schema_version")
+          db.get_first_value("PRAGMA schema_version")
         end
 
         # Two numbers an app may keep in the file's header. They are state as well.
         def read_header
-          [@db.get_first_value("PRAGMA user_version"), @db.get_first_value("PRAGMA application_id")].freeze
+          [db.get_first_value("PRAGMA user_version"), db.get_first_value("PRAGMA application_id")].freeze
         end
 
         def write_header(header)
-          @db.execute("PRAGMA user_version = #{Integer(header[0])}")
-          @db.execute("PRAGMA application_id = #{Integer(header[1])}")
+          db.execute("PRAGMA user_version = #{Integer(header[0])}")
+          db.execute("PRAGMA application_id = #{Integer(header[1])}")
         end
 
         def read_sequences
           return [].freeze unless @has_sequences
 
           names = @tables.map(&:name)
-          @db.execute("SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid").select { |_, name, _| names.include?(name) }.freeze
+          db.execute("SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid").select { |_, name, _| names.include?(name) }.freeze
         end
 
         # The id counters live in an ordinary table. SQLite touches it while rows are
@@ -277,8 +296,8 @@ module Proven
         def write_sequences(sequences)
           return unless @has_sequences
 
-          @tables.each { |table| @db.execute("DELETE FROM sqlite_sequence WHERE name = ?", [table.name]) }
-          sequences.each { |row| @db.execute("INSERT INTO sqlite_sequence (rowid, name, seq) VALUES (?, ?, ?)", row) }
+          @tables.each { |table| db.execute("DELETE FROM sqlite_sequence WHERE name = ?", [table.name]) }
+          sequences.each { |row| db.execute("INSERT INTO sqlite_sequence (rowid, name, seq) VALUES (?, ?, ?)", row) }
         end
 
         # Most states share most of their tables; keep one copy of each table content.
@@ -325,7 +344,7 @@ module Proven
               false
             end
           if same
-            guard { page_copy(saved, @db) }
+            guard { page_copy(saved, db) }
             saved.close
             forget
             load_schema
@@ -346,7 +365,7 @@ module Proven
             tables = database.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").flatten & @internal_tables
             tables.map { |table| [table, database.execute("SELECT * FROM #{quote(table)} ORDER BY rowid")] }
           end
-          mine = records.call(@db)
+          mine = records.call(db)
           return mine == records.call(saved) unless mine.empty?
 
           saved.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name") == @schema

@@ -33,9 +33,11 @@ module Proven
       end
     end
 
-    attr_reader :kind, :description, :status, :reasons, :trace, :location
+    # +suspect+: the trace shows the property broken (or, for "sometimes", true), and
+    # it was reproduced, but the world it happened in is not one to draw from.
+    attr_reader :kind, :description, :status, :reasons, :trace, :location, :suspect
 
-    def initialize(kind:, description:, status:, reasons: [], trace: nil, location: nil)
+    def initialize(kind:, description:, status:, reasons: [], trace: nil, location: nil, suspect: false)
       raise EngineError, "알 수 없는 판정: #{status.inspect}" unless STATUSES.include?(status)
 
       @kind = kind
@@ -44,6 +46,7 @@ module Proven
       @reasons = reasons
       @trace = trace
       @location = location
+      @suspect = suspect
     end
 
     def proved?

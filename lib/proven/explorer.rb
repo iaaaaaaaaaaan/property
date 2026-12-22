@@ -8,22 +8,37 @@ module Proven
   # is a shortest one), until no step leads anywhere new. Only then - and only
   # after everything has been run a second time with the same results - can a
   # property be called proved.
+  #
+  # None of this runs in the process that holds the Explorer. The search, the
+  # second run and every reproduction each happen in a child process forked from
+  # it (see Child), so each starts from an app that has run nothing yet. What they
+  # find comes back as plain data, and the verdicts are worked out here.
   class Explorer
-    # +answers+ holds what every property said in this state: [property, status].
-    Node = Struct.new(:id, :snapshot, :clock, :jobs, :key, :parent, :step, :depth, :answers)
+    # +answers+ holds what every property said in this state: [property number, status].
+    # +parent+ is the number of the state this one was first reached from.
+    Node = Struct.new(:id, :snapshot, :clock, :scene, :key, :parent, :step, :depth, :answers)
     # A state a bound left out. Kept only so that the bound can be asked again.
-    Outside = Struct.new(:snapshot, :clock, :jobs, :bound)
+    Outside = Struct.new(:snapshot, :clock, :scene, :bound)
     Transition = Struct.new(:from, :step, :outcome, :key)
     Problem = Struct.new(:kind, :message, :path)
     Finding = Struct.new(:path, :message, :location)
 
     DEFAULT_BUDGET = { states: 20_000, seconds: 300.0 }.freeze
     MINIMUM_RECHECKS = 64
+    # How many steps are each taken once more by a process that has done nothing else.
+    FRESH_STARTS = 12
+    # Problems that mean the world's time did not pass as real time would. What
+    # such a world shows is taken neither as a proof nor as a counterexample.
+    DISTORTED = %i[time_ties database_clock].freeze
+    NO_RUNS = Result::ActionStats.new(0, 0, 0, 0, 0, 0).freeze
 
     def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false)
       @keep_going = keep_going
       @proof = proof
       @definition = proof.definition
+      # Properties are spoken of by number wherever results cross from one process
+      # to another: a block cannot make that trip.
+      @properties = @definition.properties
       @database = database
       @instant = @definition.clock || instant
       @budget = DEFAULT_BUDGET.merge(@definition.budget).merge(budget.compact)
@@ -32,8 +47,7 @@ module Proven
       @runtime = Runtime.new(proof, database: database, clock: @clock)
 
       @nodes = []
-      @index = {}
-      @outside = {}
+      @outside = []
       @transitions = []
       @steps = {}
       @problems = []
@@ -42,40 +56,72 @@ module Proven
       @check_errors = {}
       @cut = Hash.new(0)
       @job_classes = []
-      @action_stats = Hash.new { |hash, name| hash[name] = Result::ActionStats.new(0, 0, 0, 0, 0, 0) }
+      @action_stats = {}
       @closed = false
       @stopped = nil
       @complete_depth = 0
       @rechecked = 0
       @rechecked_checks = 0
+      @fresh_starts = 0
       @audited = false
       @initial_rows = nil
+      @troubled = false
+      @traces = {}
     end
 
     def run
       @started = now
-      Runtime.current = @runtime
-      watchdog = watch_for_stuck_blocks
-      # The watchdog may only interrupt a block of the proof (see Runtime#unit),
-      # never the engine while it reads or restores the database.
-      Thread.handle_interrupt(Stuck => :never) do
-        @runtime.watch do
-          guarded { explore }
-          guarded { audit } if @closed && @problems.empty? && !@runtime.troubled?
-          note_unseen
-          guarded { confirm }
-        end
-      ensure
-        dismiss(watchdog)
+      absorb(in_child("탐색") { explore_world })
+      if @closed && @problems.empty? && !@troubled
+        absorb(in_child("재확인") { audit_world })
+        audit_fresh_starts if @audited
       end
+      confirm
       result
-    ensure
-      Runtime.current = nil
-      @clock.release
     end
 
     private
+      # ---- one process for each piece of work --------------------------------
+
+      def in_child(what)
+        Child.run(what, database: @database) { with_runtime { yield } }
+      end
+
+      def with_runtime
+        Runtime.current = @runtime
+        watchdog = watch_for_stuck_blocks
+        # The watchdog may only interrupt a block of the proof (see Runtime#unit),
+        # never the engine while it reads or restores the database.
+        Thread.handle_interrupt(Stuck => :never) do
+          @runtime.watch { yield }
+        ensure
+          dismiss(watchdog)
+        end
+      ensure
+        Runtime.current = nil
+        @clock.release
+      end
+
+      def absorb(found)
+        found.each { |name, value| instance_variable_set(:"@#{name}", value) }
+      end
+
       # ---- exploring ---------------------------------------------------------
+
+      def explore_world
+        @index = {}
+        @beyond = {}
+        @action_stats = Hash.new { |hash, name| hash[name] = Result::ActionStats.new(0, 0, 0, 0, 0, 0) }
+        guarded { explore }
+        note_unseen
+        {
+          nodes: @nodes, outside: @beyond.values, transitions: @transitions, steps: @steps, problems: @problems,
+          candidates: @candidates, witnesses: @witnesses, check_errors: @check_errors, cut: @cut,
+          job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
+          closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
+          root: @root, troubled: @runtime.troubled?
+        }
+      end
 
       def explore
         root = begin_world or return
@@ -114,17 +160,17 @@ module Proven
           return nil
         end
 
+        @root = first
         snapshot = @database.snapshot
-        key = state_key(snapshot)
         @initial_rows = snapshot.row_counts
         case (answer = ask_bounds)
         when :inside
-          root = add_node(snapshot, key, nil, nil)
+          root = add_node(snapshot, first, nil, nil)
           inspect_state(root)
           found_something? ? nil : root
         when nil then nil
         else
-          problem(:bound, "시작 상태가 이미 범위 #{answer.description.inspect} 밖입니다. 이대로는 확인할 세계가 없습니다.")
+          problem(:bound, "시작 상태가 이미 범위 #{@properties[answer].description.inspect} 밖입니다. 이대로는 확인할 세계가 없습니다.")
           nil
         end
       rescue Exception => error # rubocop:disable Lint/RescueException
@@ -136,13 +182,14 @@ module Proven
 
       def build_initial_state
         @runtime.start(@instant)
-        [state_key(@database.snapshot), @runtime.variables]
+        state_key(@database.snapshot)
       end
 
       # What makes two states the same state: every row of every table, the id
-      # counters, the clock, and the jobs waiting on the queue.
+      # counters, the clock, and the scene (the jobs waiting on the queue, the
+      # proof's own variables, its browser, the locale and time zone in force).
       def state_key(snapshot)
-        [snapshot.key, @clock.reading, @runtime.waiting_key]
+        [snapshot.key, @clock.reading, @runtime.scene_key]
       end
 
       # Takes every step out of +node+. Returns false if exploring must stop.
@@ -186,7 +233,7 @@ module Proven
       def arrive(node, step, snapshot, key, stats, queue)
         return true if @index.key?(key)
 
-        outside = @outside[key]
+        outside = @beyond[key]
         if outside.nil?
           case (answer = ask_bounds)
           when :inside
@@ -195,13 +242,13 @@ module Proven
             inspect_state(target)
             return true
           when nil then return false
-          else outside = @outside[key] = Outside.new(snapshot, key[1], @runtime.waiting.dup, answer)
+          else outside = @beyond[key] = Outside.new(snapshot, key[1], @runtime.scene, answer)
           end
         end
 
         # Outside the declared bounds: the run is counted, its end is not judged.
         stats.cut += 1
-        @cut[outside.bound.description] += 1
+        @cut[@properties[outside.bound].description] += 1
         true
       end
 
@@ -257,38 +304,43 @@ module Proven
         nil
       end
 
+      # The properties of one kind, each with its number.
+      def properties(kind)
+        @properties.each_with_index.select { |property, _| property.kind == kind }
+      end
+
       # Asks every property about the state the database is in right now.
       def inspect_state(node)
-        @definition.of(:always).each do |property|
-          next if @candidates.key?(property) || @check_errors.key?(property)
+        properties(:always).each do |property, number|
+          next if @candidates.key?(number) || @check_errors.key?(number)
 
           check = @runtime.check(property)
-          node.answers << [property, check.status]
+          node.answers << [number, check.status]
           case check.status
-          when :false then @candidates[property] = Finding.new(path_to(node), check.message, check.location)
-          when :error then @check_errors[property] = Finding.new(path_to(node), check.message, check.location)
+          when :false then @candidates[number] = Finding.new(path_to(node), check.message, check.location)
+          when :error then @check_errors[number] = Finding.new(path_to(node), check.message, check.location)
           end
         end
 
-        @definition.of(:sometimes).each do |property|
-          next if @witnesses.key?(property) || @check_errors.key?(property)
+        properties(:sometimes).each do |property, number|
+          next if @witnesses.key?(number) || @check_errors.key?(number)
 
           check = @runtime.check(property)
-          node.answers << [property, check.status]
+          node.answers << [number, check.status]
           case check.status
-          when :true then @witnesses[property] = Finding.new(path_to(node), nil, nil)
-          when :error then @check_errors[property] = Finding.new(path_to(node), check.message, check.location)
+          when :true then @witnesses[number] = Finding.new(path_to(node), nil, nil)
+          when :error then @check_errors[number] = Finding.new(path_to(node), check.message, check.location)
           end
         end
       end
 
-      # :inside, the bound that leaves the current state out, or nil if a bound
-      # gave no answer (which is then a problem).
+      # :inside, the number of the bound that leaves the current state out, or nil
+      # if a bound gave no answer (which is then a problem).
       def ask_bounds
-        @definition.of(:bound).each do |bound|
+        properties(:bound).each do |bound, number|
           check = @runtime.check(bound)
           case check.status
-          when :false then return bound
+          when :false then return number
           when :error
             problem(:bound, "범위 #{bound.description.inspect}: #{check.message} (#{check.location})")
             return nil
@@ -299,24 +351,24 @@ module Proven
 
       # +key+ was taken right after the step, before any check block ran.
       def add_node(snapshot, key, parent, step)
-        node = Node.new(@nodes.size, snapshot, key[1], @runtime.waiting.dup, key, parent, step, parent ? parent.depth + 1 : 0, [])
+        node = Node.new(@nodes.size, snapshot, key[1], @runtime.scene, key, parent&.id, step, parent ? parent.depth + 1 : 0, [])
         @nodes << node
         @index[node.key] = node
         node
       end
 
-      # Puts the world back into +state+ (a Node or an Outside): rows, clock, queue.
+      # Puts the world back into +state+ (a Node or an Outside): rows, clock, scene.
       def go(state)
         @database.restore(state.snapshot)
         @clock.set(Clock.time_at(state.clock)) unless @clock.reading == state.clock
-        @runtime.waiting = state.jobs
+        @runtime.scene = state.scene
       end
 
       def path_to(node)
         steps = []
         while node&.step
           steps.unshift(node.step)
-          node = node.parent
+          node = @nodes[node.parent]
         end
         steps
       end
@@ -368,17 +420,90 @@ module Proven
       # ---- running everything again ------------------------------------------
 
       # A proof by exhaustion is only as good as the assumption that running a step
-      # in a state always does the same thing. So every step is run a second time,
-      # in the opposite order, and must end exactly as it did the first time; and
-      # every check is asked again, and must give the same answer. State that hides
-      # outside the database, or code that depends on chance or on the real clock,
-      # shows up here as a difference.
+      # in a state always does the same thing. So every step is run a second time
+      # and must end exactly as it did the first time; and every check is asked
+      # again, and must give the same answer.
+      #
+      # The second run differs from the first in two ways. It happens in a process
+      # that has run nothing yet - not even setup - so whatever the search left in
+      # memory is not there. And it goes through the world in the opposite order, so
+      # whatever this run leaves in memory is left by other steps, in other states.
+      # State that hides outside the database (a memoized value, a class variable),
+      # and code that depends on chance or on the real clock, show up as a
+      # difference between the two.
       #
       # A tiny world gives chance too few opportunities to show itself, so it is
       # gone through several times, until at least MINIMUM_RECHECKS were done.
+      def audit_world
+        guarded { audit }
+        note_unseen
+        { rechecked: @rechecked, rechecked_checks: @rechecked_checks, audited: @audited, problems: @problems,
+          troubled: @runtime.troubled? }
+      end
+
       def audit
         deadline = @budget[:seconds] * 2
-        @audited = audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline)
+        @audited = audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline) && audit_setup
+      end
+
+      # Last of all, in a process that by now has been through the whole world.
+      def audit_setup
+        return true if build_initial_state == @root
+
+        problem(:unrepeatable,
+          "다른 프로세스에서 setup을 다시 실행했더니 시작 상태가 처음과 달랐습니다. " \
+          "실행할 때마다 달라지는 코드나 DB 밖에 남는 상태가 있으면 모든 경우를 다 봤다고 말할 수 없습니다.")
+        false
+      end
+
+      # The second run still has a single history. So a handful of steps, spread over
+      # the world, are each taken once more by a process that has done nothing else:
+      # as if the app had just been started in that state.
+      def audit_fresh_starts
+        spread(@transitions, FRESH_STARTS).each do |transition|
+          found = in_child("재확인") { fresh_start(transition) }
+          if found.empty?
+            @fresh_starts += 1
+          else
+            found.each { |problem| problem(problem.kind, problem.message, problem.path) }
+            @audited = false
+            break
+          end
+        end
+      end
+
+      def fresh_start(transition)
+        before = @problems.size
+        guarded do
+          node = @nodes[transition.from]
+          go(node)
+          changed = changed_answer(node, properties(:bound))
+          go(node)
+          outcome = @runtime.perform(transition.step, fresh_job_id: true) unless changed
+          if changed || outcome.signature != transition.outcome.signature || state_key(@database.snapshot) != transition.key
+            problem(:unrepeatable,
+              "아무것도 실행하지 않은 새 프로세스를 이 상태에서 시작했더니, " \
+              "#{changed ? "확인 블록 #{changed.description.inspect}의 답" : "걸음 #{transition.step}의 결과"}이(가) 탐색 때와 달랐습니다. " \
+              "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
+              "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요.",
+              path_to(node) + (changed ? [] : [transition.step]))
+          end
+        end
+        note_unseen
+        @problems.drop(before)
+      end
+
+      # Up to +count+ of the transitions, some of every kind of step, and of each
+      # kind the ones taken latest first (those start furthest from the beginning).
+      def spread(transitions, count)
+        groups = transitions.group_by { |transition| transition.step.label }.values
+        return [] if groups.empty?
+
+        each = [count / groups.size, 1].max
+        groups.flat_map do |group|
+          wanted = [each, group.size].min
+          Array.new(wanted) { |position| group[group.size - 1 - (wanted == 1 ? 0 : position * (group.size - 1) / (wanted - 1))] }.uniq
+        end
       end
 
       def audit_steps(deadline)
@@ -398,7 +523,8 @@ module Proven
 
             problem(:unrepeatable,
               "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}. " \
-              "실행할 때마다 달라지는 코드(무작위 값, 실제 시각, DB 밖에 남는 상태)가 있으면 모든 경우를 다 봤다고 말할 수 없습니다.",
+              "실행할 때마다 달라지는 코드(무작위 값, 실제 시각)나 DB 밖에 남는 상태(메모이제이션, 클래스 변수, 캐시)가 있으면 " \
+              "모든 경우를 다 봤다고 말할 수 없습니다.",
               path_to(node) + [transition.step])
             return false
           end
@@ -420,8 +546,8 @@ module Proven
       end
 
       def audit_answers(deadline)
-        bounds = @definition.of(:bound)
-        states = @nodes + @outside.values
+        bounds = properties(:bound)
+        states = @nodes + @outside
         each_round = @nodes.sum { |node| bounds.size + node.answers.size } + @outside.size
         rounds = each_round.zero? ? 0 : (MINIMUM_RECHECKS.to_f / each_round).ceil
         rounds.times do |round|
@@ -443,25 +569,25 @@ module Proven
       # The check that answers differently now, in the state the world is in.
       def changed_answer(state, bounds)
         if state.is_a?(Node)
-          bounds.each do |bound|
+          bounds.each do |bound, _|
             @rechecked_checks += 1
             return bound unless @runtime.check(bound).status == :true
           end
-          state.answers.each do |property, status|
+          state.answers.each do |number, status|
             @rechecked_checks += 1
-            return property unless @runtime.check(property).status == status
+            return @properties[number] unless @runtime.check(@properties[number]).status == status
           end
           return nil
         end
 
-        bounds.each do |bound|
+        bounds.each do |bound, number|
           @rechecked_checks += 1
           status = @runtime.check(bound).status
           next if status == :true
 
-          return bound.equal?(state.bound) && status == :false ? nil : bound
+          return number == state.bound && status == :false ? nil : bound
         end
-        state.bound
+        @properties[state.bound]
       end
 
       def audit_out_of_time?(deadline)
@@ -474,15 +600,15 @@ module Proven
       # What the run did that cannot be followed. Jobs that never reached Rails'
       # test adapter ran on the spot or went to a real queue. SQL that asked the
       # database for the time or for a random number got an answer Proven does not
-      # control.
+      # control. A value written to a cache stays there, outside every state.
       def note_unseen
         @runtime.unexplorable_jobs.each_key do |adapter|
           problem(:jobs,
             "탐색하지 못한 작업(Active Job)이 있습니다. 작업을 받은 큐 어댑터: #{adapter}. Proven은 Rails의 test 큐 어댑터가 " \
             "받아 둔 작업만 '나중에 실행되는 걸음'으로 탐색합니다. 그 밖의 어댑터로 간 작업이 나중에 하는 일은 확인하지 못했습니다.")
         end
-        @runtime.unseen.each do |kind, sql|
-          shown = sql.gsub(/\s+/, " ").strip[0, 160]
+        @runtime.unseen.each do |kind, (what, *more)|
+          shown = what.to_s.gsub(/\s+/, " ").strip[0, 160]
           problem(kind,
             case kind
             when :database_clock
@@ -491,6 +617,21 @@ module Proven
               "Ruby의 시각(Time.current)을 SQL에 넘기도록 적으면 확인할 수 있습니다."
             when :database_chance
               "앱이 데이터베이스에게 무작위 값을 요청했습니다(#{shown}). 실행할 때마다 달라질 수 있는 결과로는 모든 경우를 다 봤다고 말할 수 없습니다."
+            when :time_ties
+              (if more[1]
+                "앱이 시각 열 #{more[0]}(으)로 정렬했는데(#{shown}), 그 열의 값이 같은 행이 여럿 있었습니다(#{more[1]}). "
+              else
+                "앱이 시각 열 #{more[0]}(으)로 정렬한 뒤(#{shown}), 같은 블록에서 그 표의 행을 고치거나 지우거나 되돌렸습니다. " \
+                "정렬하던 순간에 시각이 같은 행이 있었는지 Proven이 볼 수 없습니다. "
+              end) +
+              "시각이 같은 행들 사이의 순서는 데이터베이스가 정해 주지 않습니다. 그리고 Proven의 시계는 멈춰 있어서, 실제로는 " \
+              "서로 다른 시각에 만들어질 행들이 여기서는 같은 시각을 갖습니다. 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
+              "시각으로 순서를 정하는 코드를 확인하려면 setup에서 시각을 서로 다르게 주고(예: 행을 만드는 사이에 travel 1.minute), " \
+              "행을 만드는 행동도 travel로 시작하세요."
+            when :cache
+              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 캐시의 값은 데이터베이스 밖의 " \
+              "상태라서 Proven이 걸음마다 되돌리지 못하고, 언제 채워졌는지에 따라 결과가 달라집니다. " \
+              "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
             else
               "앱이 연결 하나에만 속한 저장소를 만들었습니다(#{shown}). 임시 테이블과 ATTACH한 데이터베이스의 내용은 Proven이 상태로 보지 못합니다."
             end)
@@ -501,33 +642,37 @@ module Proven
 
       # Nothing is reported as a counterexample (or as a witness) on the strength of
       # the search alone. Each one is run again from an empty database, step by
-      # step, with no state restored behind the app's back.
+      # step, with no state restored behind the app's back - and in a process of
+      # its own, which has run nothing but these very steps.
       def confirm
-        @traces = {}
+        wanted = []
         @candidates.each do |key, finding|
-          @traces[key] =
-            if key.is_a?(Array)
-              reproduce(finding, ending: :failed) { |steps| steps.last.outcome }
-            else
-              reproduce(finding) { check = @runtime.check(key); check.status == :false ? check : nil }
-            end
+          wanted << (key.is_a?(Array) ? [key, finding, :failed, nil] : [key, finding, :ok, [key, :false]])
         end
-        @witnesses.each do |property, finding|
-          @traces[property] = reproduce(finding) { check = @runtime.check(property); check.status == :true ? check : nil }
+        @witnesses.each { |number, finding| wanted << [number, finding, :ok, [number, :true]] }
+        @check_errors.each { |number, finding| wanted << [[:error, number], finding, :ok, [number, :error]] }
+        @problems.each_with_index do |problem, position|
+          wanted << [[:problem, position], Finding.new(problem.path, nil, nil), nil, nil] if problem.path
         end
-        @check_errors.each do |property, finding|
-          @traces[[:error, property]] = reproduce(finding) { check = @runtime.check(property); check.status == :error ? check : nil }
-        end
-        @problems.each do |problem|
-          next unless problem.path
 
-          @traces[problem] = reproduce(Finding.new(problem.path, nil, nil), ending: nil) { true }
+        wanted.each do |key, finding, ending, expected|
+          trace, problems = in_child("재현") do
+            before = @problems.size
+            trace = reproduce(finding, ending, expected)
+            note_unseen
+            [trace, @problems.drop(before)]
+          end
+          @traces[key] = trace
+          problems.each { |found| problem(found.kind, found.message, found.path) }
+        rescue Unsupported, DefinitionError => error
+          problem(error.is_a?(Unsupported) ? :unsupported : :definition, error.message)
         end
       end
 
       # +ending+ is how the last step must end for the run to count as the same run
-      # (nil: any way). Every step before it must run to its end, as it did in the search.
-      def reproduce(finding, ending: :ok)
+      # (nil: any way). Every step before it must run to its end, as it did in the
+      # search. +expected+ is the check that must then answer as it did: [number, status].
+      def reproduce(finding, ending, expected)
         steps = @runtime.replay(@instant, finding.path)
         kinds = steps.map { |step| step.outcome.kind }
         same_run =
@@ -535,7 +680,14 @@ module Proven
           elsif ending == :ok then kinds.all?(:ok)
           else kinds[0...-1].all?(:ok) && kinds.last == ending
           end
-        evidence = same_run ? yield(steps) : nil
+        evidence =
+          if !same_run then nil
+          elsif expected
+            check = @runtime.check(@properties[expected[0]])
+            check.status == expected[1] ? check : nil
+          elsif ending == :failed then steps.last.outcome
+          else true
+          end
         message = evidence.respond_to?(:message) ? evidence.message : finding.message
         location = evidence.respond_to?(:location) ? evidence.location : finding.location
         Verdict::Trace.new(steps, message || finding.message, location || finding.location, evidence ? true : false)
@@ -549,8 +701,8 @@ module Proven
 
       def result
         verdicts = []
-        @definition.of(:always).each { |property| verdicts << always_verdict(property) }
-        @definition.of(:sometimes).each { |property| verdicts << sometimes_verdict(property) }
+        properties(:always).each { |property, number| verdicts << always_verdict(property, number) }
+        properties(:sometimes).each { |property, number| verdicts << sometimes_verdict(property, number) }
         @definition.actions.each do |action|
           verdict = action_verdict(action)
           verdicts << verdict if verdict
@@ -562,17 +714,17 @@ module Proven
           world: Result::World.new(
             @initial_rows,
             @definition.actions.map { |action| [action.name, action.domains.transform_values(&:description)] },
-            @definition.of(:bound).map(&:description),
+            properties(:bound).map { |bound, _| bound.description },
             @instant,
             @job_classes.dup,
             @scheduled_jobs ? true : false
           ),
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
-            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited
+            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts
           ),
           verdicts: verdicts,
-          problems: @problems.map { |problem| [problem, @traces && @traces[problem]] },
+          problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },
           notes: notes
         )
       end
@@ -580,19 +732,19 @@ module Proven
       NOT_REPRODUCED = "탐색 중에는 나타났지만, 빈 데이터베이스에서 처음부터 다시 실행하니 재현되지 않았습니다. " \
         "재현되지 않는 것은 반례로 보고하지 않습니다."
 
-      def always_verdict(property)
+      def always_verdict(property, number)
         location = source(property.block)
-        return found(:always, property, property, :refuted, location) if @candidates.key?(property)
-        return errored(:always, property, location) if @check_errors.key?(property)
+        return found(:always, property, number, :refuted, location) if @candidates.key?(number)
+        return errored(:always, property, number, location) if @check_errors.key?(number)
 
         status, reasons = standing(:always)
         verdict(:always, property, status, reasons: reasons, location: location)
       end
 
-      def sometimes_verdict(property)
+      def sometimes_verdict(property, number)
         location = source(property.block)
-        return found(:sometimes, property, property, :proved, location) if @witnesses.key?(property)
-        return errored(:sometimes, property, location) if @check_errors.key?(property)
+        return found(:sometimes, property, number, :proved, location) if @witnesses.key?(number)
+        return errored(:sometimes, property, number, location) if @check_errors.key?(number)
 
         status, reasons = standing(:sometimes)
         case status
@@ -611,7 +763,7 @@ module Proven
       # time the action runs.
       def action_verdict(action)
         key = [:action, action.name]
-        stats = @action_stats[action.name]
+        stats = @action_stats[action.name] || NO_RUNS
         return nil if stats.assertions.zero? && !@candidates.key?(key)
 
         property = Proof::Property.new(:action, "행동 #{action.name} 안의 단언은 언제나 통과한다", action.block)
@@ -625,18 +777,24 @@ module Proven
       # Something was found during the search. It only counts if the from-scratch
       # run showed it again; otherwise the honest answer is "unknown".
       def found(kind, property, key, status, location)
-        trace = @traces&.[](key)
-        if trace&.reproduced
-          verdict(kind, property, status, trace: trace, location: location)
-        else
+        trace = @traces[key]
+        if !trace&.reproduced
           verdict(kind, property, :unknown, trace: trace, reasons: [NOT_REPRODUCED], location: location)
+        elsif @problems.any? { |problem| DISTORTED.include?(problem.kind) }
+          what = kind == :sometimes ? ["참이 되는 경우", "증거"] : ["깨지는 경우", "반례"]
+          verdict(kind, property, :unknown, trace: trace, location: location, suspect: true, reasons: [
+            "#{what[0]}가 나왔고 처음부터 다시 실행해도 같았습니다. 하지만 이 세계에서는 시각이 실제와 다르게 움직였을 수 있어서" \
+            "(아래 '문제' 참고), 그 결과를 #{what[1]}로 삼지 않습니다."
+          ])
+        else
+          verdict(kind, property, status, trace: trace, location: location)
         end
       end
 
-      def errored(kind, property, location)
-        error = @check_errors.fetch(property)
+      def errored(kind, property, number, location)
+        error = @check_errors.fetch(number)
         verdict(kind, property, :unknown, reasons: ["#{error.message} (#{error.location})"],
-          trace: @traces&.[]([:error, property]), location: location)
+          trace: @traces[[:error, number]], location: location)
       end
 
       # What can be said about a property that nothing was found against (or, for
@@ -677,14 +835,17 @@ module Proven
         end
       end
 
-      def verdict(kind, property, status, reasons: [], trace: nil, location: nil)
-        Verdict.new(kind: kind, description: property.description, status: status, reasons: reasons, trace: trace, location: location)
+      def verdict(kind, property, status, reasons: [], trace: nil, location: nil, suspect: false)
+        Verdict.new(
+          kind: kind, description: property.description, status: status, reasons: reasons, trace: trace, location: location,
+          suspect: suspect
+        )
       end
 
       def notes
         notes = []
         @definition.actions.each do |action|
-          stats = @action_stats[action.name]
+          stats = @action_stats[action.name] || NO_RUNS
           if stats.runs.zero?
             notes <<
               if @closed

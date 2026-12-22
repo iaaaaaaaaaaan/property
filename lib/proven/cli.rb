@@ -107,9 +107,16 @@ module Proven
         File.delete(@json) if File.exist?(@json)
       end
 
-      # Proofs run where tests run: in the app's test environment.
+      # Proofs run where tests run: in the app's test environment. Any other
+      # environment is not even booted: booting alone connects to its database and
+      # runs its initializers.
       def boot
         ENV["RAILS_ENV"] ||= "test"
+        unless ENV["RAILS_ENV"] == "test"
+          raise Unsupported,
+            "Proven은 test 환경에서만 실행합니다(지금: RAILS_ENV=#{ENV["RAILS_ENV"]}). 다른 환경은 부팅하지도, 그 데이터를 건드리지도 않습니다."
+        end
+
         environment = File.expand_path("config/environment.rb", Dir.pwd)
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
@@ -138,13 +145,14 @@ module Proven
           next if seconds - last < 0.5
 
           last = seconds
-          @progress_shown = true
           @err.print "\r  상태 #{states}개, 실행 #{transitions}번, #{seconds.round}초 …\e[K"
         end
       end
 
+      # The progress line is written by the processes that do the work, so whether
+      # one was written is not known here. Clearing an empty line shows nothing.
       def clear_progress
-        @err.print "\r\e[K" if @progress_shown
+        @err.print "\r\e[K" if @err.tty?
       end
   end
 end

@@ -40,6 +40,14 @@ module Proven
       @current = nil
       @notes = []
       @original = nil
+      @ties = {}.compare_by_identity
+    end
+
+    # Closes the engine's connections; the next use opens new ones. A connection
+    # must not be carried across a fork (see Child).
+    def suspend
+      @current = nil
+      @stores.each(&:suspend)
     end
 
     # Sets aside the databases as they were found. From here on put_back returns
@@ -67,7 +75,8 @@ module Proven
         @stores.each(&:restore_original)
         unless snapshot == @original
           raise EngineError,
-            "테스트 DB를 실행 전 내용으로 되돌리지 못했습니다. 실행 전의 복사본(*#{Store::Sqlite::ORIGINAL})을 남겨 두었고, 다음 실행이 그것으로 되돌립니다."
+            "테스트 DB를 실행 전 내용으로 되돌리지 못했습니다(다른 프로세스가 같은 테스트 DB에 쓰고 있을 수 있습니다). " \
+            "실행 전의 복사본(*#{Store::Sqlite::ORIGINAL})을 남겨 두었고, 다음 실행이 그것으로 되돌립니다."
         end
       end
 
@@ -122,7 +131,9 @@ module Proven
       @current = Snapshot.new(@stores.map(&:image))
       return if @current == target
 
-      raise EngineError, "데이터베이스를 저장해 둔 상태로 되돌렸지만 내용이 일치하지 않습니다."
+      raise EngineError,
+        "데이터베이스를 저장해 둔 상태로 되돌렸지만 내용이 일치하지 않습니다. " \
+        "다른 프로세스(예: 같은 테스트 DB로 돌고 있는 rails test)나 앱이 띄운 스레드가 그 사이에 쓴 것일 수 있습니다."
     end
 
     def empty
@@ -132,6 +143,24 @@ module Proven
     # Tables whose columns the database itself fills with the current time.
     def clock_defaults
       @stores.map(&:clock_defaults).reduce({}, :merge)
+    end
+
+    # Tables with their columns that hold a date and time.
+    def time_columns
+      @stores.map(&:time_columns).reduce({}, :merge)
+    end
+
+    # A value that two or more rows of +table+ have in +column+ in +snapshot+
+    # (nil if no two rows share one). NULLs do not count.
+    def tie(snapshot, table, column)
+      @stores.each_with_index do |store, index|
+        found = store.tables.find { |candidate| candidate.name == table } or next
+        position = found.columns.index(column) or return nil
+        rows = snapshot.images[index].tables[table]
+        known = (@ties[rows] ||= {})
+        return known.fetch(column) { known[column] = repeated(rows, position + 1) }
+      end
+      nil
     end
 
     def close
@@ -154,7 +183,7 @@ module Proven
         rows = store.tables.flat_map do |table|
           old_rows = old_image.tables[table.name]
           new_rows = new_image.tables[table.name]
-          if old_rows.equal?(new_rows)
+          if old_image.parts[table.name] == new_image.parts[table.name]
             moved = old_counters[table.name] != new_counters[table.name]
             next moved ? [Change.new(table.name, :counter, nil, { "다음 id" => [old_counters[table.name].to_i + 1, new_counters[table.name].to_i + 1] })] : []
           end
@@ -166,6 +195,18 @@ module Proven
     end
 
     private
+      def repeated(rows, position)
+        seen = {}
+        rows.each do |row|
+          value = row[position]
+          next if value.nil?
+          return value if seen[value]
+
+          seen[value] = true
+        end
+        nil
+      end
+
       def header_changes(store, old_header, new_header)
         details = {}
         HEADER.each_with_index do |name, position|

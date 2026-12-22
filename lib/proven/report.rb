@@ -118,7 +118,10 @@ module Proven
           lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다"
         end
         if stats.audited
-          lines << "         재확인: 모든 실행을 다른 순서로 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
+          lines << "         재확인: 새 프로세스에서 모든 실행을 다른 순서로 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
+          if stats.fresh_starts.to_i.positive?
+            lines << "                 그중 #{stats.fresh_starts}걸음은 걸음마다 새로 띄운 프로세스에서 한 번 더 → 같은 결과"
+          end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
         end
@@ -158,6 +161,10 @@ module Proven
         end
         if !trace.reproduced
           # nothing to conclude from a run that did not come out the same
+        elsif verdict.suspect
+          shown = trace.message ? ": #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}" : ""
+          lines << "      #{verdict.kind == :sometimes ? "이 상태에서 참이 됨" : "여기서 깨짐"}#{shown}"
+          lines << "      (위에 적은 이유로 #{verdict.kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다)"
         elsif verdict.status == :unknown
           lines << "      이 상태에서 확인 블록이 참인지 거짓인지 답을 내지 못합니다(이유는 위에)."
         elsif verdict.kind == :sometimes
@@ -191,6 +198,7 @@ module Proven
       def change_text(change)
         row = "#{change.table}##{change.id}"
         case change.kind
+        when :note then "#{change.table}  #{change.details}"
         when :header, :counter then "#{change.table}  #{change.details.map { |name, (from, to)| "#{name}: #{from} → #{to}" }.join(", ")}"
         when :insert then "+ #{row}  #{change.details.map { |column, value| "#{column}: #{value.inspect}" }.join(", ")}"
         when :delete then "- #{row}  #{change.details.map { |column, value| "#{column}: #{value.inspect}" }.join(", ")}"
@@ -251,6 +259,7 @@ module Proven
             "complete_depth" => stats.complete_depth,
             "cut" => stats.cut,
             "audited" => stats.audited,
+            "fresh_starts" => stats.fresh_starts,
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,
             "seconds" => stats.seconds.round(3),
@@ -269,6 +278,7 @@ module Proven
           "status" => verdict.status.to_s,
           "location" => verdict.location,
           "reasons" => verdict.reasons,
+          "suspect" => verdict.suspect ? true : false,
           "trace" => verdict.trace && trace_hash(verdict.trace)
         }
       end

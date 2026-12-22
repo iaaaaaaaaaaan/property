@@ -3,6 +3,10 @@
 require "minitest/assertions"
 require "active_support/test_case" # runs the hooks Rails keeps for its own tests
 require "active_support/testing/assertions"
+require "active_support/testing/error_reporter_assertions"
+require "active_support/testing/file_fixtures"
+require "active_support/testing/constant_stubbing"
+require "active_record/testing/query_assertions"
 require "action_dispatch/testing/integration"
 
 module Proven
@@ -79,13 +83,25 @@ module Proven
       end
     end
 
+    # What a Rails integration test has at hand, a proof's blocks have too.
     include AssertionCount
     include Minitest::Assertions
     include ActiveSupport::Testing::Assertions
+    include ActiveSupport::Testing::ErrorReporterAssertions
+    include ActiveSupport::Testing::FileFixtures
+    include ActiveSupport::Testing::ConstantStubbing
+    include ActiveRecord::Assertions::QueryAssertions
     include ActionDispatch::Integration::Runner
+    include ActionDispatch::TestProcess::FixtureFile
+    # Only for the frameworks the app itself has loaded.
+    include ActiveJob::TestHelper if defined?(::ActiveJob)
+    include ActionMailer::TestHelper if defined?(::ActionMailer)
 
-    # Instance variables the helpers above keep for themselves, with the kind of
-    # value each of them holds. They are never part of a proof's state.
+    self.file_fixture_path = ::Rails.root.join("test/fixtures/files").to_s if defined?(::Rails) && ::Rails.root
+
+    # Instance variables the helpers above keep for themselves. They are never part
+    # of a proof's state. Each comes with the kind of value it may hold: a class
+    # name, nil for "nothing but nil", or :any.
     FRAMEWORK_VARIABLES = {
       :@assertions => "Integer",
       :@integration_session => "ActionDispatch::Integration::Session",
@@ -94,7 +110,11 @@ module Proven
       :@controller => "AbstractController::Base",
       :@request => "ActionDispatch::Request",
       :@response => "ActionDispatch::Response",
-      :@html_document => "Nokogiri::XML::Node"
+      :@html_document => "Nokogiri::XML::Node",
+      :@selected => :any,
+      :@routes => :any,
+      :@original_routes => :any,
+      :@named_routes_configured => :any
     }.freeze
 
     LIBRARY = File.expand_path("..", __dir__)
@@ -252,6 +272,36 @@ module Proven
       raised
     end
 
+    # The names Rails gives Minitest's assertions (see ActiveSupport::TestCase).
+    alias_method :assert_raise, :assert_raises
+    alias_method :assert_not_empty, :refute_empty
+    alias_method :assert_not_equal, :refute_equal
+    alias_method :assert_not_in_delta, :refute_in_delta
+    alias_method :assert_not_in_epsilon, :refute_in_epsilon
+    alias_method :assert_not_includes, :refute_includes
+    alias_method :assert_not_instance_of, :refute_instance_of
+    alias_method :assert_not_kind_of, :refute_kind_of
+    alias_method :assert_no_match, :refute_match
+    alias_method :assert_not_nil, :refute_nil
+    alias_method :assert_not_operator, :refute_operator
+    alias_method :assert_not_predicate, :refute_predicate
+    alias_method :assert_not_respond_to, :refute_respond_to
+    alias_method :assert_not_same, :refute_same
+
+    # Which jobs have been performed is a record of the past, not part of a state.
+    # An action can ask about the jobs it performed itself; a check cannot ask at all.
+    if method_defined?(:performed_jobs)
+      def performed_jobs
+        if Runtime.current&.looking?
+          Runtime.current.peeked(
+            "실행된 작업의 기록(performed_jobs)을 보려고 했습니다. 지나간 일의 기록은 상태가 아니어서 확인 블록에서는 볼 수 없습니다. " \
+            "작업은 그것을 실행하는 행동 안에서 단언하세요"
+          )
+        end
+        super
+      end
+    end
+
     # Moves the clock, with the meaning these have in a Rails test (including that a
     # fraction of a second is dropped unless with_usec is given). The clock then
     # stays where it was put; with a block, it is put back when the block ends.
@@ -286,7 +336,7 @@ module Proven
     # The class names of the jobs waiting on the queue right now. Lets a property
     # speak about settled states only: `pending_jobs.any? || everything_adds_up?`
     def pending_jobs
-      Runtime.current.waiting.map { |job| job.shape["job_class"] }
+      Runtime.current.pending_jobs
     end
   end
 end
