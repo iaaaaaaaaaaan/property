@@ -1349,10 +1349,16 @@ module Proven
           return "블록이 설정(database.yml)에 없는 데이터베이스(#{stranger})에 연결했습니다. 그 데이터베이스의 내용은 Proven이 상태로 보지 못합니다."
         end
 
-        return if @clock.intact?
-
-        "블록이 Proven의 시계 대신 다른 시계를 걸어 놓았습니다(Rails의 travel_to·freeze_time을 증명이 아닌 다른 객체에서 불렀거나, Timecop 같은 " \
-          "도구를 썼습니다). 그 시계는 Proven이 걸음마다 되돌리지 못합니다. 증명 안에서 travel / travel_to를 쓰세요."
+        case @clock.disturbed
+        when :replaced
+          "블록이 Proven의 시계 대신 다른 시계를 걸어 놓았습니다(Rails의 travel_to·freeze_time을 증명이 아닌 다른 객체에서 불렀습니다). " \
+            "그 시계는 Proven이 걸음마다 되돌리지 못합니다. 증명 안에서 travel / travel_to를 쓰세요."
+        when :moved
+          "시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다 - 이 블록에서, 또는 그 전에(앱이 부팅할 때나 증명 파일이 읽은 " \
+            "test_helper에서). " \
+            "Proven의 시계는 그 도구를 따르지 않습니다: 앱은 그 도구가 정한 시각이 아니라 Proven의 시계를 보고, 그 도구가 한 일을 Proven이 걸음마다 " \
+            "되돌리지도 못합니다. 증명 안에서는 Timecop.travel 대신 travel / travel_to를, Timecop.freeze 대신 clock을 쓰세요."
+        end
       end
 
       # A transaction begun behind Active Record's back (begin_db_transaction, raw

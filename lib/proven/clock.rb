@@ -48,6 +48,15 @@ module Proven
     # what it read for as long as the process lives. A reading by anything else is
     # left out - the logger stamps every line it writes, and a first query writes
     # some. (+file+ is nil while the app boots.)
+    #
+    # What is read meanwhile may take hold of a door as it stands then - keep
+    # Time.method(:now) in a constant, alias it, put a method of its own on top
+    # (Timecop does, when it is loaded). Such a hold has to go on answering after
+    # the block, and nothing that was put on top is taken away: the name the
+    # listener calls stays for good, and the door is put back as it was only if
+    # it is still ours. In a world, a hold answers what the door itself answers
+    # there - Time.method(:now) and Time.now are one clock in the app, and are
+    # one here.
     def self.overhear(file, lines, loads = [])
       root = "#{defined?(Rails.root) && Rails.root ? Rails.root : Dir.pwd}/"
       note = lambda do
@@ -64,28 +73,45 @@ module Proven
           loads << "#{path.delete_prefix(root)}:#{body.lineno}"
         end
       end
-      doors = [[Time, :now], [Date, :today], [DateTime, :now]].map do |owner, name|
-        original = :"__proven_heard_#{name}"
+      hearing = true
+      serial = (@heard = @heard.to_i + 1)
+      doors = STUBBED.map do |owner, name|
+        original = :"__proven_heard_#{name}_#{serial}"
         owner.singleton_class.send(:alias_method, original, name)
         owner.define_singleton_method(name) do |*arguments, **options|
-          note.call
+          if hearing then note.call
+          # (Only what the clock of a world answers itself is asked of it: anything
+          # else it hands down, and would come back here.)
+          elsif Clock.keeping && arguments.empty? && (options.empty? || (owner == Time && options.keys == [:in]))
+            next public_send(name, **options)
+          end
           send(original, *arguments, **options)
         end
-        [owner, name, original]
+        [owner, name, original, owner.method(name)]
       end
       # (Time.new with nothing to say which time is Time.now.)
       Time.define_singleton_method(:new) do |*arguments, **options|
-        note.call if arguments.empty? && (options.empty? || options.keys == [:in])
+        if arguments.empty? && (options.empty? || options.keys == [:in])
+          if hearing then note.call
+          elsif Clock.keeping then next Time.now(**options)
+          end
+        end
         super(*arguments, **options)
       end
-      renewed = true
+      renewed = Time.method(:new)
       yield
     ensure
-      Time.singleton_class.send(:remove_method, :new) if renewed
-      doors&.each do |owner, name, original|
-        owner.singleton_class.send(:alias_method, name, original)
-        owner.singleton_class.send(:remove_method, original)
+      hearing = false
+      Time.singleton_class.send(:remove_method, :new) if renewed && Time.method(:new) == renewed
+      doors&.each do |owner, name, original, listener|
+        owner.singleton_class.send(:alias_method, name, original) if owner.method(name) == listener
       end
+    end
+
+    class << self
+      # The clock that stands at the doors of this process, if one does (see
+      # install and release).
+      attr_accessor :keeping
     end
 
     attr_reader :base, :count
@@ -332,15 +358,24 @@ module Proven
       @base += 1 if (time.to_r % 1 * 1_000_000).ceil > @count
     end
 
-    # False once somebody else has put a clock of their own in the place of this
-    # one (travel_to and freeze_time of Rails called on some other object, Timecop).
-    def intact?
-      @originals.nil? || STUBBED.all? { |owner, name| owner.method(name) == @stubs[[owner, name]] }
+    # What somebody else has done to the clock, if anything: :replaced when they
+    # put a clock of their own in the place of this one (travel_to and freeze_time
+    # of Rails called on some other object), :moved when a clock that stood at the
+    # door before this one no longer tells the operating system's time. Timecop
+    # keeps such a clock there from the day it is loaded, and stops or moves it
+    # without touching a door: the app would not see that, for the app sees this
+    # clock.
+    def disturbed
+      return if @originals.nil?
+      return :replaced unless STUBBED.all? { |owner, name| owner.method(name) == @stubs[[owner, name]] }
+
+      :moved unless on_time?
     end
 
     def release
       return unless @originals
 
+      Clock.keeping = nil if Clock.keeping.equal?(self)
       @originals.each do |(owner, name), original|
         owner.singleton_class.send(:alias_method, name, original)
         owner.singleton_class.send(:remove_method, original)
@@ -389,6 +424,10 @@ module Proven
       @program ||= ["#{path}:#{frame.lineno}", words.flatten.grep(String).join(" ").gsub(/\s+/, " ").strip[0, 80]]
     end
 
+    # The operating system's clock, by a door that nobody has had the chance to
+    # put anything on: taken when this file was read, before the app was.
+    SYSTEM = Process.method(:clock_gettime)
+
     private
       STUBBED = [[Time, :now], [Date, :today], [DateTime, :now]].freeze
       # The clocks of the operating system that tell the time of day.
@@ -429,6 +468,17 @@ module Proven
 
       def at(count)
         Time.at(@base, count, :usec)
+      end
+
+      # Does what stood at the door of Time.now before this clock still tell the
+      # operating system's time (to the second)? (A hold on the door answers for
+      # itself while it is asked: see overhear.)
+      def on_time?
+        keeping = Clock.keeping
+        Clock.keeping = nil
+        (Time.__proven_real_now.to_r - Rational(SYSTEM.call(Process::CLOCK_REALTIME, :nanosecond), 1_000_000_000)).abs < 1
+      ensure
+        Clock.keeping = keeping
       end
 
       # The same three doors Rails' own travel_to closes, and Time.new without
@@ -523,6 +573,7 @@ module Proven
           end
         end
         @watching.enable
+        Clock.keeping = self
       end
 
       # Puts a method of our own in the place of an instance method of +owner+; the

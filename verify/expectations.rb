@@ -1084,6 +1084,49 @@ RELATIVE_HELPER_PROOF = <<~RUBY
   end
 RUBY
 
+# 부팅할 때 시계를 쥐어 두는 앱: config.x.now = Time.method(:now). 이용권은 5초 동안, 한 번만 쓸 수 있다.
+# 부팅하는 동안 시계의 문에는 Proven이 듣는 메서드가 걸려 있어서, 앱이 쥐는 것은 그 메서드다.
+HELD_CLOCK = {
+  add: {
+    "config/initializers/clock.rb" => <<~RUBY,
+      # The clock is handed to whoever needs one (a test hands over a clock of its own).
+      Rails.application.config.x.now = Time.method(:now)
+    RUBY
+    "app/models/voucher.rb" => <<~RUBY
+      # A voucher is good for five seconds and for one use.
+      class Voucher < ApplicationRecord
+        NOW = Rails.application.config.x.now
+
+        def self.issue! = create!(expires_at: 5.seconds.from_now)
+
+        # (Asked of the clock that was handed over, so that a test can say what time it is.)
+        def expired? = expires_at <= NOW.call
+
+        # false if it could not be used. (Nothing that goes wrong here may reach the customer.)
+        def use!
+          return false if expired? || uses.positive?
+
+          increment!(:uses)
+          true
+        rescue StandardError
+          false
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "vouchers", force: :cascade do |t|
+      t.datetime "expires_at", null: false
+      t.integer "uses", default: 0, null: false
+    end
+  RUBY
+}.freeze
+# 쓴 이용권을 또 쓸 수 있는 버그.
+USED_TWICE = { file: "app/models/voucher.rb", change: ["return false if expired? || uses.positive?", "return false if expired?"] }.freeze
+# 시계를 감싸는 gem을 부팅할 때 읽는 앱. Timecop은 읽히는 날 Time.now·Time.new·Date.today·DateTime.now에 제 메서드를 얹고
+# 그 밑의 것을 다른 이름으로 쥐어 둔다. (파일 이름이 앞서므로 위의 config.x.now가 쥐는 것은 Timecop의 메서드다.)
+TIMECOP_AT_BOOT = { "config/initializers/a_timecop.rb" => %(require "timecop"\n) }.freeze
+
 TRAPS = [
   {
     name: "클래스 수준 메모이제이션(관리자 목록)",
@@ -1764,6 +1807,50 @@ TRAPS = [
     says: ["앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb:4", "Time.current를 쓰면 확인할 수 있습니다"]
   },
   {
+    # 예전에는 앱이 쥔 메서드가 부팅이 끝난 뒤 NoMethodError로 죽었다(Proven이 걸어 둔 듣는 메서드였고, 그것이 부르는 이름을
+    # Proven이 지웠다). 예외를 삼키는 이 앱은 "아무도 이용권을 쓰지 못하는 앱"이 되어, 쓸 수 있다는 것이 거짓이 됐다.
+    name: "부팅할 때 시계를 쥐어 두는 올바른 앱(config.x.now = Time.method(:now)): 앱이 하던 대로 돌고, 쥔 시계도 Proven의 시계를 따른다",
+    add: HELD_CLOCK[:add], changes: [HELD_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0,
+    verdicts: {
+      "한 번만 쓸 수 있다" => "proved_within_bounds", "6초가 지난 이용권은 쓸 수 없다" => "proved_within_bounds",
+      "제때 온 이용권은 쓸 수 있다" => "proved"
+    },
+    proved_ok: true, unsaid: ["문제 "]
+  },
+  {
+    # 예전에는 같은 까닭으로 "한 번만 쓸 수 있다"가 증명됐다: 아무도 쓰지 못하니 두 번 쓸 수도 없었다.
+    name: "부팅할 때 시계를 쥐어 두는 앱, 쓴 이용권을 또 쓸 수 있는 버그: 증명됐다고 하지 않고 반례로 잡는다",
+    add: HELD_CLOCK[:add], changes: [HELD_CLOCK[:tables], USED_TWICE], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 1,
+    verdicts: { "한 번만 쓸 수 있다" => "refuted" },
+    reenact: "voucher_trace.rb", only_here: true, refutes: ["한 번만 쓸 수 있다"]
+  },
+  {
+    # 예전에는 부팅이 끝나면 Timecop이 얹은 메서드를 Proven이 치워 버렸고(앱의 것을 바꾼 것이다), Timecop이 쥔 메서드는 죽어 있었다.
+    name: "시계를 감싸는 gem(Timecop)을 부팅할 때 읽고, 그 시계를 쥐어 두는 올바른 앱: 판정이 같고, gem이 얹은 것을 치우지 않는다",
+    add: HELD_CLOCK[:add].merge(TIMECOP_AT_BOOT), changes: [HELD_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0,
+    verdicts: {
+      "한 번만 쓸 수 있다" => "proved_within_bounds", "6초가 지난 이용권은 쓸 수 없다" => "proved_within_bounds",
+      "제때 온 이용권은 쓸 수 있다" => "proved"
+    },
+    proved_ok: true, unsaid: ["문제 "]
+  },
+  {
+    # Timecop은 문을 건드리지 않고 제 시계만 움직인다. 앱은 Proven의 시계를 보므로 시간은 흐르지 않았고, 예전 같으면
+    # (죽지 않게만 고쳤다면) 올바른 앱에 "반례"가 났다.
+    name: "증명이 Timecop.travel로 시간을 보낸다: 증명도 반례도 내지 않고, travel을 쓰라고 알린다",
+    add: HELD_CLOCK[:add].merge(TIMECOP_AT_BOOT), changes: [HELD_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_timecop_proof.rb"], exit: 2,
+    verdicts: { "6초가 지난 이용권은 쓸 수 없다" => "unknown" },
+    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다", "Timecop.travel 대신 travel / travel_to를"]
+  },
+  {
     # 예전에는 알림의 시각이 실제 시계의 것이어서, 올바른 앱에 "반례"를 내거나 세계가 닫히지 않았다.
     name: "Active Support 알림이 준 시각(started)을 색인에 적는 올바른 앱: 알림의 시각도 Proven의 시계에서 나오고, 증명한다",
     add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
@@ -2258,6 +2345,12 @@ SCENARIOS = [
     file: "swallowed_assert_proof.rb", exit: 1, options: ["--keep-going"],
     why: "앱이 삼킨 단언 실패(rescue Exception)와 다른 스레드에서 난 단언 실패도 놓치지 않는다",
     verdicts: { "행동 rescued 안의 단언은 언제나 통과한다" => "refuted", "행동 threaded 안의 단언은 언제나 통과한다" => "refuted" }
+  },
+  {
+    file: "timecop_helper_proof.rb", exit: 2,
+    why: "증명 파일이 (test_helper가 하듯이) Timecop으로 시간을 멈춰 둔다: Proven의 시계는 Timecop을 따르지 않으므로 판정하지 않고, clock을 쓰라고 알려 준다",
+    verdicts: unknown.("재고는 줄지 않는다"),
+    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다", "Timecop.freeze 대신 clock을 쓰세요"]
   },
   {
     file: "sleep_poll_proof.rb", exit: 2,

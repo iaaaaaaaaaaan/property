@@ -85,7 +85,8 @@ TransferProof  test/proofs/transfer_proof.rb
   테스트 DB는 끝나면 — 중간에 죽더라도 — 실행 전 내용 그대로 되돌립니다(스키마가 뒤처져 Rails가 테스트 DB를 다시 만든 때만 예외이고, 그때는 그렇게 알립니다).
   증명을 실행하는 동안 Proven이 제 것으로 바꿔 두는 것은 Ruby의 시계뿐입니다(`Time.now`, `Date.today`, `DateTime.now` — Rails 테스트의 `travel_to`가 바꾸는 바로
   그 자리 — 와 `sleep`).
-  그 밖의 것(무작위, 운영체제의 시계, 파일의 시각, 다른 프로그램 실행, SQL, 클래스 로드)은 **듣기만** 하고, 하던 대로 하게 둡니다.
+  그 밖의 것(무작위, 운영체제의 시계, 파일의 시각, 다른 프로그램 실행, SQL, 클래스 로드)과 앱이 부팅하는 동안의 시계는 **듣기만** 하고, 하던 대로 하게 둡니다.
+  듣는 동안 앱이나 gem이 그 메서드를 쥐어 두거나(`Time.method(:now)`) 그 위에 제 것을 얹어도(Timecop) 그대로 동작합니다.
 
 ## 설치와 실행
 
@@ -533,6 +534,9 @@ Proven은 수식으로 추론하지 않습니다. **세계의 모든 경우를 �
   gem이 제 일로 읽는 시계와 gem이 실행하는 프로그램은 듣지 않습니다.
   앱의 클래스가 로드되면서 읽어 간직하는 시각(`YEARS = 1900..Date.current.year`)도 그렇습니다: 시간이 흐른 뒤에 그 클래스가 처음 쓰인 세계에서는
   판정하지 않습니다. 로거와 요청 로그는 시각을 읽어도 시계를 흐르게 하지 않습니다.
+  앱이 부팅할 때 쥐어 둔 시계(`config.x.now = Time.method(:now)`)도 Proven의 시계입니다: 앱에서 그것과 `Time.now`가 한 시계이듯이.
+  **Timecop은 따르지 않습니다.** 증명이나 `test_helper`가 `Timecop.travel`·`Timecop.freeze`로 시간을 움직여도 앱이 보는 것은 Proven의 시계라서,
+  그런 세계는 판정하지 않고 `travel`·`clock`으로 바꿔 쓰라고 알려 줍니다.
 - **무작위에 기대지 않는 앱.** 앱의 코드가 걸음 안에서 수를 뽑으면(`rand`, `sample`, `shuffle`, `Random`, `SecureRandom.random_number`,
   `sample(random: SecureRandom)`, 질의 결과에서 고르는 `Server.all.sample`) 그 세계는 증명됐다고 하지 않습니다. 백 번에 한 번 일어나는 쪽은 다시 실행해도
   안 나올 수 있기 때문입니다. gem이 뽑은 수로 정해지는 일은 "다시 실행하면 다르다"로만 찾습니다.
@@ -707,6 +711,7 @@ ArchiveProof  test/proofs/archive_proof.rb
 | 운영체제의 시계를 직접 읽었습니다 | `Process.clock_gettime(Process::CLOCK_REALTIME)`. `travel`이 움직이지 못하는 시계입니다(위치가 함께 나옵니다) | `Time.current`를 씁니다 |
 | 앱이 '시간이 얼마나 지났는지'를 운영체제의 시계로 쟀습니다 | `Process.clock_gettime(Process::CLOCK_MONOTONIC)`. `travel`이나 `sleep`으로 보낸 시간이 그 시계에서는 흐르지 않습니다 | `Time.current`끼리의 차이로 잽니다 |
 | 앱이 파일의 시각을 읽었습니다 | `File.mtime` 등. 파일의 시각은 운영체제의 시계로 찍힙니다 | 시각을 DB에 적어 두고(`touched_at: Time.current`) 그것을 읽습니다 |
+| 시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다 | 증명이나 `test_helper`가 `Timecop.freeze`·`Timecop.travel`을 불렀습니다. 앱은 Proven의 시계를 보므로 그 시간 여행은 앱에 닿지 않습니다 | `Timecop.travel` 대신 `travel`·`travel_to`, `Timecop.freeze` 대신 `clock`을 씁니다 |
 | 앱이 다른 프로그램을 실행했습니다 | `` `date +%s` ``, `system`, `spawn`, `IO.popen`, `Open3`. 다른 프로그램은 Proven의 시계를 보지 못하고, 거기서 한 일은 Proven이 보지 못합니다 | 시각이 필요한 것이면 `Time.current`를 씁니다. 그 프로그램이 꼭 필요하면 그 걸음은 Proven으로 판정할 수 없습니다 |
 | 앱의 클래스가 로드되면서 시계를 읽었습니다 | 클래스 본문이 시각을 읽어 간직합니다(`inclusion: { in: 1900..Date.current.year }`). 언제 로드됐느냐에 따라 값이 다릅니다 | 쓸 때마다 읽도록 블록으로 미룹니다(`in: ->(record) { 1900..Date.current.year }`) |
 | 증명의 변수 … (Rails가 서명한 토큰이 들어 있습니다 …) | 걸음마다 새 토큰을 만들어 변수에 담았습니다. 만료 시각이 밀리초까지 들어 있어 만든 때마다 다른 글자입니다 | 토큰을 한 번만 만듭니다(`@token ||= ...`) |

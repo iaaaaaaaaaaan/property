@@ -366,6 +366,9 @@ Dir.mktmpdir("proven-engine") do |directory|
       def self.process_spawn = Process.wait2(Process.spawn("true")).last.success?
       def self.popen = IO.popen(["echo", "hi"], &:read)
       def self.open3 = Open3.capture2("echo", "hi").first
+      # ($? is where the caller looks for how the program ended.)
+      def self.backtick_status = [`sh -c "exit 3"`, $?.exitstatus]
+      def self.system_status = [system("sh", "-c", "exit 4"), $?.exitstatus]
     end
   RUBY
   begin
@@ -383,7 +386,8 @@ Dir.mktmpdir("proven-engine") do |directory|
     expected = {
       backtick: ["echo hi", "hi\n"], system_call: ["true", true], system_failing: ["false", false],
       kernel_system: ["test -n \"$PROVEN_DOOR\"", true], spawned: ["true", true], process_spawn: ["true", true],
-      popen: ["echo hi", "hi\n"], open3: ["echo hi", "hi\n"]
+      popen: ["echo hi", "hi\n"], open3: ["echo hi", "hi\n"],
+      backtick_status: ["sh -c \"exit 3\"", ["", 3]], system_status: ["sh -c exit 4", [false, 4]]
     }
     check.call "앱의 코드가 다른 프로그램을 실행하면 어느 문으로든(`…`, system, spawn, Process.spawn, IO.popen, Open3) 알아채고, 실행은 그대로 된다",
       expected.all? { |door, (words, value)|
@@ -398,6 +402,88 @@ Dir.mktmpdir("proven-engine") do |directory|
       !Kernel.private_method_defined?(:__proven_real_system) && !Object.new.respond_to?(:system)
   ensure
     File.delete(doors) if File.exist?(doors)
+  end
+
+  # 앱이 부팅하는 동안과 증명 파일을 읽는 동안에는 시계의 문에 듣는 메서드가 걸려 있다(Clock.overhear). 그때 문을 쥔 것은
+  # (Time.method(:now)를 상수에 담기, alias, 그 위에 제 메서드를 얹기 - Timecop이 읽힐 때 그렇게 한다) 그 뒤에도 답해야 하고,
+  # 세계 안에서는 그 세계의 시계로 답해야 하며, 얹은 것은 치우면 안 된다.
+  untouched = Time.method(:now)
+  Time.singleton_class.send(:alias_method, :proven_check_untouched, :now)
+  near = ->(time) { (time.to_time - Time.proven_check_untouched).abs < 5 }
+  begin
+    held = {}
+    Proven::Clock.overhear(nil, [], []) do
+      held[:now] = Time.method(:now)
+      held[:new] = Time.method(:new)
+      held[:today] = Date.method(:today)
+      held[:datetime] = DateTime.method(:now)
+      Time.singleton_class.send(:alias_method, :proven_check_alias, :now)
+    end
+    check.call "듣는 동안 쥔 시계의 문(메서드 객체, alias)은 듣기가 끝난 뒤에도 답한다: 운영체제의 시계로",
+      near.call(held[:now].call) && near.call(held[:new].call) && held[:today].call == Date.today && near.call(held[:datetime].call) &&
+      near.call(Time.proven_check_alias) && held[:new].call(2030, 1, 1).year == 2030 && held[:now].call(in: "+09:00").utc_offset == 32_400
+    check.call "듣기가 끝나면 문은 원래대로다",
+      Time.method(:now) == untouched && !Time.singleton_class.instance_methods(false).include?(:new)
+
+    clock = Proven::Clock.new
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      answers = [held[:now].call, Time.proven_check_alias, held[:new].call, Time.now]
+      in_world = answers.all? { |time| time.year == 2030 } && answers.each_cons(2).all? { |earlier, later| later > earlier } &&
+                 held[:today].call == Date.new(2030, 1, 1) && held[:datetime].call.year == 2030 &&
+                 held[:now].call(in: "+09:00").utc_offset == 32_400 && held[:new].call(2031, 1, 1).year == 2031
+      quiet = clock.disturbed.nil?
+    ensure
+      clock.release
+    end
+    check.call "세계 안에서는 쥔 문도 그 세계의 시계로 답한다(읽을 때마다 흐른다)", in_world && quiet
+    check.call "세계가 끝나면 쥔 문은 다시 운영체제의 시계로 답한다", near.call(held[:now].call) && near.call(Time.proven_check_alias)
+
+    # 시계를 감싸는 도구가 하는 일: 문을 다른 이름으로 쥐고 그 위에 제 메서드를 얹는다. 멈춰 둔 시각이 있으면 그것을 답한다.
+    stopped = nil
+    Proven::Clock.overhear(nil, [], []) do
+      Time.singleton_class.send(:alias_method, :proven_check_under, :now)
+      Time.define_singleton_method(:now) { |**options| stopped || proven_check_under(**options) }
+    end
+    check.call "듣는 동안 누가 문 위에 얹은 메서드는 치우지 않는다(그 밑에서 듣던 메서드는 답을 넘겨준다)",
+      Time.method(:now).source_location&.first == __FILE__ && near.call(Time.now) && near.call(Time.proven_check_under)
+    clock = Proven::Clock.new
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      ours = Time.now.year == 2030 && Time.proven_check_under.year == 2030 && clock.disturbed.nil?
+      stopped = Time.at(0)
+      moved = clock.disturbed
+      unheeded = Time.now.year == 2030
+      stopped = nil
+      settled = clock.disturbed.nil?
+    ensure
+      clock.release
+    end
+    check.call "그 도구를 읽어 둔 앱에서도 세계의 시계는 Proven의 것이고, 그 도구가 시간을 멈추면 알아챈다",
+      ours && moved == :moved && unheeded && settled
+
+    # 세계가 시작되기 전에 쥐어 둔 다른 문들은 원래 메서드다(그 문들은 세계가 시작될 때 걸린다). 하던 대로 동작해야 한다.
+    # Proven은 그것으로 한 일을 듣지 못한다: 알려진 한계이고, 여기 적어 둔 대로다.
+    before = {
+      gettime: Process.method(:clock_gettime), mtime: File.method(:mtime), sleep: method(:sleep), rand: Random.method(:rand),
+      system: method(:system)
+    }
+    clock = Proven::Clock.new
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      as_ever = before[:gettime].call(Process::CLOCK_REALTIME) < Time.utc(2029, 1, 1).to_f && before[:mtime].call(__FILE__).year < 2030 &&
+                before[:sleep].call(0).zero? && (0...3).cover?(before[:rand].call(3)) && before[:system].call("true") == true
+      unheard = clock.wall.nil? && clock.program.nil?
+    ensure
+      clock.release
+    end
+    check.call "세계가 시작되기 전에 쥐어 둔 다른 문들(Process.clock_gettime, File.mtime, sleep, rand, system)은 하던 대로 동작한다(듣지는 못한다)",
+      as_ever && unheard
+  ensure
+    Time.singleton_class.send(:alias_method, :now, :proven_check_untouched)
+    %i[proven_check_untouched proven_check_alias proven_check_under].each do |name|
+      Time.singleton_class.send(:remove_method, name) if Time.singleton_class.method_defined?(name)
+    end
   end
 
   unsupported = lambda do |name, statements|

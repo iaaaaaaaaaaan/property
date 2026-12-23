@@ -15,3 +15,9 @@ group :development, :test do
   # The gem under development, exercised against this app on every change.
   gem "proven", path: "../.."
 end
+
+group :test do
+  # Not loaded by the app. Some checks of the harness load it, to see what Proven does next to a gem that
+  # wraps the clock the day it is loaded (verify/expectations.rb).
+  gem "timecop", require: false
+end
