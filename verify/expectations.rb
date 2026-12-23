@@ -570,6 +570,28 @@ TRAPS = [
     reenact: "boot_read_trace.rb", refutes: "행동 ship 안의 단언은 언제나 통과한다"
   },
   {
+    # retry_on 은 기다리는 시간에 무작위 값을 더한다(retry_jitter, 새 앱의 기본 0.15). 다시 시도할 작업의 예약 시각이
+    # 실행할 때마다 달라서 모든 경우를 봤다고 할 수 없다. 무엇이 달랐고 어떻게 하면 되는지를 알려 줘야 한다.
+    name: "retry_on으로 다시 시도하는 작업, 기본 설정(무작위 지터): 모름이라 하고 달랐던 곳과 고칠 길을 알려 준다",
+    proofs: ["retry_jitter_proof.rb"], exit: 2, verdicts: { "문서는 하나다" => "unknown" },
+    says: ["큐에서 기다리는 작업 ProvenTrapPublishJob(Document#1)의 예약 시각(scheduled_at)", "retry_jitter = 0.15", "config.active_job.retry_jitter = 0"]
+  },
+  {
+    name: "같은 앱, 알려 준 대로 테스트 환경에서 지터를 끔: 증명한다",
+    changes: [{ file: "config/environments/test.rb", change: [%(  config.cache_store = :null_store\n), %(  config.cache_store = :null_store\n  config.active_job.retry_jitter = 0\n)] }],
+    proofs: ["retry_jitter_proof.rb"], exit: 0, verdicts: { "문서는 하나다" => "proved" }, proved_ok: true
+  },
+  {
+    name: "test/test_helper.rb의 class ActiveSupport::TestCase 안에 정의한 도우미를 증명에서 부름: 어디에 정의된 무엇인지와 쓰는 법을 알려 준다",
+    changes: [{
+      file: "test/test_helper.rb",
+      change: [%(    # Add more helper methods to be used by all tests here...\n),
+               %(    # Add more helper methods to be used by all tests here...\n    def make_user(name) = User.create!(name: name)\n)]
+    }],
+    proofs: ["helper_method_proof.rb"], exit: 2, verdicts: { "사용자는 하나다" => "unknown" },
+    says: ["make_user은(는) test/test_helper.rb:14에 정의된 테스트 도우미입니다", "include 해서"]
+  },
+  {
     name: "만료되는 세션 쿠키(expire_after): 올바른 앱을 Proven 탓으로 모름이라고 하지 않는다",
     add: {
       "config/initializers/session_store.rb" =>
@@ -1098,6 +1120,33 @@ SCENARIOS = [
     why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 깨지는 성질: 타이밍에 달린 일을 반례라고 하지 않는다",
     verdicts: unknown.("고친 문서의 고친 시각은 만든 시각과 다른 밀리초에 있다"),
     says: ["얼마나 빨리 이어지느냐에 따라", "반례로 삼지 않습니다"]
+  },
+  {
+    file: "early_rerun_proof.rb", exit: 2, options: ["--max-states", "150"],
+    why: "실행할 때마다 다른 값을 적는 행동: 한도에 닿을 때까지 기다리게 하지 않고, 첫 실행을 그 자리에서 한 번 더 해 보고 곧바로 알린다",
+    verdicts: unknown.("문서는 하나다"),
+    says: ["상태 2개, 실행 1번", "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: measure(document: Document#1)", "달랐던 곳: documents#1의 body"]
+  },
+  {
+    file: "no_request_proof.rb", exit: 2,
+    why: "앞 행동이 보낸 요청의 응답을 다음 행동에서 단언함(Rails 테스트의 습관): 응답은 이어지지 않는다는 것과 고칠 길을 알려 준다",
+    verdicts: unknown.("사용자는 하나다"),
+    says: ["assert_response (", "no_request_proof.rb:11", "이 블록에서는 아직 요청을 보내지 않았습니다", "한 블록 안에 함께 적으세요"]
+  },
+  {
+    file: "follow_redirect_proof.rb", exit: 2,
+    why: "앞 행동이 보낸 요청의 리다이렉트를 다음 행동에서 따라가려 함: 'not a redirect!' 대신 까닭을 알려 준다",
+    verdicts: unknown.("사용자는 하나다"), says: ["follow_redirect! (", "이 블록에서는 아직 요청을 보내지 않았습니다"]
+  },
+  {
+    file: "response_across_proof.rb", exit: 2,
+    why: "앞 걸음의 응답을 확인 블록에서 읽음: nil에 대한 NoMethodError에 까닭과 고칠 길을 덧붙인다",
+    verdicts: unknown.("마지막 응답은 성공이다"), says: ["response가 nil입니다", "요청을 보내는 행동 안에 적으세요"]
+  },
+  {
+    file: "test_helper_method_proof.rb", exit: 2,
+    why: "class ActiveSupport::TestCase 안에 정의한 도우미를 증명에서 부름: 어디에 정의됐는지와 모듈로 옮기라는 안내를 덧붙인다",
+    verdicts: unknown.("사용자가 있다"), says: ["test_helper_method_proof.rb:4에 정의된 테스트 도우미입니다", "모듈로 옮겨서"]
   },
   {
     file: "stride_proof.rb", exit: 2,

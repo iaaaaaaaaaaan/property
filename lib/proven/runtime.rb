@@ -119,6 +119,14 @@ module Proven
     end
 
     RANDOM_JOB_KEYS = %w[job_id provider_job_id].freeze
+    # What the parts of a waiting job are called when one of them is pointed at.
+    JOB_FIELDS = {
+      "scheduled_at" => "예약 시각(scheduled_at)", "arguments" => "인자", "executions" => "실행한 횟수(executions)",
+      "exception_executions" => "예외별로 실행한 횟수(exception_executions)", "queue_name" => "큐 이름",
+      "priority" => "우선순위", "enqueued_at" => "큐에 넣은 시각(enqueued_at)", "locale" => "로캘", "timezone" => "시간대"
+    }.freeze
+    # Words on a line of a proof that reach for the answer to a request.
+    ANSWER = /\bresponse\b|\bassert_select\b|\bassert_dom\b|\bcss_select\b|\bhtml_document\b|\bparsed_body\b/
 
     # SQL that asks the database for a random value, and SQL that makes storage
     # belonging to one connection only. Neither can be followed.
@@ -241,6 +249,66 @@ module Proven
       ].hash
     end
 
+    # Where the scene +actual+ is not the scene +expected+, in a few words for a
+    # person, as Database#difference does it for rows: the jobs waiting, the
+    # proof's variables, its browser, the locale and time zone in force.
+    def scene_difference(expected, actual)
+      places = []
+      once = expected.jobs.map(&:shape)
+      again = actual.jobs.map(&:shape)
+      once.reject! { |shape| (index = again.index(shape)) && again.delete_at(index) }
+      once.each do |shape|
+        index = again.index { |other| other["job_class"] == shape["job_class"] && other["arguments"] == shape["arguments"] }
+        other = index && again.delete_at(index)
+        fields = other && (shape.keys | other.keys).reject { |field| same_moment?(shape[field], other[field]) }
+        next if fields && fields.empty?
+
+        places << "큐에서 기다리는 작업 #{Runtime.show_job(shape)}" +
+          (fields ? "의 #{fields.map { |field| JOB_FIELDS.fetch(field, field) }.join(", ")}#{jitter(shape, fields)}" : "(한 번은 있고 한 번은 없음)")
+      end
+      again.each { |shape| places << "큐에서 기다리는 작업 #{Runtime.show_job(shape)}(한 번은 있고 한 번은 없음)" }
+
+      (expected.variables.keys | actual.variables.keys).each do |name|
+        next if Values.exact(expected.variables[name]) == Values.exact(actual.variables[name])
+
+        places << "증명의 변수 #{name}"
+      end
+
+      one = expected.browser&.shown || {}
+      other = actual.browser&.shown || {}
+      names = (one.keys | other.keys).reject { |name| one[name] == other[name] }
+      places << "브라우저(#{names.join(", ")})" if names.any?
+
+      ["I18n.locale", "Time.zone"].each_with_index do |name, position|
+        places << name unless expected.ambient&.at(position) == actual.ambient&.at(position)
+      end
+      places
+    end
+
+    # A word of help with an error whose cause someone who writes Rails tests, but
+    # has not written a proof before, would not guess. "" for every other error.
+    # It is only ever added to what the error itself says.
+    def hint(error)
+      return "" unless error.is_a?(NameError)
+
+      receiver =
+        begin
+          error.receiver
+        rescue ArgumentError
+          return ""
+        end
+      if receiver.is_a?(Proof)
+        helper_hint(error.name)
+      elsif receiver.nil? && error.is_a?(NoMethodError) && @observed && @observed.empty? && written(error).to_s.match?(ANSWER)
+        " (이 블록에서는 요청을 보내지 않아서 response가 nil입니다. 응답은 요청을 보낸 그 블록 안에서만 볼 수 있습니다: 다음 블록으로 이어지는 것은 " \
+          "쿠키와 세션, 인스턴스 변수입니다. 응답에 대한 단언은 요청을 보내는 행동 안에 적으세요)"
+      else
+        ""
+      end
+    rescue StandardError
+      ""
+    end
+
     # The class names of the jobs waiting right now, the running block's included.
     def pending_jobs
       @queues.flat_map { |queue| queue.enqueued_jobs.map { |entry| entry["job_class"] } }
@@ -303,7 +371,8 @@ module Proven
       raise wrapped.error if passes_through?(wrapped.error)
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
-      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}", location(wrapped.error, property.block))
+      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}#{hint(wrapped.error)}",
+        location(wrapped.error, property.block))
     rescue *@failures => failure
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
@@ -312,7 +381,7 @@ module Proven
       raise if passes_through?(error)
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
-      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}", location(error, property.block))
+      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}#{hint(error)}", location(error, property.block))
     end
 
     # Runs +path+ from an empty database, one step after another, with nothing
@@ -583,7 +652,7 @@ module Proven
       rescue Exception => error # rubocop:disable Lint/RescueException
         raise if passes_through?(error)
 
-        Outcome.new(:raised, error.class.name, error.message, location(error, block), assertions.call, seen)
+        Outcome.new(:raised, error.class.name, "#{error.message}#{hint(error)}", location(error, block), assertions.call, seen)
       ensure
         @waiting = @arrived if @arrived
       end
@@ -1199,6 +1268,70 @@ module Proven
       def block_location(block)
         file, line = block.source_location
         "#{relative(file)}:#{line}"
+      end
+
+      # The line of the proof's own file that +error+ came through, as it is written.
+      def written(error)
+        file = @proof.source_file or return nil
+        frame = (error.backtrace_locations || []).find { |candidate| candidate.absolute_path == file } or return nil
+        File.foreach(file).with_index(1) { |line, number| return line if number == frame.lineno }
+        nil
+      rescue SystemCallError
+        nil
+      end
+
+      # A method the proof called and does not have: says where the app's tests
+      # define a helper of that name, if they do. (A proof is not a test class, so
+      # what is written into ActiveSupport::TestCase itself does not reach it.)
+      def helper_hint(name)
+        where = nil
+        [::ActiveSupport::TestCase, (::ActionDispatch::IntegrationTest if defined?(::ActionDispatch::IntegrationTest))].compact.each do |tests|
+          next unless tests.method_defined?(name) || tests.private_method_defined?(name)
+
+          file, line = tests.instance_method(name).source_location
+          where ||= "#{relative(file)}:#{line}" if file
+        end
+        definition = /\A\s*def\s+#{Regexp.escape(name.to_s)}(?![\w?!=])/
+        files = [Rails.root.join("test/test_helper.rb").to_s] + Dir[Rails.root.join("test/{test_helpers,support}/**/*.rb").to_s].sort
+        files.each do |file|
+          break if where
+          next unless File.file?(file)
+
+          File.foreach(file).with_index(1) { |line, number| where ||= "#{relative(file)}:#{number}" if line.match?(definition) }
+        end
+        return "" unless where
+
+        " (#{name}은(는) #{where}에 정의된 테스트 도우미입니다. 증명 클래스는 테스트 클래스(ActiveSupport::TestCase)를 상속하지 않으므로, " \
+          "모듈에 담긴 도우미만 증명 클래스에서 include 해서 쓸 수 있습니다. class ActiveSupport::TestCase 안에 직접 정의한 메서드라면 " \
+          "모듈로 옮겨서 테스트와 증명 양쪽에서 include 하세요)"
+      rescue SystemCallError, ArgumentError
+        ""
+      end
+
+      # Two times in one second, neither further into it than the clock has been
+      # read: which microsecond each got only says how often the clock had been read.
+      def same_moment?(one, other)
+        return true if one == other
+        return false unless one.is_a?(String) && other.is_a?(String)
+
+        first = Timeline.split(one)
+        second = Timeline.split(other)
+        return false unless first && second
+
+        first[0] == second[0] && first[2] == second[2] && [first[1], second[1]].max <= @clock.peak
+      end
+
+      # A job waiting to be tried again, at a time that came out differently:
+      # retry_on adds a random share (retry_jitter) to the time it waits.
+      def jitter(shape, fields)
+        return "" unless fields.include?("scheduled_at") && shape["executions"].to_i.positive?
+
+        job = shape["job_class"].to_s.safe_constantize
+        return "" unless job.respond_to?(:retry_jitter) && job.retry_jitter.to_f.positive?
+
+        " — 다시 시도하려고 기다리는 작업입니다. retry_on은 기다리는 시간에 무작위 값을 더하고(retry_jitter = #{job.retry_jitter}), " \
+          "그래서 예약 시각이 실행할 때마다 다릅니다. 테스트 환경에서 config.active_job.retry_jitter = 0 으로 두거나 " \
+          "retry_on에 jitter: 0 을 주면 예약 시각이 정해져서 판정할 수 있습니다"
       end
 
       def relative(path)

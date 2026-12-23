@@ -299,6 +299,35 @@ module Proven
       super.extend(Watched)
     end
 
+    # The answer to a request belongs to the block that sent it. What goes on to
+    # the next block is what the app and the browser hold - rows, cookies, the
+    # session - not what was last said to one client. A Rails test that follows a
+    # redirect, or asserts on the response, further down the same test method
+    # becomes a block that does so right after its request.
+    def follow_redirect!(...)
+      no_request!("follow_redirect!") if @response.nil?
+      super
+    end
+
+    def assert_response(...)
+      no_request!("assert_response") if @response.nil?
+      super
+    end
+
+    def assert_redirected_to(...)
+      no_request!("assert_redirected_to") if @response.nil?
+      super
+    end
+
+    private def no_request!(name)
+      file = self.class.source_file
+      frame = caller_locations(2).find { |candidate| candidate.absolute_path == file }
+      raise DefinitionError,
+        "#{name}#{" (#{frame.absolute_path.delete_prefix("#{::Rails.root}/")}:#{frame.lineno})" if frame}: 이 블록에서는 아직 요청을 보내지 않았습니다. 응답은 요청을 보낸 그 블록 안에서만 " \
+        "볼 수 있습니다(다음 블록으로 이어지는 것은 쿠키와 세션, 인스턴스 변수입니다). 요청, 그 응답에 대한 단언, follow_redirect!를 " \
+        "한 블록 안에 함께 적으세요."
+    end
+
     # Rails' block assertions (assert_difference, assert_changes, ...) reach for
     # these two when their block raises, to log a hint. There is no test log here.
     def name

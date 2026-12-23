@@ -45,6 +45,9 @@ module Proven
     REACH = 100_000
     # How many states are walked to once more from scratch at that pace.
     SLOW_WALKS = 6
+    # How many of the first steps of each kind the search takes twice on the spot
+    # (see rehearse).
+    REHEARSALS = 2
     # Problems that mean the world did not run as the real app would: time did not
     # pass as real time does, or a store outside the process handed one run what
     # another had left there. What such a world shows is taken neither as a proof
@@ -235,10 +238,11 @@ module Proven
       def begin_world
         first = build_initial_state
         earlier = @database.snapshot
+        around = @runtime.scene
         second = build_initial_state
         unless first == second
           problem(:setup,
-            "setup이 실행할 때마다 다른 상태를 만듭니다.#{unlike_states(earlier, @database.snapshot)} " \
+            "setup이 실행할 때마다 다른 상태를 만듭니다.#{unlike_states(earlier, @database.snapshot, around, @runtime.scene)} " \
             "무작위 값(SecureRandom, has_secure_token, has_secure_password의 salt)이나 실제 시각에 기대는 값은 setup에서 정해진 값으로 적어 주세요.")
           return nil
         end
@@ -260,7 +264,7 @@ module Proven
         raise if Runtime.passes_through?(error)
 
         error = error.error if error.is_a?(Minitest::UnexpectedError)
-        problem(:setup, "setup이 실패했습니다: #{error.class}: #{error.message}")
+        problem(:setup, "setup이 실패했습니다: #{error.class}: #{error.message}#{@runtime.hint(error)}")
         nil
       end
 
@@ -287,19 +291,22 @@ module Proven
           outcome = @runtime.perform(step)
           snapshot = @database.snapshot
           key = state_key(snapshot)
-          @transitions << Transition.new(node.id, step, outcome, key)
+          transition = Transition.new(node.id, step, outcome, key)
+          @transitions << transition
           note_job(step)
 
           stats = @action_stats[step.label]
           stats.runs += 1
           stats.assertions += outcome.assertions.to_i
           stats.changed += 1 if key != node.key
+          left = rehearse?(stats) ? Outside.new(snapshot, @clock.reading, @runtime.scene, nil) : nil
 
           if outcome.completed?
             return false unless arrive(node, step, snapshot, key, stats, queue)
           else
             cut_short(node, step, outcome, stats)
           end
+          rehearse(node, transition, left) if left
 
           report_progress
           if found_something?
@@ -308,6 +315,28 @@ module Proven
           end
         end
         true
+      end
+
+      # The second run tells whether a step does the same thing every time it is
+      # taken, but only a search that came to an end gets one - and a step that
+      # writes down something new each time (a random value, the real clock) makes
+      # a world that never ends. So the search takes some steps twice on the spot:
+      # the first few of every kind, and one now and then after that. What it finds
+      # is said within a second instead of when the budget has run out.
+      def rehearse?(stats)
+        taken = @transitions.size
+        stats.runs <= REHEARSALS || (taken & (taken - 1)).zero?
+      end
+
+      # +left+ is the world as the step left it the first time.
+      def rehearse(node, transition, left)
+        return if @runtime.troubled? || @problems.any? { |existing| existing.kind == :unrepeatable }
+
+        go(node)
+        outcome = @runtime.perform(transition.step, fresh_job_id: true)
+        return if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
+
+        unrepeatable(node, transition, outcome, left)
       end
 
       # The step ran to its end; this is where it led. Returns false if exploring
@@ -579,8 +608,8 @@ module Proven
       end
 
       # The step ended differently the second time. Says so, and why if that can be told.
-      def unrepeatable(node, transition, outcome)
-        differently = unlike(transition, outcome)
+      def unrepeatable(node, transition, outcome, left = nil)
+        differently = unlike(transition, outcome, left)
         if @variants && only_tokens_differ?(node, transition)
           problem(:unrepeatable,
             "브라우저의 세션 id·CSRF 토큰만 새로 뽑은 것으로 바꿔서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} " \
@@ -614,7 +643,8 @@ module Proven
         return true if build_initial_state == @root
 
         problem(:unrepeatable,
-          "다른 프로세스에서 setup을 다시 실행했더니 시작 상태가 처음과 달랐습니다.#{unlike_states(@nodes.first&.snapshot, @database.snapshot)} " \
+          "다른 프로세스에서 setup을 다시 실행했더니 시작 상태가 처음과 달랐습니다." \
+          "#{unlike_states(@nodes.first&.snapshot, @database.snapshot, @nodes.first&.scene, @runtime.scene)} " \
           "실행할 때마다 달라지는 코드나 DB 밖에 남는 상태가 있으면 모든 경우를 다 봤다고 말할 수 없습니다.")
         false
       end
@@ -812,7 +842,9 @@ module Proven
       end
 
       # What came out differently this time, for the developer who has to find out why.
-      def unlike(transition, outcome)
+      # +left+: the world the step led to the first time, if that is not one of
+      # the states the search kept.
+      def unlike(transition, outcome, left = nil)
         first = transition.outcome
         unless outcome.signature.first(3) == first.signature.first(3)
           return " 탐색 때는 '#{ending(first)}', 이번에는 '#{ending(outcome)}'."
@@ -824,8 +856,8 @@ module Proven
           return " 실행된 단언의 수가 달랐습니다: 탐색 때는 #{first.assertions}개, 이번에는 #{outcome.assertions}개."
         end
 
-        @arrivals ||= @nodes.to_h { |node| [node.key, node] }
-        unlike_states(@arrivals[transition.key]&.snapshot, @database.snapshot)
+        left ||= (@arrivals ||= @nodes.to_h { |node| [node.key, node] })[transition.key]
+        unlike_states(left&.snapshot, @database.snapshot, left&.scene, @runtime.scene)
       end
 
       def answers(seen)
@@ -834,12 +866,18 @@ module Proven
         seen.map { |status, location| location ? "#{status}(→ #{location})" : status.to_s }.join(", ")
       end
 
-      def unlike_states(expected, actual)
+      # +wanted+ and +got+: the scenes that go with the two sets of rows.
+      def unlike_states(expected, actual, wanted = nil, got = nil)
         return "" unless expected
 
         places = @database.difference(expected, actual)
-        places = ["데이터베이스 밖(큐에서 기다리는 작업, 증명의 변수, 쿠키)이거나 같은 초 안에 있는 시각들의 앞뒤 순서"] if places.empty?
-        " 달랐던 곳: #{places.join(", ")}."
+        if wanted && got
+          places += @runtime.scene_difference(wanted, got)
+          places = ["같은 초 안에 있는 시각들의 앞뒤 순서"] if places.empty?
+        elsif places.empty?
+          places = ["데이터베이스 밖(큐에서 기다리는 작업, 증명의 변수, 쿠키)이거나 같은 초 안에 있는 시각들의 앞뒤 순서"]
+        end
+        " 달랐던 곳: #{places.first(4).join(", ")}."
       end
 
       def ending(outcome)
