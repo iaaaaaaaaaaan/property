@@ -40,7 +40,6 @@ module Proven
       @current = nil
       @notes = []
       @original = nil
-      @ties = {}.compare_by_identity
     end
 
     # Closes the engine's connections; the next use opens new ones. A connection
@@ -79,11 +78,18 @@ module Proven
 
         restore(@original)
         raise Unsupported, "untracked" if @stores.any?(&:untracked_changed?)
-      rescue Proven::Error, SQLite3::Exception
-        # The rows could not simply be put back. Copy the files back whole.
+      rescue StandardError
+        # The rows could not simply be put back - whatever the reason, a mistake of
+        # this engine included. Copy the files back whole.
         @current = nil
         @stores.each(&:restore_original)
-        unless snapshot == @original
+        same =
+          begin
+            snapshot == @original
+          rescue StandardError
+            false
+          end
+        unless same
           raise EngineError,
             "테스트 DB를 실행 전 내용으로 되돌리지 못했습니다(다른 프로세스가 같은 테스트 DB에 쓰고 있을 수 있습니다). " \
             "실행 전의 복사본(*#{Store::Sqlite::ORIGINAL})을 남겨 두었고, 다음 실행이 그것으로 되돌립니다."
@@ -157,24 +163,6 @@ module Proven
       @stores.map(&:clock_defaults).reduce({}, :merge)
     end
 
-    # Tables with their columns that hold a date and time.
-    def time_columns
-      @stores.map(&:time_columns).reduce({}, :merge)
-    end
-
-    # A value that two or more rows of +table+ have in +column+ in +snapshot+
-    # (nil if no two rows share one). NULLs do not count.
-    def tie(snapshot, table, column)
-      @stores.each_with_index do |store, index|
-        found = store.tables.find { |candidate| candidate.name == table } or next
-        position = found.columns.index(column) or return nil
-        rows = snapshot.images[index].tables[table]
-        known = (@ties[rows] ||= {})
-        return known.fetch(column) { known[column] = repeated(rows, position + 1) }
-      end
-      nil
-    end
-
     def close
       @stores.each(&:close)
     end
@@ -228,7 +216,13 @@ module Proven
               table.columns.each_with_index do |column, position|
                 from = old_row[position + 1]
                 to = new_row[position + 1]
-                places << "#{table.name}##{id}의 #{column}(#{brief(from)} / #{brief(to)})" unless same?(from, to)
+                next if same?(from, to)
+                # Two times in one second: which microsecond each got only says
+                # how often the clock had been read. (That their order among the
+                # other times differs is said by the caller.)
+                next if from.instance_of?(String) && to.instance_of?(String) && Timeline.whole(from) == Timeline.whole(to)
+
+                places << "#{table.name}##{id}의 #{column}(#{brief(from)} / #{brief(to)})"
               end
             end
             return places.first(3) if places.size >= 3
@@ -244,18 +238,6 @@ module Proven
       def brief(value)
         text = value.inspect
         text.size > 40 ? "#{text[0, 37]}..." : text
-      end
-
-      def repeated(rows, position)
-        seen = {}
-        rows.each do |row|
-          value = row[position]
-          next if value.nil?
-          return value if seen[value]
-
-          seen[value] = true
-        end
-        nil
       end
 
       def header_changes(store, old_header, new_header)

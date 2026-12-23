@@ -204,7 +204,8 @@ module Proven
         end
       end
 
-      # The instant the clock stands at. Defaults to the moment the run starts.
+      # The second the clock starts in (a fraction of a second is dropped). Defaults
+      # to the moment the run starts.
       def clock(time)
         unless time.is_a?(Time) || time.is_a?(DateTime)
           raise DefinitionError, "clock에는 시각을 주세요(예: Time.utc(2027, 1, 1)). 받은 것: #{time.inspect}"
@@ -356,34 +357,47 @@ module Proven
       end
     end
 
-    # Moves the clock, with the meaning these have in a Rails test (including that a
-    # fraction of a second is dropped unless with_usec is given). The clock then
-    # stays where it was put; with a block, it is put back when the block ends.
-    # Only setup and actions may leave the clock moved.
+    # Moves the clock (see Clock) into the second of +time+; it goes on from there
+    # by a microsecond a reading, as it always does. As in a Rails test, the
+    # fraction of a second is dropped unless with_usec is given; with it, the
+    # clock is put past +time+ (into the next second, if it has not been read
+    # often enough to be past +time+ within the same one). With a block, the clock
+    # goes back to the second it was in when the block ends; what it has read in
+    # between stays read. Only setup and actions may leave the clock moved.
     def travel(duration, with_usec: false, &block)
-      travel_to(Time.now + duration, with_usec: with_usec, &block)
+      travel_to(Runtime.current.clock.now + duration, with_usec: with_usec, &block)
     end
 
     def travel_to(time, with_usec: false)
+      time = time.midnight if time.is_a?(Date) && !time.is_a?(DateTime)
+      time = Time.zone.parse(time) if time.is_a?(String)
+      unless time.respond_to?(:to_time) && (time = time.to_time).is_a?(Time)
+        raise DefinitionError, "travel_to에는 시각을 주세요(받은 것: #{time.inspect})."
+      end
+
       clock = Runtime.current.clock
-      before = clock.reading
-      clock.travel_to(time, with_usec: with_usec)
+      before = clock.base
+      with_usec ? clock.pass(time) : clock.travel_to(time)
       return unless block_given?
 
       begin
         yield
       ensure
-        clock.set(Clock.time_at(before))
+        clock.travel_to(Time.at(before))
       end
     end
 
-    # The clock already stands still, so this is all freeze_time has left to do.
+    # A clock that stood still would hand the same time to everything read from it,
+    # and rows written one after the other would be twins. No real run is like that.
     def freeze_time
-      yield if block_given?
+      raise DefinitionError,
+        "freeze_time은 쓸 수 없습니다. Proven의 시계는 멈추지 않습니다: 읽을 때마다 1마이크로초씩 흐르고(그래서 나중에 쓴 행이 더 나중 시각을 갖습니다), " \
+        "travel / travel_to로만 크게 움직입니다. 같은 시각을 두 번 쓰려면 변수에 담아 쓰고(now = Time.current), " \
+        "시각을 비교하는 단언은 '같다' 대신 '이전이다/이후다'나 초 단위 비교로 적으세요."
     end
 
     def travel_back
-      raise DefinitionError, "travel_back / unfreeze_time은 쓸 수 없습니다. Proven에서는 시계가 늘 멈춰 있고, 걸음마다 Proven이 되돌립니다."
+      raise DefinitionError, "travel_back / unfreeze_time은 쓸 수 없습니다. Proven의 시계는 걸음마다 Proven이 맞춰 놓습니다."
     end
     alias unfreeze_time travel_back
 

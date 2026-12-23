@@ -1,7 +1,6 @@
 # 앱의 Order.ship_oldest! 와 Order.cancel_latest! 는 주문을 만든 시각(created_at)으로 줄을 세운다.
-# 이 증명은 시계를 보내지 않는다. 멈춘 시계에서는 모든 주문이 같은 시각에 만들어지므로, 실제 앱이라면
-# 서로 달랐을 시각이 같아져 줄 세우기가 실제와 달라진다. 그 세계에서 나온 결과는 증명도 반례도 아니다.
-# (시계를 보내는 올바른 꼴은 앱의 test/proofs/fulfillment_proof.rb)
+# 이 증명은 시계를 보내지 않는다(travel 없음). Proven의 시계는 읽을 때마다 조금씩 흐르므로, 나중에 만든 주문은
+# 실제 앱에서처럼 더 나중 시각을 갖는다. 그래서 시각으로 줄을 세우는 코드도 그대로 확인된다.
 class TimeTiesProof < Proven::Proof
   setup do
     @buyer = User.create!(name: "buyer")
@@ -27,6 +26,10 @@ class TimeTiesProof < Proven::Proof
 
   bound "주문은 2건까지" do
     Order.count <= 2
+  end
+
+  always "만든 시각은 만든 순서대로다" do
+    Order.order(:id).each_cons(2).all? { |earlier, later| earlier.created_at < later.created_at }
   end
 
   sometimes "두 주문이 모두 배송된다" do

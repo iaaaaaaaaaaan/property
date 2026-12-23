@@ -28,8 +28,12 @@ module Proven
     # How many states are each gone through once more by a process that has done
     # nothing else: every state of a world this small, and of a larger one this
     # many and one in FRESH_SHARE of the rest.
+    # From how many states on a search that ran into a limit says what varied most.
+    VARIED_FROM = 30
     FRESH_STARTS = 24
     FRESH_SHARE = 50
+    # Microseconds the clock moves on at each reading in those processes (see fresh_start).
+    STRIDE = 3
     # Problems that mean the world did not run as the real app would: time did not
     # pass as real time does, or a store outside the process handed one run what
     # another had left there. What such a world shows is taken neither as a proof
@@ -142,7 +146,8 @@ module Proven
           candidates: @candidates, witnesses: @witnesses, check_errors: @check_errors, cut: @cut,
           job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
           closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
-          root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users
+          root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users,
+          shape_count: @shapes&.size, limited: @limited
         }
       end
 
@@ -239,11 +244,9 @@ module Proven
         state_key(@database.snapshot)
       end
 
-      # What makes two states the same state: every row of every table, the id
-      # counters, the clock, and the scene (the jobs waiting on the queue, the
-      # proof's own variables, its browser, the locale and time zone in force).
+      # See Runtime#state_key.
       def state_key(snapshot)
-        [snapshot.key, @clock.reading, @runtime.scene_key]
+        @runtime.state_key(snapshot)
       end
 
       # Takes every step out of +node+. Returns false if exploring must stop.
@@ -296,7 +299,7 @@ module Proven
             inspect_state(target)
             return true
           when nil then return false
-          else outside = @beyond[key] = Outside.new(snapshot, key[1], @runtime.scene, answer)
+          else outside = @beyond[key] = Outside.new(snapshot, @clock.reading, @runtime.scene, answer)
           end
         end
 
@@ -405,9 +408,10 @@ module Proven
 
       # +key+ was taken right after the step, before any check block ran.
       def add_node(snapshot, key, parent, step)
-        node = Node.new(@nodes.size, snapshot, key[1], @runtime.scene, key, parent&.id, step, parent ? parent.depth + 1 : 0, [])
+        node = Node.new(@nodes.size, snapshot, @clock.reading, @runtime.scene, key, parent&.id, step, parent ? parent.depth + 1 : 0, [])
         @nodes << node
         @index[node.key] = node
+        (@shapes ||= {})[@runtime.shape_key(snapshot)] = true
         node
       end
 
@@ -416,7 +420,7 @@ module Proven
       # redraw_tokens).
       def go(state)
         @database.restore(state.snapshot)
-        @clock.set(Clock.time_at(state.clock)) unless @clock.reading == state.clock
+        @clock.put(state.clock)
         scene = state.scene
         if @variants && state.is_a?(Node) && @variants.key?(state.id)
           scene = Runtime::Scene.new(scene.jobs, scene.variables, @variants[state.id], scene.ambient)
@@ -443,6 +447,7 @@ module Proven
         return false unless reason
 
         @stopped = reason
+        @limited = true
         @complete_depth = node.depth
         true
       end
@@ -620,45 +625,70 @@ module Proven
       KEPT_IN_PROCESS = "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
         "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요."
 
+      # The clock of such a process moves on by STRIDE microseconds a reading instead
+      # of one. States were told apart by which second a time lies in and by which
+      # of two times is the earlier (see Timeline); an app that makes something of
+      # the distance between two readings, or of the digits below the second, ends
+      # a step differently now. If it does, the visit is made once more at the
+      # usual pace, to tell that from state kept in the process.
       def fresh_start(node, transitions)
         before = @problems.size
         runs = 0
         guarded do
           go(node)
           load_like_the_search
-          go(node)
-          if (changed = changed_answer(node, properties(:bound)))
-            problem(changed.kind == :bound ? :unsteady_bound : :unrepeatable,
-              "#{FRESH}확인 블록 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
-            next
-          end
-
-          go(node)
-          unless @runtime.steps.map(&:key) == @steps[node.id].map(&:key)
-            problem(:unrepeatable, "#{FRESH}행동의 인자로 고를 값의 목록이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
-            next
-          end
-
-          transitions.each do |transition|
-            go(node)
-            outcome = @runtime.perform(transition.step, fresh_job_id: true)
-            runs += 1
-            next if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
-
-            problem(:unrepeatable,
-              "#{FRESH}걸음 #{transition.step}의 결과가 탐색 때와 달랐습니다.#{unlike(transition, outcome)} #{KEPT_IN_PROCESS}",
-              path_to(node) + [transition.step])
-            break
+          @clock.stride = STRIDE
+          runs = visit_afresh(node, transitions)
+          if @problems.size > before
+            found = @problems.slice!(before..)
+            @clock.stride = 1
+            visit_afresh(node, transitions)
+            if @problems.size == before
+              problem(:unrepeatable,
+                "시계가 한 번 읽을 때마다 흐르는 시간을 1마이크로초에서 #{STRIDE}마이크로초로 바꿨더니 결과가 달라졌습니다. " \
+                "#{found.first.message.delete_prefix(FRESH).split(KEPT_IN_PROCESS).first.to_s.strip} " \
+                "앱이 두 시각 사이의 거리(마이크로초)나 초 아래 숫자 자체에 기대고 있습니다. Proven은 시각을 '몇 초인가'와 " \
+                "'둘 중 어느 쪽이 먼저인가'로만 구별하므로, 그런 코드가 있는 세계는 다 봤다고 말할 수 없습니다.",
+                found.first.path)
+            end
           end
         end
         note_unseen
         [@problems.drop(before), runs]
       end
 
+      # Returns how many steps were taken.
+      def visit_afresh(node, transitions)
+        go(node)
+        if (changed = changed_answer(node, properties(:bound)))
+          problem(changed.kind == :bound ? :unsteady_bound : :unrepeatable,
+            "#{FRESH}확인 블록 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
+          return 0
+        end
+
+        go(node)
+        unless @runtime.steps.map(&:key) == @steps[node.id].map(&:key)
+          problem(:unrepeatable, "#{FRESH}행동의 인자로 고를 값의 목록이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
+          return 0
+        end
+
+        transitions.each_with_index do |transition, taken|
+          go(node)
+          outcome = @runtime.perform(transition.step, fresh_job_id: true)
+          next if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
+
+          problem(:unrepeatable,
+            "#{FRESH}걸음 #{transition.step}의 결과가 탐색 때와 달랐습니다.#{unlike(transition, outcome)} #{KEPT_IN_PROCESS}",
+            path_to(node) + [transition.step])
+          return taken + 1
+        end
+        transitions.size
+      end
+
       # What came out differently this time, for the developer who has to find out why.
       def unlike(transition, outcome)
         first = transition.outcome
-        unless [outcome.kind, outcome.error, outcome.message] == [first.kind, first.error, first.message]
+        unless outcome.signature.first(3) == first.signature.first(3)
           return " 탐색 때는 '#{ending(first)}', 이번에는 '#{ending(outcome)}'."
         end
         unless outcome.seen == first.seen
@@ -682,7 +712,7 @@ module Proven
         return "" unless expected
 
         places = @database.difference(expected, actual)
-        places = ["데이터베이스 밖(큐에서 기다리는 작업, 증명의 변수, 쿠키)"] if places.empty?
+        places = ["데이터베이스 밖(큐에서 기다리는 작업, 증명의 변수, 쿠키)이거나 같은 초 안에 있는 시각들의 앞뒤 순서"] if places.empty?
         " 달랐던 곳: #{places.join(", ")}."
       end
 
@@ -822,16 +852,10 @@ module Proven
             when :database_chance
               "앱이 데이터베이스에게 무작위 값을 요청했습니다(#{shown}). 실행할 때마다 달라질 수 있는 결과로는 모든 경우를 다 봤다고 말할 수 없습니다."
             when :time_ties
-              (if more[1]
-                "앱이 시각 열 #{more[0]}(으)로 정렬했는데(#{shown}), 그 열의 값이 같은 행이 여럿 있었습니다(#{more[1]}). "
-              else
-                "앱이 시각 열 #{more[0]}(으)로 정렬한 뒤(#{shown}), 같은 블록에서 그 표의 행을 고치거나 지우거나 되돌렸습니다. " \
-                "정렬하던 순간에 시각이 같은 행이 있었는지 Proven이 볼 수 없습니다. "
-              end) +
-              "시각이 같은 행들 사이의 순서는 데이터베이스가 정해 주지 않습니다. 그리고 Proven의 시계는 멈춰 있어서, 실제로는 " \
-              "서로 다른 시각에 만들어질 행들이 여기서는 같은 시각을 갖습니다. 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
-              "시각으로 순서를 정하는 코드를 확인하려면 setup에서 시각을 서로 다르게 주고(예: 행을 만드는 사이에 travel 1.minute), " \
-              "행을 만드는 행동도 travel로 시작하세요."
+              "시각 열 #{shown}은(는) 초 아래를 여섯 자리(마이크로초)까지 담지 못하게 선언되어 있는데, 그 열의 값이 같은 행이 둘 이상 생겼습니다(#{more[0]}). " \
+              "Proven의 시계는 읽을 때마다 1마이크로초씩만 흐르기 때문에, 실제로는 서로 다른 시각에 쓰일 행들이 이 열에서는 같은 시각을 갖습니다. " \
+              "어느 쪽이 먼저인지에 기대는 코드를 실제와 다르게 실행했을 수 있어서, 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
+              "행을 쓰는 행동을 travel 1.second로 시작하거나, 열을 datetime(6)으로 바꾸면 확인할 수 있습니다."
             when :cache
               "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 캐시의 값은 데이터베이스 밖의 " \
               "상태라서 Proven이 걸음마다 되돌리지 못하고, 언제 채워졌는지에 따라 결과가 달라집니다. " \
@@ -1085,7 +1109,7 @@ module Proven
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
             @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit,
-            @fresh_runs, @redrawn
+            @fresh_runs, @redrawn, @shape_count, (varied if @limited)
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },
@@ -1238,6 +1262,29 @@ module Proven
           notes << "이 세계는 시작 상태에서 한 발짝도 움직이지 않았습니다. '증명됨'은 시작 상태 하나에 대한 말일 뿐입니다."
         end
         notes
+      end
+
+      # For a search that ran into a limit: the parts of the state that took the most
+      # different values, with how many. A world does not come to an end while
+      # something in it keeps taking values it has not had before; this is where to
+      # look for it. (Times count by their second here, so that the order of times
+      # alone does not show up as "ever new".)
+      def varied
+        return nil if @nodes.size < VARIED_FROM
+
+        seen = Hash.new { |hash, part| hash[part] = {} }
+        @nodes.each do |node|
+          node.snapshot.images.each do |image|
+            image.profiles.each { |table, profile| seen["#{table} 표의 내용"][profile.skeleton.hash] = true }
+            image.sequences.to_a.each { |_, table, value| seen["#{table} 표의 다음 id"][value] = true }
+          end
+          scene = node.scene
+          scene.variables.each { |name, value| seen["증명의 변수 #{name}"][Timeline.of(value).skeleton.hash] = true }
+          seen["큐에서 기다리는 작업"][scene.jobs.map { |job| job.profile.skeleton }.sort.hash] = true
+          seen["브라우저의 쿠키"][Timeline.of(scene.browser.key).skeleton.hash] = true if scene.browser
+          seen["시계(몇 초인가)"][node.clock[0]] = true
+        end
+        seen.map { |part, values| [part, values.size] }.select { |_, count| count > 1 }.max_by(3) { |_, count| count }
       end
 
       # ---- small things ------------------------------------------------------

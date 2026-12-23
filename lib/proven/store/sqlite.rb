@@ -22,8 +22,7 @@ module Proven
 
       # +clock_defaults+: { table => [columns] } for columns the database itself
       # fills with the current time when an INSERT leaves them out.
-      # +time_columns+: { table => [columns] } for columns that hold a date and time.
-      attr_reader :path, :tables, :clock_defaults, :time_columns
+      attr_reader :path, :tables, :clock_defaults
 
       def initialize(db_config, internal_tables:)
         database = db_config.database.to_s
@@ -69,6 +68,7 @@ module Proven
           version = data_version
           tables = {}
           parts = {}
+          profiles = {}
           sequences = header = nil
           db.transaction(:deferred) do
             unless schema_version == @schema_version
@@ -78,7 +78,7 @@ module Proven
             end
 
             @tables.each do |table|
-              tables[table.name], parts[table.name] = intern(table.name, db.execute(table.select_sql))
+              tables[table.name], parts[table.name], profiles[table.name] = intern(table.name, db.execute(table.select_sql))
             end
             unless (now = read_untracked) == @untracked
               changed = @untracked_tables.reject { |table| now[table] == @untracked[table] }
@@ -90,7 +90,7 @@ module Proven
             header = read_header
           end
           @version = version
-          build_image(tables, parts, sequences, header)
+          build_image(tables, parts, profiles, sequences, header)
         end
       end
 
@@ -98,8 +98,9 @@ module Proven
       def blank
         tables = {}
         parts = {}
-        @tables.each { |table| tables[table.name], parts[table.name] = intern(table.name, []) }
-        build_image(tables, parts, [].freeze, @header)
+        profiles = {}
+        @tables.each { |table| tables[table.name], parts[table.name], profiles[table.name] = intern(table.name, []) }
+        build_image(tables, parts, profiles, [].freeze, @header)
       end
 
       # True if another connection (that is, the app) has committed a change since
@@ -276,7 +277,7 @@ module Proven
           @untracked = read_untracked
           @has_sequences = @schema.any? { |type, name, *| type == "table" && name == "sqlite_sequence" }
           @clock_defaults = {}
-          @time_columns = {}
+          @coarse = {}
           @tables = @schema
             .select { |type, name, *| type == "table" && !name.start_with?("sqlite_") && !@internal_tables.include?(name) }
             .map { |_, name, _, sql| build_table(name, sql.to_s) }
@@ -297,8 +298,12 @@ module Proven
 
           clocked = info.select { |column| column[4].to_s.match?(CLOCK) }.map { |column| column[1] }
           @clock_defaults[name] = clocked.freeze unless clocked.empty?
-          timed = info.select { |column| column[6] == 0 && column[2].to_s.match?(/datetime|timestamp/i) }.map { |column| column[1] }
-          @time_columns[name] = timed.freeze unless timed.empty?
+          # A date-and-time column declared with fewer than six digits after the
+          # second cannot tell apart two readings of Proven's clock (see Timeline).
+          coarse = columns.each_with_index.select do |column, _|
+            info.find { |entry| entry[1] == column }[2].to_s.match?(/(?:datetime|timestamp)\s*\(\s*[0-5]\s*\)/i)
+          end
+          @coarse[name] = coarse.to_h { |column, position| [position + 1, column] }.freeze unless coarse.empty?
 
           # An INTEGER PRIMARY KEY column is the rowid itself. Otherwise the hidden
           # rowid is part of the state too: it decides the order of unordered scans.
@@ -317,8 +322,9 @@ module Proven
           )
         end
 
-        def build_image(tables, parts, sequences, header)
-          Snapshot::Image.new(tables.freeze, sequences, header, Marshal.dump([parts.values, sequences, header]).freeze, parts.freeze)
+        def build_image(tables, parts, profiles, sequences, header)
+          Snapshot::Image.new(tables.freeze, sequences, header, Marshal.dump([parts.values, sequences, header]).freeze,
+            parts.freeze, profiles.freeze)
         end
 
         def data_version
@@ -365,7 +371,10 @@ module Proven
         # to the app - they are different values.
         def intern(name, rows)
           exact = Marshal.dump(rows)
-          @interned[name][exact] ||= [rows.each(&:freeze).freeze, exact.freeze].freeze
+          @interned[name][exact] ||= begin
+            exact.freeze
+            [rows.each(&:freeze).freeze, exact, Timeline.of_rows(rows, exact, @coarse[name] || Timeline::NONE)].freeze
+          end
         end
 
         # Copies every page of +source+ over +destination+ (SQLite's online backup).

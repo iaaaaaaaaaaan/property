@@ -13,8 +13,9 @@ module Proven
     # values in column order. +header+ holds the numbers an app can keep in the
     # file's header. +exact+ is the whole content as one string, in which values
     # that Ruby calls equal but SQLite does not (text and blob, 0.0 and -0.0, 1 and
-    # 1.0) stay different; +parts+ is the same for each table on its own.
-    Image = Struct.new(:tables, :sequences, :header, :exact, :parts)
+    # 1.0) stay different; +parts+ is the same for each table on its own, and
+    # +profiles+ is each table with its times taken out (see Timeline).
+    Image = Struct.new(:tables, :sequences, :header, :exact, :parts, :profiles)
 
     attr_reader :images, :key
 
@@ -30,6 +31,11 @@ module Proven
 
     def hash
       key.hash
+    end
+
+    # Every table's rows with their times taken out, across all databases.
+    def profiles
+      @profiles ||= images.flat_map { |image| image.profiles.values }.freeze
     end
 
     # { "accounts" => 2, ... } for the tables that hold at least one row.

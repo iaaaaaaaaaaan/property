@@ -31,7 +31,7 @@ class CouponProof < Proven::Proof
 
   # 시계는 끝없이 흐를 수 있으므로, 만료일 다음 날까지만 살펴봅니다.
   bound "1월 4일까지" do
-    Time.current <= Time.utc(2027, 1, 4)
+    Time.current < Time.utc(2027, 1, 5)
   end
 
   always "쿠폰은 한도보다 많이 쓰이지 않는다" do

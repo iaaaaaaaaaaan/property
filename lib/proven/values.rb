@@ -192,11 +192,13 @@ module Proven
         if argument.key?("_aj_globalid")
           argument["_aj_globalid"].to_s.split("/").last(2).join("#")
         elsif argument.key?("_aj_serialized")
-          argument.fetch("value", argument.except("_aj_serialized")).inspect
+          value = argument.fetch("value", argument.except("_aj_serialized"))
+          (value.is_a?(String) ? Timeline.whole(value) : value).inspect
         else
           pairs = argument.reject { |key, _| key.to_s.start_with?("_aj_") }
           "{#{pairs.map { |key, value| "#{key}: #{show_job_argument(value)}" }.join(", ")}}"
         end
+      when String then Timeline.whole(argument).inspect
       else
         argument.inspect
       end

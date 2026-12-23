@@ -220,7 +220,36 @@ PLANTED = [
     refutes: "행동 redeem 안의 단언은 언제나 통과한다",
     recipe: %w[soft_delete redeem]
   },
-  # 아래 둘은 만든 시각으로 줄을 세운다. 주문마다 시계를 보내는 증명이라야 드러난다.
+  # 아래는 모두 만든 시각으로 줄을 세운다. 증명은 시계를 보내지 않는다(travel 없음): 나중에 만든 주문이 더 나중
+  # 시각을 갖는 것은 Proven의 시계가 읽을 때마다 흐르기 때문이다. 순서를 SQL로 고르든 Ruby에서 고르든 잡아야 한다.
+  {
+    name: "배송 순서가 거꾸로, Ruby에서 고름(max_by)",
+    file: "app/models/order.rb",
+    change: ["paid.order(:created_at).first&.ship!", "paid.max_by(&:created_at)&.ship!"],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 ship_oldest 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "배송 순서가 거꾸로, SQL 집계로 고름(maximum)",
+    file: "app/models/order.rb",
+    change: ["paid.order(:created_at).first&.ship!", "paid.where(created_at: paid.maximum(:created_at)).first&.ship!"],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 ship_oldest 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "배송 순서가 거꾸로, 열의 별칭으로 정렬",
+    file: "app/models/order.rb",
+    change: ["paid.order(:created_at).first&.ship!", %(paid.select("orders.*, orders.created_at AS placed").order("placed DESC").first&.ship!)],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 ship_oldest 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "가장 오래된 주문을 취소함, Ruby에서 고름(min_by)",
+    file: "app/models/order.rb",
+    change: [".order(created_at: :desc).first&.cancel!", ".min_by(&:created_at)&.cancel!"],
+    proof: "fulfillment_proof.rb", reenact: "fulfillment.rb",
+    refutes: "행동 cancel_latest 안의 단언은 언제나 통과한다"
+  },
   {
     name: "배송 순서가 거꾸로(가장 최근 주문이 먼저 나감)",
     file: "app/models/order.rb",
@@ -298,6 +327,44 @@ CACHED_ADMIN_CHECK = %(current_user && Rails.cache.fetch("admin_ids", expires_in
 #   reenact, refutes: 그 성질의 반례가 나와야 하고, 그 걸음을 Proven 없이 밟아도 깨져야 한다(버그 없는 앱에서는 깨지지 않아야 한다).
 # 탐색은 프로세스 하나에서 상태를 되돌려 가며 하므로 숨은 상태가 있으면 믿을 수 없다. 그때 Proven은 실제 실행을
 # 하나씩 따로 해 보고, 거기서 깨지는 것을 찾으면 반례로 보고한다. 찾지 못하면 모름이다.
+# 가장 오래된/최근 주문을 SQL의 ORDER BY 대신 Ruby에서 created_at을 비교해 고른다. 하는 일은 같다.
+RUBY_SIDE_ORDER = [
+  { file: "app/models/order.rb", change: ["paid.order(:created_at).first&.ship!", "paid.min_by(&:created_at)&.ship!"] },
+  { file: "app/models/order.rb", change: [".order(created_at: :desc).first&.cancel!", ".max_by(&:created_at)&.cancel!"] }
+].freeze
+
+# Rails의 조건부 GET. ETag는 문서의 cache_key_with_version, 곧 고친 시각(마이크로초까지)에서 나온다.
+CONDITIONAL_GET = [
+  {
+    file: "app/controllers/documents_controller.rb",
+    change: [
+      "    render json: document_json(document)\n  end\n\n  def update",
+      "    render json: document_json(document) if stale?(document)\n  end\n\n  def update"
+    ]
+  }
+].freeze
+
+# 보낸 시각을 초 단위로만 적는 표.
+NOTICES = {
+  add: {
+    "app/models/notice.rb" =>
+      "# A notice sent to everybody. The newest one is shown first.\nclass Notice < ApplicationRecord\n" \
+      "  def self.latest\n    order(:sent_at).last\n  end\nend\n"
+  },
+  changes: [
+    {
+      file: "db/schema.rb",
+      change: [
+        %(  create_table "orders", force: :cascade do |t|\n),
+        %(  create_table "notices", force: :cascade do |t|\n    t.string "text", null: false\n) +
+          %(    t.datetime "sent_at", precision: 0, null: false\n  end\n\n) +
+          %(  create_table "orders", force: :cascade do |t|\n)
+      ]
+    }
+  ],
+  prepare: [%w[bin/rails db:schema:load]]
+}.freeze
+
 TRAPS = [
   {
     name: "클래스 수준 메모이제이션(관리자 목록)",
@@ -395,6 +462,80 @@ TRAPS = [
     proofs: ["drain_proof.rb"], exit: 2,
     verdicts: { "취소된 주문에는 적립 기록이 없다" => "unknown" },
     says: "그 자리에서 실행됐습니다"
+  },
+  # ---- 시각의 순서 ---------------------------------------------------------------------
+  # 아래 올바른 앱들은 실제 앱에서(Proven 없이) 올바르게 동작하는지부터 확인하고(truth), 그 판정과 맞는지 본다.
+  {
+    name: "가장 오래된·최근 주문을 Ruby에서 고르는 올바른 앱(min_by/max_by): 시각이 같아져서 틀렸다고 하지 않는다",
+    changes: RUBY_SIDE_ORDER, truth: ["ruby_order_truth.rb", false],
+    proofs: ["ruby_order_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: {
+      "기다리는 결제 주문보다 나중에 들어온 주문이 먼저 배송되는 일은 없다" => "proved_within_bounds",
+      "행동 ship_oldest 안의 단언은 언제나 통과한다" => "proved_within_bounds",
+      "행동 cancel_latest 안의 단언은 언제나 통과한다" => "proved_within_bounds"
+    }
+  },
+  {
+    # JSON의 시각은 밀리초까지, 데이터베이스의 시각은 마이크로초까지다. 초에 딱 떨어지는 시계에서는 둘이 같아 보인다.
+    name: "밀리초까지만 보여 준 시각을 마이크로초까지 적힌 시각과 견주는 낙관적 잠금(정직한 고치기를 늘 거절한다)",
+    changes: [
+      {
+        file: "app/controllers/documents_controller.rb",
+        change: [
+          "    return head :forbidden unless document.editable_by?(current_user)\n\n    document.update!(",
+          "    return head :forbidden unless document.editable_by?(current_user)\n" \
+          "    if params[:seen_updated_at].present? && document.updated_at != Time.iso8601(params[:seen_updated_at])\n" \
+          "      return head :conflict\n    end\n\n    document.update!("
+        ]
+      },
+      {
+        file: "app/controllers/documents_controller.rb",
+        change: ["confidential: document.confidential }", "confidential: document.confidential, updated_at: document.updated_at }"]
+      }
+    ],
+    proofs: ["edit_proof.rb"], exit: 1,
+    verdicts: { "행동 edit 안의 단언은 언제나 통과한다" => "refuted" },
+    reenact: "edit_trace.rb", refutes: "행동 edit 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "고친 적이 있는지를 시각으로 아는 올바른 앱(updated_at > created_at)",
+    changes: [
+      {
+        file: "app/controllers/documents_controller.rb",
+        change: ["confidential: document.confidential }", "confidential: document.confidential, edited: document.updated_at > document.created_at }"]
+      }
+    ],
+    truth: ["edited_truth.rb", false],
+    proofs: ["edited_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "행동 look 안의 단언은 언제나 통과한다" => "proved", "행동 rename 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
+    name: "조건부 GET(stale?)을 쓰는 올바른 앱: 고쳐도 고친 시각이 그대로라서 304를 준다고 하지 않는다",
+    changes: CONDITIONAL_GET, truth: ["conditional_get_truth.rb", false],
+    proofs: ["conditional_get_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: {
+      "행동 fetch 안의 단언은 언제나 통과한다" => "proved_within_bounds",
+      "행동 rename 안의 단언은 언제나 통과한다" => "proved_within_bounds",
+      "브라우저가 304를 받는다" => "proved"
+    }
+  },
+  {
+    # ETag는 고친 시각에서 나온 값이라 고칠 때마다 전에 없던 값이 된다.
+    name: "같은 앱, 고치는 횟수에 범위가 없는 증명: 닫히지 않는 세계에서 무엇이 계속 새 값을 갖는지 알려 준다",
+    changes: CONDITIONAL_GET, proofs: ["conditional_get_endless_proof.rb"], options: ["--max-states", "150"], exit: 2,
+    tally: { "unknown" => 2 }, says: ["상태마다 값이 가장 여러 가지였던 것", "증명의 변수 @etag", "bound로 범위를 정해"]
+  },
+  {
+    name: "초 단위로 선언된 시각 열(datetime precision: 0)로 최근 것을 고르는 앱, 시계를 보내지 않는 증명: 증명도 반례도 아니다",
+    **NOTICES, proofs: ["coarse_time_proof.rb"], exit: 2,
+    verdicts: { "가장 최근 알림은 가장 나중에 보낸 알림이다" => "unknown" },
+    says: ["마이크로초)까지 담지 못하게 선언", "travel 1.second"]
+  },
+  {
+    name: "같은 앱, 알림을 보낼 때마다 시계를 1초 보내는 증명: 판정한다",
+    **NOTICES, truth: ["coarse_truth.rb", false],
+    proofs: ["coarse_travel_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "가장 최근 알림은 가장 나중에 보낸 알림이다" => "proved" }
   },
   {
     name: "만료되는 세션 쿠키(expire_after): 올바른 앱을 Proven 탓으로 모름이라고 하지 않는다",
@@ -588,9 +729,14 @@ SCENARIOS = [
     verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "답이 달랐습니다"
   },
   {
-    file: "time_ties_proof.rb", exit: 2,
-    why: "멈춘 시계 때문에 같아진 시각으로 앱이 줄을 세우면, 그 세계의 결과는 증명도 반례도 아니다",
-    tally: { "unknown" => 3 }, says: "값이 같은 행이 여럿"
+    file: "time_ties_proof.rb", exit: 0,
+    why: "시계를 보내지 않아도 나중에 만든 행이 더 나중 시각을 갖는다: 시각으로 줄을 세우는 올바른 앱이 증명된다",
+    verdicts: {
+      "만든 시각은 만든 순서대로다" => "proved_within_bounds", "두 주문이 모두 배송된다" => "proved",
+      "행동 ship_oldest 안의 단언은 언제나 통과한다" => "proved_within_bounds",
+      "행동 cancel_latest 안의 단언은 언제나 통과한다" => "proved_within_bounds"
+    },
+    says: "시각의 앞뒤 순서만 다른 상태를 하나로 치면"
   },
   {
     file: "sql_clock_proof.rb", exit: 2,
@@ -799,7 +945,8 @@ SCENARIOS = [
   {
     file: "cut_count_proof.rb", exit: 0,
     why: "범위 밖으로 나간 실행이 몇 번인지 알린다",
-    verdicts: { "계좌가 있다" => "proved_within_bounds" }, says: "범위 밖으로 나간 실행 25번"
+    # (상태는 여섯: 잔액 0~4와, 다른 값이었다가 0으로 돌아온 상태. 뒤의 것은 고친 시각이 만든 시각보다 나중이다.)
+    verdicts: { "계좌가 있다" => "proved_within_bounds" }, says: "범위 밖으로 나간 실행 30번"
   },
   {
     file: "cut_assert_proof.rb", exit: 1,
@@ -888,14 +1035,39 @@ SCENARIOS = [
 
   # ---- 시계 -----------------------------------------------------------------------------
   {
-    file: "fractional_clock_proof.rb", exit: 0,
-    why: "1초보다 잘게 움직인 시계도 정확히 되돌린다",
-    verdicts: { "시계는 문서에 적힌 횟수만큼만 0.25초씩 흘렀다" => "proved", "0.75초가 흐른다" => "proved" }
+    file: "ticking_clock_proof.rb", exit: 0,
+    why: "시계는 읽을 때마다 흐른다: 기록된 시각은 서로 다르고 순서대로이며, 그래도 세계는 닫힌다",
+    verdicts: {
+      "기록된 시각은 지금보다 앞이다" => "proved", "같은 시각이 두 번 기록되지 않는다" => "proved",
+      "주문을 고친 시각은 만든 시각보다 뒤다" => "proved", "시계는 같은 초 안에 있다" => "proved",
+      "먼저 만든 주문이 나중에 배송된다" => "proved", "먼저 만든 주문이 먼저 배송된다" => "proved"
+    }
   },
   {
-    file: "frozen_clock_proof.rb", exit: 0,
-    why: "시계는 멈춰 있어서, 시각을 기록하는 행동도 닫히고 증명된다",
-    verdicts: { "기록된 시각은 멈춘 시계의 시각이다" => "proved", "시각이 기록된다" => "proved" }
+    file: "fractional_clock_proof.rb", exit: 0,
+    why: "1초보다 잘게 보낸 시계: with_usec를 주면 그 시각을 지난 때로 가고, 안 주면 Rails 테스트처럼 초 아래를 버린다",
+    verdicts: {
+      "시계는 문서에 적힌 횟수만큼 0.25초 이상 흘렀다" => "proved", "흐른 시간은 횟수만큼의 초를 넘지 않는다" => "proved",
+      "0.75초 넘게 흐른다" => "proved", "행동 truncated 안의 단언은 언제나 통과한다" => "proved"
+    }
+  },
+  {
+    file: "freeze_time_proof.rb", exit: 2,
+    why: "freeze_time은 받아 주지 않고 까닭과 대신 쓸 것을 알려 준다(멈춘 시계에서는 나중에 쓴 행이 먼저 쓴 행과 같은 시각을 갖는다)",
+    verdicts: unknown.("계좌가 있다"), says: ["freeze_time은 쓸 수 없습니다", "변수에 담아 쓰고"]
+  },
+  {
+    file: "stride_proof.rb", exit: 2,
+    why: "앱이 두 시각 사이의 거리(마이크로초)에 기대면, 시계가 흐르는 폭을 바꿔 다시 실행해서 알아채고 모름이라고 한다",
+    verdicts: unknown.("문서가 있다"), says: "두 시각 사이의 거리"
+  },
+  {
+    file: "due_fraction_proof.rb", exit: 0,
+    why: "예약 시각에 초 아래 자리가 있는 작업도 예약 시각보다 먼저 실행하지 않는다",
+    verdicts: {
+      "작업은 예약 시각보다 먼저 실행되지 않는다" => "proved", "작업이 실행된다" => "proved",
+      "작업이 실행된 때는 예약 시각에서 1초를 넘기지 않았다" => "proved"
+    }
   },
   {
     file: "travel_block_proof.rb", exit: 1,
@@ -941,9 +1113,9 @@ SCENARIOS = [
   },
   {
     file: "job_scheduled_proof.rb", exit: 0,
-    why: "예약된 작업은 시계를 예약 시각으로 옮긴 뒤에 실행하고, 그렇게 했다고 알린다",
+    why: "예약된 작업은 시계를 예약 시각을 지난 때로 옮긴 뒤에 실행하고, 그렇게 했다고 알린다",
     verdicts: { "예약한 작업은 예약 시각보다 먼저 실행되지 않는다" => "proved", "예약한 작업이 실행된다" => "proved" },
-    says: "시계를 그 예약 시각으로 옮김"
+    says: "시계를 그 예약 시각을 막 지난 때로 옮김"
   },
 
   # ---- 상태를 정확히 구별하는가 -------------------------------------------------------------

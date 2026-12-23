@@ -105,22 +105,52 @@ Dir.mktmpdir("proven-engine") do |directory|
   store.close
   app.close
 
-  # 시각 열과, 같은 시각을 가진 행.
+  # 시각: 두 상태를 구별할 때 시각은 "몇 초인가"와 "다른 시각들과의 앞뒤"로만 센다(Timeline).
   timed, timed_config = scratch(directory, "timed", [
     %(CREATE TABLE "events" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "name" varchar, "created_at" datetime(6) NOT NULL, "seen_at" datetime(6), "day" date)),
-    %(CREATE TABLE "plain" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "n" integer))
+    %(CREATE TABLE "coarse" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "at" datetime(0), "fine" datetime(6)))
   ])
   timed_store = Proven::Store::Sqlite.new(timed_config, internal_tables: [])
   timed_database = Proven::Database.new([timed_store])
-  check.call "시각을 담는 열(datetime)을 알아본다", timed_database.time_columns == { "events" => %w[created_at seen_at] }
-  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('a', '2027-01-01 00:00:00.000000')))
-  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('b', '2027-01-01 00:00:01.000000')))
-  apart = timed_database.snapshot
-  check.call "시각이 모두 다르면 같은 시각이 없다고 한다", timed_database.tie(apart, "events", "created_at").nil?
-  check.call "NULL끼리는 같은 시각으로 치지 않는다", timed_database.tie(apart, "events", "seen_at").nil?
-  timed.execute(%(INSERT INTO "events" ("name", "created_at") VALUES ('c', '2027-01-01 00:00:01.000000')))
-  together = timed_database.snapshot
-  check.call "두 행의 시각이 같으면 그 값을 찾아낸다", timed_database.tie(together, "events", "created_at") == "2027-01-01 00:00:01.000000"
+  timeline = Proven::Timeline
+  identity = lambda do |count = 100|
+    snapshot = timed_database.snapshot
+    ranks = timeline.ranks(snapshot.profiles)
+    snapshot.profiles.map { |profile| timeline.key(profile, ranks, count) }
+  end
+  timed.execute(%(INSERT INTO "events" ("name", "created_at", "seen_at", "day") VALUES ('a', '2027-01-01 00:00:00.000003', NULL, '2027-01-01')))
+  timed.execute(%(INSERT INTO "events" ("name", "created_at", "seen_at", "day") VALUES ('b', '2027-01-01 00:00:00.000009', '2027-01-01 00:00:00.000009', '2027-01-01')))
+  first = identity.call
+  exact_first = timed_database.snapshot
+  set = lambda do |a, b, seen = b|
+    timed.execute(%(UPDATE "events" SET "created_at" = '#{a}' WHERE "name" = 'a'))
+    timed.execute(%(UPDATE "events" SET "created_at" = '#{b}', "seen_at" = '#{seen}' WHERE "name" = 'b'))
+    identity.call
+  end
+  check.call "순서가 같으면 마이크로초가 달라도 같은 상태다",
+    set.call("2027-01-01 00:00:00.000040", "2027-01-01 00:00:00.000041") == first
+  check.call "그래도 저장해 둔 내용은 마이크로초까지 그대로다", timed_database.snapshot != exact_first
+  check.call "순서가 바뀌면 다른 상태다", set.call("2027-01-01 00:00:00.000041", "2027-01-01 00:00:00.000040") != first
+  check.call "같은 시각이던 둘이 달라지면 다른 상태다",
+    set.call("2027-01-01 00:00:00.000040", "2027-01-01 00:00:00.000041", "2027-01-01 00:00:00.000042") != first
+  check.call "두 시각이 같아지면 다른 상태다", set.call("2027-01-01 00:00:00.000005", "2027-01-01 00:00:00.000005") != first
+  check.call "초가 다르면 다른 상태다", set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:01.000009") != first
+  check.call "초에 딱 떨어지는 시각은 어떤 소수점 아래 시각과도 다르다",
+    set.call("2027-01-01 00:00:00", "2027-01-01 00:00:00.000009") != first
+  set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:00.000009")
+  check.call "시계가 내줄 수 없는 소수점 아래 값(읽은 횟수보다 큰 값)은 그 값 그대로 구별한다",
+    identity.call(5) != (set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:00.000010") && identity.call(5))
+  check.call "마이크로초보다 잘게 적힌 시각은 손대지 않는다",
+    timeline.split("2027-01-01T00:00:00.000000123Z").nil? && timeline.split("2027-01-01 00:00:00.000012") == ["2027-01-01 00:00:00", 12, ""]
+  check.call "작업과 변수 안의 시각도 같은 방법으로 센다",
+    timeline.of({ "enqueued_at" => "2027-01-01T00:00:00.000007000Z", "at" => [{ "time" => 1_800_000_000_000_012_000, "zone" => "UTC" }] }).fractions == [7, 12]
+  timed.execute(%(INSERT INTO "coarse" ("at", "fine") VALUES ('2027-01-01 00:00:00', '2027-01-01 00:00:00.000001')))
+  timed.execute(%(INSERT INTO "coarse" ("at", "fine") VALUES (NULL, '2027-01-01 00:00:00.000002')))
+  timed.execute(%(INSERT INTO "coarse" ("at", "fine") VALUES (NULL, '2027-01-01 00:00:00.000002')))
+  ties = -> { timed_database.snapshot.images.first.profiles.transform_values(&:tie).compact }
+  check.call "초 단위로 선언된 열: NULL끼리, 그리고 마이크로초 열의 같은 값은 문제 삼지 않는다", ties.call.empty?
+  timed.execute(%(INSERT INTO "coarse" ("at", "fine") VALUES ('2027-01-01 00:00:00', '2027-01-01 00:00:00.000004')))
+  check.call "초 단위로 선언된 열에 같은 시각이 둘 생기면 알아챈다", ties.call == { "coarse" => ["at", "2027-01-01 00:00:00"] }
   timed_store.close
   timed.close
 

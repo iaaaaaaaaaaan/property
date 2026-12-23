@@ -97,9 +97,9 @@ module Proven
           lines << "         작업: #{world.jobs.join(", ")} — 큐에 들어간 뒤 언제든, 다른 걸음들 사이 어느 순서로든 실행될 수 있다고 봄"
         end
         world.bounds.each { |bound| lines << "         범위: #{bound.inspect}인 상태만" }
-        lines << "         시계: #{world.clock.utc.strftime("%Y-%m-%d %H:%M:%S UTC")}에 멈춰 있음"
+        lines << "         시계: #{world.clock.utc.strftime("%Y-%m-%d %H:%M:%S UTC")}에서 시작. 읽을 때마다 1마이크로초씩 흐르고(나중에 쓴 것이 더 나중 시각), travel로만 크게 움직임"
         if world.scheduled_jobs
-          lines << "               예약된 작업을 실행할 때는 시계를 그 예약 시각으로 옮김(그 전의 중간 시각에 일어나는 일은 보지 않음)"
+          lines << "               예약된 작업을 실행할 때는 시계를 그 예약 시각을 막 지난 때로 옮김(그 전의 중간 시각에 일어나는 일은 보지 않음)"
         end
         lines
       end
@@ -115,6 +115,13 @@ module Proven
             "끝내지 못함"
           end
         lines = ["  탐색   상태 #{number(stats.states)}개, 실행 #{number(stats.transitions)}번, 가장 긴 경로 #{stats.longest_path}걸음. #{ending}"]
+        if stats.shapes && stats.shapes < stats.states
+          lines << "         (시각의 앞뒤 순서만 다른 상태를 하나로 치면 #{number(stats.shapes)}개입니다. 어느 일이 먼저 일어났는지가 시각에 남는 한, 그 순서도 상태입니다)"
+        end
+        if stats.varied && !stats.varied.empty?
+          lines << "         상태마다 값이 가장 여러 가지였던 것: #{stats.varied.map { |part, count| "#{part}(#{number(count)}가지)" }.join(", ")}"
+          lines << "         무언가가 전에 없던 값을 계속 갖는 동안에는 세계가 닫히지 않습니다. 그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요."
+        end
         stats.cut.each do |bound, count|
           lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다"
         end
@@ -272,6 +279,8 @@ module Proven
           },
           "search" => {
             "states" => stats.states,
+            "shapes" => stats.shapes,
+            "varied" => stats.varied,
             "transitions" => stats.transitions,
             "longest_path" => stats.longest_path,
             "closed" => stats.closed,

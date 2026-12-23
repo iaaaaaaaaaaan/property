@@ -34,8 +34,10 @@ module Proven
     end
 
     # A step nobody declared but the app set in motion: a worker picks up one of
-    # the waiting jobs and runs it. +job+ is the job without its random id.
-    JobStep = Struct.new(:job) do
+    # the waiting jobs and runs it. +job+ is the job without its random id; +key+
+    # says which of the waiting jobs it is, by what the job is and by where its
+    # times stand among the times of the state it waits in (see Timeline).
+    JobStep = Struct.new(:job, :key) do
       def to_s
         "(작업) #{Runtime.show_job(job)}"
       end
@@ -47,20 +49,13 @@ module Proven
       def recipe
         { "job" => job["job_class"], "arguments" => job["arguments"], "scheduled_at" => job["scheduled_at"] }
       end
-
-      def key
-        Values.exact(job)
-      end
     end
 
     # A job waiting on the queue. +shape+ is everything about it except the ids that
     # are drawn at random; two jobs of the same shape are interchangeable. +entry+
-    # is the job as Rails' test adapter keeps it.
-    Waiting = Struct.new(:shape, :entry) do
-      def key
-        Values.exact(shape)
-      end
-    end
+    # is the job as Rails' test adapter keeps it. +profile+ is the shape with its
+    # times taken out (see Timeline).
+    Waiting = Struct.new(:shape, :entry, :profile)
 
     # See the class comment. A scene is never changed once made.
     Scene = Struct.new(:jobs, :variables, :browser, :ambient)
@@ -86,8 +81,10 @@ module Proven
     # that got different answers were not the same run, even if both ran to their
     # end and left the same state behind.
     Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen) do
+      # (A time in a message is told to the second: the fraction below it only
+      # says how often the clock had been read by then.)
       def signature
-        [kind, error, message, assertions, seen]
+        [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen]
       end
 
       def completed?
@@ -127,10 +124,6 @@ module Proven
     # belonging to one connection only. Neither can be followed.
     CHANCE = /\b(?:random|randomblob)\s*\(/i
     ELSEWHERE = /\A\s*ATTACH\b|\bCREATE\s+TEMP(?:ORARY)?\b/i
-    ORDER_BY = /\bORDER\s+BY\b/i
-    NAME = /(?:["`\[]?(\w+)["`\]]?\s*\.\s*)?["`\[]?(\w+)["`\]]?/
-    WRITE = /\A\s*(INSERT|REPLACE|UPDATE|DELETE)\b(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+["`\[]?(\w+)/i
-    ROLLBACK = /\A\s*ROLLBACK\b/i
     # An INSERT: 1 the table, 2 the columns it gives values for (if it lists them), 3 DEFAULT VALUES.
     INSERT = /\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?\s*(DEFAULT\s+VALUES\b)?/im
     # A date function of SQLite. Given the word 'now' (or 'subsec' alone) as a bound
@@ -170,9 +163,6 @@ module Proven
       @ambient = nil
       @queues = []
       @noted = []
-      @ordered = {}
-      @sorted = {}
-      @written = {}
       @meanings = {}
       @expected = []
       @unexplorable_jobs = Hash.new(0)
@@ -190,7 +180,6 @@ module Proven
       @variables = {}.freeze
       @browser = nil
       self.ambient = @home
-      before = @database.snapshot
       instance = @proof.new
       unit("setup") do
         @definition.setups.each { |block| instance.instance_exec(&block) }
@@ -200,7 +189,6 @@ module Proven
 
       @waiting = @arrived
       keep(instance, "setup")
-      note_ties(before)
     end
 
     # ---- the scene ---------------------------------------------------------------
@@ -216,10 +204,41 @@ module Proven
       @ambient = scene.ambient
     end
 
-    # Tells two scenes apart. The queue counts as which jobs wait, not in which
-    # order they came.
-    def scene_key
-      [waiting_key(@waiting), Values.exact(@variables.to_a), @browser&.key, @ambient]
+    # What makes two states the same state: every row of every table, the id
+    # counters, the second the clock stands at, and the scene (the jobs waiting on
+    # the queue - which ones, not in which order they came - the proof's own
+    # variables, its browser, the locale and time zone in force). Times count by
+    # their second and by the order they come in (see Timeline).
+    def state_key(snapshot)
+      ranks, count = chronology(snapshot)
+      snapshot.images.each do |image|
+        image.profiles.each do |table, profile|
+          @unseen[:time_ties] ||= ["#{table}.#{profile.tie[0]}", profile.tie[1].to_s] if profile.tie
+        end
+      end
+      [
+        @clock.base,
+        snapshot.images.map do |image|
+          [image.profiles.values.map { |profile| Timeline.key(profile, ranks, count) }, image.sequences, image.header]
+        end,
+        @waiting.map { |job| Values.exact(Timeline.key(job.profile, ranks, count)) }.sort,
+        Timeline.key(variables_profile, ranks, count),
+        Timeline.key(browser_profile, ranks, count),
+        @ambient
+      ]
+    end
+
+    # The state with every time cut down to its second. States that differ in
+    # nothing but the order their times come in have the same shape.
+    def shape_key(snapshot)
+      [
+        @clock.base,
+        snapshot.images.map { |image| [image.profiles.values.map(&:skeleton), image.sequences, image.header] },
+        @waiting.map { |job| job.profile.skeleton }.sort,
+        variables_profile.skeleton,
+        browser_profile.skeleton,
+        @ambient
+      ].hash
     end
 
     # The class names of the jobs waiting right now, the running block's included.
@@ -232,7 +251,6 @@ module Proven
     # Every step that can be taken from the current state: each action with each
     # choice of arguments, and each waiting job.
     def steps
-      before = @database.snapshot
       instance = context
       declared, disturbed = look("행동의 인자 고르기", instance) do
         @definition.actions.flat_map do |action|
@@ -244,18 +262,14 @@ module Proven
       end
       raise DefinitionError, "행동의 인자를 고르는 블록은 읽기만 해야 하는데 #{disturbed}." if disturbed
 
-      note_ties(before)
-      declared + @waiting.uniq(&:key).map { |job| JobStep.new(job.shape) }
+      declared + waiting_keys.uniq(&:last).map { |job, key| JobStep.new(job.shape, key) }
     end
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
     # that a job whose effect depends on its id shows up as unrepeatable.
     def perform(step, fresh_job_id: false)
-      before = @database.snapshot
       @performing = step
-      outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
-      note_ties(before)
-      outcome
+      step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
     ensure
       @performing = nil
     end
@@ -265,7 +279,6 @@ module Proven
     # answer. Its answer is true or false and nothing else - a truthy relation or
     # a count is no answer.
     def check(property)
-      before = @database.snapshot
       where = block_location(property.block)
       instance = context
       value, disturbed = look(property.description, instance) { instance.instance_exec(&property.block) }
@@ -300,8 +313,6 @@ module Proven
       return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
 
       Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}", location(error, property.block))
-    ensure
-      note_ties(before) if before
     end
 
     # Runs +path+ from an empty database, one step after another, with nothing
@@ -311,14 +322,14 @@ module Proven
       rows = @database.snapshot
       around = scene
       path.map do |step|
-        before = @clock.reading
+        before = @clock.base
         outcome = perform(step)
         now_rows = @database.snapshot
         now_around = scene
         changes = @database.changes(rows, now_rows) + scene_changes(around, now_around, step)
         rows = now_rows
         around = now_around
-        Verdict::Step.new(step, outcome, changes, @clock.reading - before)
+        Verdict::Step.new(step, outcome, changes, @clock.base - before)
       end
     end
 
@@ -340,9 +351,6 @@ module Proven
     def watch
       @home = ambient_now
       find_outbox
-      @time_columns = @database.time_columns
-      @time_tables = Hash.new { |hash, column| hash[column] = [] }
-      @time_columns.each { |table, columns| columns.each { |column| @time_tables[column.downcase] << table } }
 
       subscribers = %w[enqueue.active_job enqueue_at.active_job enqueue_all.active_job].map do |event|
         ActiveSupport::Notifications.subscribe(event) do |_name, _start, _finish, _id, payload|
@@ -367,25 +375,17 @@ module Proven
         sql = payload[:sql].to_s
         @elsewhere ||= "SQL: #{sql}" unless Thread.current == home
         judged.clear if judged.size > 10_000
-        kind, ordered, written, removed, timed = judged.fetch(sql) do
-          write = sql.match(WRITE)
-          verb = write && write[1].upcase
+        kind, timed = judged.fetch(sql) do
           judged[sql] = [
             if sql.match?(Store::Sqlite::CLOCK) || fills_in_time?(sql, clock_defaults) then :database_clock
             elsif sql.match?(CHANCE) then :database_chance
             elsif sql.match?(ELSEWHERE) then :connection_storage
-            end,
-            ordered_columns(sql),
-            (write[2].downcase if write && verb != "DELETE"),
-            if sql.match?(ROLLBACK) then :all
-            elsif write && verb != "INSERT" then write[2].downcase
             end,
             sql.match?(TIME_FUNCTION)
           ]
         end
         kind = :database_clock if kind.nil? && timed && clock_word_bound?(payload)
         @unseen[kind] ||= [sql] if kind
-        note_order(sql, ordered, written, removed) unless ordered.empty? && @sorted.empty? && written.nil?
       end
       subscribers << ActiveSupport::Notifications.subscribe(CACHE) do |name, _start, _finish, _id, payload|
         store = payload[:store].to_s
@@ -539,15 +539,14 @@ module Proven
       # later, time passes until then first.
       def work(step, fresh_job_id)
         self.ambient = @ambient
-        wanted = step.key
-        index = @waiting.index { |job| job.key == wanted }
+        index = waiting_keys.index { |_, key| key == step.key }
         return Outcome.new(:missing, nil, "이 작업은 큐에 없습니다", nil, 0) unless index
 
         job = @waiting.delete_at(index)
         data = Marshal.load(Marshal.dump(job.entry)).select { |key, _| key.is_a?(String) }
         data["job_id"] = SecureRandom.uuid if fresh_job_id
         due = data["scheduled_at"] && Time.iso8601(data["scheduled_at"])
-        @clock.set(due) if due && due > Time.now
+        @clock.pass(due) if due && due > @clock.now # a worker never runs a job before it is due
         outcome = finish(step.to_s, -> { 0 }, nil) { ActiveJob::Base.execute(data) }
         if outcome.completed?
           @ambient = ambient_now
@@ -634,8 +633,8 @@ module Proven
       # from the scene again. Those are not for the block's author to avoid.
       def disturbance(instance, time, rows, waiting)
         blocked = @refused
-        moved = @clock.reading != time
-        @clock.set(Clock.time_at(time)) if moved
+        moved = @clock.base != time[0]
+        @clock.put(time) # the readings the block took are taken back, too
         changed = @database.snapshot != rows
         @database.restore(rows) if changed
         queue = waiting_key(@arrived || [])
@@ -682,9 +681,6 @@ module Proven
       def unit(doing, read_only: false, &block)
         @arrived = nil
         @noted = []
-        @ordered = {}
-        @sorted = {}
-        @written = {}
         @busy_with = doing
         @expected = []
         @observed = []
@@ -840,9 +836,10 @@ module Proven
           return "블록이 설정(database.yml)에 없는 데이터베이스(#{stranger})에 연결했습니다. 그 데이터베이스의 내용은 Proven이 상태로 보지 못합니다."
         end
 
-        return if @clock.stopped?
+        return if @clock.intact?
 
-        "블록이 멈춰 둔 시계를 다시 흐르게 했습니다. 시계가 흐르면 같은 걸음이 매번 다른 결과를 냅니다."
+        "블록이 Proven의 시계 대신 다른 시계를 걸어 놓았습니다(Rails의 travel_to·freeze_time을 증명이 아닌 다른 객체에서 불렀거나, Timecop 같은 " \
+          "도구를 썼습니다). 그 시계는 Proven이 걸음마다 되돌리지 못합니다. 증명 안에서 travel / travel_to를 쓰세요."
       end
 
       # A transaction begun behind Active Record's back (begin_db_transaction, raw
@@ -963,15 +960,15 @@ module Proven
       # their cookie happened to be encrypted.)
       def meaning(cookie, settings)
         @meanings.clear if @meanings.size > 50_000
-        @meanings[[cookie.raw, @clock.reading]] ||=
-          if (lapsed = cookie.expires) && lapsed < Time.now
+        @meanings[[cookie.raw, @clock.base]] ||=
+          if (lapsed = cookie.expires) && lapsed < @clock.now
             now = @clock.reading
             begin
-              @clock.set(lapsed - 1)
+              @clock.travel_to(lapsed - 1)
               meant, tokens = read_cookie(cookie, settings)
               [meant + [:lapsed], tokens]
             ensure
-              @clock.set(Clock.time_at(now))
+              @clock.put(now)
             end
           else
             read_cookie(cookie, settings)
@@ -1094,61 +1091,32 @@ module Proven
         columns.any? { |column| !given.include?(column.downcase) }
       end
 
-      # The time columns a statement sorts by: [[table, column], ...]. When the
-      # statement does not say which table a column belongs to, every table that has
-      # such a column and is named in the statement counts (all of them, if none is).
-      def ordered_columns(sql)
-        return NOTHING if @time_tables.empty? || !sql.match?(ORDER_BY)
-
-        pairs = []
-        sql.split(ORDER_BY).drop(1).each do |rest|
-          rest.split(/\b(?:LIMIT|OFFSET)\b/i, 2).first.to_s.scan(NAME) do |qualifier, name|
-            tables = @time_tables.fetch(name.downcase, nil) or next
-            owners = tables.select { |table| qualifier && table.casecmp?(qualifier) }
-            owners = tables.select { |table| sql.match?(/\b#{Regexp.escape(table)}\b/i) } if owners.empty?
-            owners = tables if owners.empty?
-            owners.each { |table| pairs << [table, @time_columns[table].find { |column| column.casecmp?(name) }] }
-          end
-        end
-        pairs.uniq.freeze
-      end
-
-      # Called for every statement of the running block that sorts by a time, or that
-      # writes. The rows are looked at when the block has ended (see note_ties). That
-      # misses one thing: rows that tied only in the middle of the block - written by
-      # it, sorted, and then changed, removed or rolled back before it ended. Such a
-      # block is reported without looking.
-      def note_order(sql, ordered, written, removed)
-        if removed && !@sorted.empty?
-          sorted = @sorted.find { |(table, _), _| removed == :all || table.downcase == removed }
-          @unseen[:time_ties] ||= [sorted[1], sorted[0].join("."), nil] if sorted
-        end
-        ordered.each do |pair|
-          @ordered[pair] ||= sql
-          @sorted[pair] ||= sql if @written[pair[0].downcase]
-        end
-        @written[written] = true if written
-      end
-
-      # Two rows with the same time in a column the app sorted by: in which order the
-      # database hands them out is not for the app to rely on. And where the tie only
-      # exists because the clock stands still, the real order would be another.
-      def note_ties(before)
-        return if @ordered.empty? || @unseen.key?(:time_ties)
-
-        after = @database.snapshot
-        @ordered.each do |(table, column), sql|
-          value = @database.tie(before, table, column) || @database.tie(after, table, column) or next
-          @unseen[:time_ties] = [sql, "#{table}.#{column}", value.to_s]
-          break
-        end
-        @ordered = {}
-      end
-
       # ---- the queue -----------------------------------------------------------
 
       def waiting_key(jobs)
-        jobs.map(&:key).sort
+        jobs.map { |job| Values.exact(job.shape) }.sort
+      end
+
+      # Every waiting job with the key a JobStep for it carries.
+      def waiting_keys
+        ranks, count = chronology(@database.snapshot)
+        @waiting.map { |job| [job, "job:#{Values.exact(Timeline.key(job.profile, ranks, count))}"] }
+      end
+
+      # How the fractions of all the times in the current state rank, and how often
+      # the clock has been read.
+      def chronology(snapshot)
+        [Timeline.ranks(snapshot.profiles + @waiting.map(&:profile) + [variables_profile, browser_profile]), @clock.count]
+      end
+
+      def variables_profile
+        @variables_profile = [@variables, Timeline.of(@variables.to_a)] unless @variables_profile&.first.equal?(@variables)
+        @variables_profile.last
+      end
+
+      def browser_profile
+        @browser_profile = [@browser, Timeline.of(@browser&.key)] unless @browser_profile && @browser_profile.first.equal?(@browser)
+        @browser_profile.last
       end
 
       def test_queue?(adapter)
@@ -1210,7 +1178,8 @@ module Proven
         end
         entries.map do |entry|
           data = entry.select { |key, _| key.is_a?(String) }
-          Waiting.new(data.except(*RANDOM_JOB_KEYS).freeze, entry)
+          shape = data.except(*RANDOM_JOB_KEYS).freeze
+          Waiting.new(shape, entry, Timeline.of(shape))
         end
       end
 

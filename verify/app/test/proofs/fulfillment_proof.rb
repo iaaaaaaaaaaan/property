@@ -7,7 +7,6 @@ class FulfillmentProof < Proven::Proof
 
   action :place_and_pay do
     Order.place!(user: @buyer, product: @mug, quantity: 1).pay!
-    travel 1.second # 두 주문이 같은 순간에 들어오지는 않습니다. 시계는 멈춰 있으므로 직접 보냅니다.
   rescue Order::OutOfStock
     # 재고가 없으면 주문이 거절되는 것이 정상입니다.
   end

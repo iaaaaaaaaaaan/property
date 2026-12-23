@@ -325,8 +325,16 @@ class Verification
         trap = trap.merge(trap.fetch(:sound), proved_ok: true, says: nil, reenact: nil) unless leaks
       end
 
+      # 이 앱이 실제로는(Proven 없이, 실제 시계로) 어떻게 하는가? 판정은 그것과 맞아야 한다.
+      if trap[:truth]
+        script, expected = trap[:truth]
+        violated = reenact(copy, script)
+        check("#{trap[:name]}: 실제 앱에서(Proven 없이) #{expected ? "깨진다" : "깨지지 않는다"}", violated == expected, violated.inspect)
+        return unless violated == expected
+      end
+
       paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
-      report, exit_code, out = proven(copy, *paths)
+      report, exit_code, out = proven(copy, *paths, *trap.fetch(:options, []))
       problems = mismatches(trap, report, exit_code, out)
       unless trap[:proved_ok]
         proved = verdicts_of(report).select { |verdict| verdict["kind"] != "sometimes" && verdict["status"].start_with?("proved") }
