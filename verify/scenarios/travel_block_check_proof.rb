@@ -15,7 +15,8 @@ class TravelBlockCheckProof < Proven::Proof
     end
   end
 
-  always "지금은 실행을 시작한 그 시각이다" do
-    Time.current.to_i == Account.first.created_at.to_i
+  # (걸음과 걸음 사이에도 시간은 흐르므로 "지금은 시작한 그 초다"라고는 적지 않는다: same_second_proof.rb)
+  always "확인 블록의 travel_to가 끝나면 시계는 돌아와 있다" do
+    Time.current - Account.first.created_at < 1.day
   end
 end

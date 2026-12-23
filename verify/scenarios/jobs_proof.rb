@@ -1,4 +1,4 @@
-class ProvenScenarioTopUpJob < ApplicationJob
+class ProvenScenarioTopUpJob < ActiveJob::Base
   def perform(account)
     account.update!(balance: account.balance + 1)
   end

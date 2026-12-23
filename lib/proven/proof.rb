@@ -233,15 +233,32 @@ module Proven
       end
 
       # The value of the block is never smaller after a step than it was before it.
-      # (For a Set: nothing that was in it is missing afterwards.)
-      def never_decreases(description, &block)
-        property(:step, description, block, watch: block, rule: :never_decreases)
+      # Numbers, times, dates and durations go by their size; of a Set, nothing
+      # that was in it is missing afterwards; of a hash, no key is missing and no
+      # key's value is smaller (see Runtime#at_least).
+      def never_decreases(description, **options, &block)
+        property(:step, description, measured(:never_decreases, description, options, block), watch: block, rule: :never_decreases)
       end
 
       # The value of the block is never greater after a step than it was before it.
-      def never_increases(description, &block)
-        property(:step, description, block, watch: block, rule: :never_increases)
+      # (Of a Set or a hash: nothing is added, and no key's value is greater.)
+      def never_increases(description, **options, &block)
+        property(:step, description, measured(:never_increases, description, options, block), watch: block, rule: :never_increases)
       end
+
+      # The block of never_decreases / never_increases returns the value to be
+      # watched and takes nothing: the comparing is done for it. Written the way
+      # every_step is written, it would be handed nothing and compare nothing.
+      def measured(rule, description, options, block)
+        how = "#{rule} #{description.to_s.inspect}: 블록이 돌려주는 값을 걸음 전과 뒤에 읽어 견줍니다. 값만 돌려주세요" \
+          "(예: #{rule} \"...\" do Account.sum(:balance) end). 두 값을 직접 견주려면 every_step을 쓰세요" \
+          "(every_step \"...\", watch: -> { ... } do |was, now| ... end)."
+        raise DefinitionError, "#{how} (받은 것: #{options.keys.map { |name| "#{name}:" }.join(", ")})" if options.any?
+        raise DefinitionError, "#{how} (받은 것: 인자를 받는 블록)" if block && block.arity != 0 && block.parameters.any? { |kind, _| kind != :block }
+
+        block
+      end
+      private :measured
 
       # Limits the world: states where the block is false are neither explored nor
       # checked. A verdict that depended on such a limit says so.
@@ -467,6 +484,7 @@ module Proven
       clock = Runtime.current.clock
       before = clock.base
       with_usec ? clock.pass(time) : clock.travel_to(time)
+      clock.went
       return unless block_given?
 
       begin

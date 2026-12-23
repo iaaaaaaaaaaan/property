@@ -37,7 +37,9 @@ module Proven
     # the waiting jobs and runs it. +job+ is the job without its random id; +key+
     # says which of the waiting jobs it is, by what the job is and by where its
     # times stand among the times of the state it waits in (see Timeline).
-    JobStep = Struct.new(:job, :key) do
+    # +place+: nil, or where the job stood among the waiting jobs that were the
+    # same but for their times (see #counterpart).
+    JobStep = Struct.new(:job, :key, :place) do
       def to_s
         "(작업) #{Runtime.show_job(job)}"
       end
@@ -66,8 +68,9 @@ module Proven
     # tells two browsers apart by what the app would see in them; +shown+ is the
     # same for a person to read. +tokens+ are the values Rails drew at random and
     # keeps in the session (see DRAWN): the key leaves them out, but a browser
-    # only stays the one it was while they stay the ones they were.
-    Browser = Struct.new(:settings, :cookies, :key, :shown, :tokens)
+    # only stays the one it was while they stay the ones they were. +meanings+ is
+    # what the key is made of: [name, attributes, what the app reads] of each cookie.
+    Browser = Struct.new(:settings, :cookies, :key, :shown, :tokens, :meanings)
 
     # How one step ended:
     #   :ok       the block ran to its end
@@ -91,6 +94,17 @@ module Proven
       # says how often the clock had been read by then.)
       def signature
         [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen, held&.map { |answer| answer.first(2) }]
+      end
+
+      # What the app did, without what the step properties said about it.
+      def doing
+        signature[0...-1]
+      end
+
+      # The signature of a run of the same step at other times: a time in a
+      # message is not told at all.
+      def timeless
+        [kind, error, Timeline.timeless(message), assertions, seen, held&.map { |answer| answer.first(2) }]
       end
 
       def completed?
@@ -183,6 +197,11 @@ module Proven
     # something of how soon one step follows another (see Explorer#keep_pace).
     attr_accessor :gap
 
+    # Whole seconds that pass before every step, in the same way. Anything but 0
+    # is for finding out whether the app does something else when its steps do
+    # not all fall into one second (see Explorer#audit_seconds).
+    attr_accessor :wait
+
     def initialize(proof, database:, clock:)
       @proof = proof
       @definition = proof.definition
@@ -205,6 +224,11 @@ module Proven
       @across = @definition.properties.each_with_index.select { |property, _| property.kind == :step }
       @last_sights = nil
       @gap = 0
+      @wait = 0
+      # How many constants the app's autoloaders have loaded in this process since
+      # this was set up (a process started later counts on from its parent's number).
+      @autoloads = 0
+      Rails.autoloaders.each { |loader| loader.on_load { @autoloads += 1 } } if defined?(Rails.autoloaders)
     end
 
     # Empties the database and the scene, sets the clock, and runs the setup blocks.
@@ -275,6 +299,9 @@ module Proven
 
     # Where the proof's variables stand in a state key.
     VARIABLES = 3
+    # Among the variables of a scene: which places hold one and the same object
+    # (see Values.aliases). No variable has this name.
+    SAME = :"(같은 객체)"
 
     # Is the state the world is in now (its key is +key+) the state of the search
     # with the key +expected+ and the scene +scene+ - when the clock keeps another
@@ -288,6 +315,35 @@ module Proven
 
       Timeline.alike?(Timeline.strip(scene.variables.to_a, []), Timeline.strip(@variables.to_a, []), pairs)
     end
+
+    # Is the world as it is now (+snapshot+ holds its rows) the state of the search
+    # with the rows +theirs+ and the scene +scene+, but for when things happened?
+    # The times are left out altogether - which second each lies in, too - and
+    # everything else has to be the same: every other value of every row, the id
+    # counters, the jobs and what they were given, the proof's variables (but for
+    # digests that stand in for one another, see #same_state?), the browser.
+    def same_but_for_times?(snapshot, theirs, scene, pairs)
+      rows = ->(shot) { Timeline.timeless(shot.images.map { |image| [image.tables.to_a, image.sequences, image.header] }) }
+      jobs = ->(waiting) { waiting.map { |job| Values.exact(Timeline.timeless(job.shape)) }.sort }
+      rows.call(snapshot) == rows.call(theirs) && jobs.call(@waiting) == jobs.call(scene.jobs) &&
+        Timeline.alike?(Timeline.timeless(scene.variables.to_a), Timeline.timeless(@variables.to_a), pairs) &&
+        browser_but_for_times(scene.browser) == browser_but_for_times(@browser) && scene.ambient == @ambient
+    end
+
+    # What tells +browser+ apart from another one, with every time taken out of it:
+    # the time each cookie runs out at (a cookie that is good for half an hour
+    # runs out a second later when it is set a second later) and the times in
+    # what the cookies say. That a cookie runs out at all, and that it has by
+    # now, stays.
+    def browser_but_for_times(browser)
+      return nil unless browser
+
+      Values.exact([browser.settings, browser.meanings.map do |name, attributes, meant|
+        [name, attributes.to_h { |key, value| [key, COOKIE_TIMES.include?(key.to_s.downcase) ? Timeline::MARK : value] }, Timeline.timeless(meant)]
+      end])
+    end
+
+    COOKIE_TIMES = %w[expires max-age].freeze
 
     # The state with every time the clock gave out cut down to its second. States
     # that differ in nothing but the order those times come in have the same shape.
@@ -309,15 +365,36 @@ module Proven
     # Where the scene +actual+ is not the scene +expected+, in a few words for a
     # person, as Database#difference does it for rows: the jobs waiting, the
     # proof's variables, its browser, the locale and time zone in force.
-    def scene_difference(expected, actual)
+    #
+    # +timeless+: times are not what is being compared (see Explorer#walk).
+    SIGNED_TOKEN = "(Rails가 서명한 토큰이 들어 있습니다 - generate_token_for, signed_id(expires_in:). 만료 시각이 밀리초까지 들어 있어서, 같은 " \
+      "밀리초에 만든 두 토큰은 글자까지 같고 그렇지 않으면 다릅니다. 탐색의 시계에서는 같은 초에 만든 토큰이 모두 같은 글자였습니다. 증명에서 " \
+      "토큰을 한 번만 만들면(예: @token ||= ...) 판정할 수 있습니다)"
+
+    # Does +value+ (as a scene keeps it) hold a message Rails has signed?
+    def signed?(value)
+      case value
+      when String then Timeline::SIGNED.match?(value)
+      when Array then value.any? { |item| signed?(item) }
+      when Hash then value.any? { |key, item| signed?(key) || signed?(item) }
+      else false
+      end
+    end
+
+    def scene_difference(expected, actual, timeless: false)
       places = []
+      bare = ->(value) { timeless ? Timeline.timeless(value) : value }
       once = expected.jobs.map(&:shape)
       again = actual.jobs.map(&:shape)
-      once.reject! { |shape| (index = again.index(shape)) && again.delete_at(index) }
+      once.reject! { |shape| (index = again.index { |other| bare.call(other) == bare.call(shape) }) && again.delete_at(index) }
       once.each do |shape|
-        index = again.index { |other| other["job_class"] == shape["job_class"] && other["arguments"] == shape["arguments"] }
+        index = again.index do |other|
+          other["job_class"] == shape["job_class"] && bare.call(other["arguments"]) == bare.call(shape["arguments"])
+        end
         other = index && again.delete_at(index)
-        fields = other && (shape.keys | other.keys).reject { |field| same_moment?(shape[field], other[field]) }
+        fields = other && (shape.keys | other.keys).reject do |field|
+          same_moment?(shape[field], other[field]) || (timeless && bare.call(shape[field]) == bare.call(other[field]))
+        end
         next if fields && fields.empty?
 
         places << "큐에서 기다리는 작업 #{Runtime.show_job(shape)}" +
@@ -326,15 +403,19 @@ module Proven
       again.each { |shape| places << "큐에서 기다리는 작업 #{Runtime.show_job(shape)}(한 번은 있고 한 번은 없음)" }
 
       (expected.variables.keys | actual.variables.keys).each do |name|
-        next if Values.exact(expected.variables[name]) == Values.exact(actual.variables[name])
+        next if Values.exact(bare.call(expected.variables[name])) == Values.exact(bare.call(actual.variables[name]))
 
-        places << "증명의 변수 #{name}"
+        places << "증명의 변수 #{name}#{SIGNED_TOKEN if [expected, actual].any? { |scene| signed?(scene.variables[name]) }}"
       end
 
       one = expected.browser&.shown || {}
       other = actual.browser&.shown || {}
       names = (one.keys | other.keys).reject { |name| one[name] == other[name] }
-      places << "브라우저(#{names.join(", ")})" if names.any?
+      if names.any? then places << "브라우저(#{names.join(", ")})"
+      elsif timeless ? browser_but_for_times(expected.browser) != browser_but_for_times(actual.browser) : expected.browser&.key != actual.browser&.key
+        # (What the cookies say is the same: what they are sent with is not.)
+        places << "브라우저의 쿠키에 딸린 것(#{timeless ? "만료 시각 말고 " : "만료 시각, "}경로, 도메인, secure 같은 속성)"
+      end
 
       ["I18n.locale", "Time.zone"].each_with_index do |name, position|
         places << name unless expected.ambient&.at(position) == actual.ambient&.at(position)
@@ -390,6 +471,20 @@ module Proven
       declared + waiting_keys.uniq(&:last).map { |job, key| JobStep.new(job.shape, key) }
     end
 
+    # The job step that stands, in the state the world is in, where +step+ stood
+    # in the run that listed it. That run began at another time, so the times in
+    # the job's data - and with them its key - are other ones here: it is the job
+    # at the same place (+place+) among the waiting jobs that are the same but
+    # for their times. Any other step is itself.
+    def counterpart(step)
+      return step unless step.is_a?(JobStep) && step.place
+
+      form = ->(shape) { Values.exact(Timeline.timeless(["job", shape])) }
+      wanted = form.call(step.job)
+      job, key = waiting_keys.uniq(&:last).select { |waiting, _| form.call(waiting.shape) == wanted }[step.place]
+      job ? JobStep.new(job.shape, key, step.place) : step
+    end
+
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
     # that a job whose effect depends on its id shows up as unrepeatable.
     #
@@ -401,6 +496,7 @@ module Proven
     def perform(step, fresh_job_id: false, sights: nil, weigh: true)
       take_stock
       @clock.skip(@gap) if @gap.positive?
+      @clock.wait(@wait) if @wait.positive?
       weigh &&= @across.any?
       sights ||= self.sights if weigh
       @performing = step
@@ -430,7 +526,23 @@ module Proven
       end
     end
 
-    attr_reader :last_sights, :sights_before_last
+    attr_reader :last_sights, :sights_before_last, :autoloads
+
+    # (after #replay) What the step properties read before the last step and the
+    # state they read it in - if reading it loaded code of the app, nil otherwise.
+    #
+    # A look is not nothing: a block that names a class has it loaded, and in the
+    # test environment the app loads a class when it is first used. A step taken
+    # after such a look was taken by a process that had more loaded than the app
+    # would have had. The run is then made once more, by a process that does not
+    # look and is told what this one saw (see #replay, Explorer#from_scratch).
+    def looked
+      [@sights_before_last, @key_before_last] if @look_loaded
+    end
+
+    # The state the world was in before the last step of #replay (where the proof
+    # has step properties).
+    attr_reader :key_before_last
 
     # Evaluates a check block (always / sometimes / bound). The block may only look:
     # if it writes, enqueues, moves the clock or changes the scene, there is no
@@ -449,16 +561,28 @@ module Proven
 
     # Runs +path+ from an empty database, one step after another, with nothing
     # restored behind the app's back. This is what "reproduced" means.
-    def replay(instant, path)
+    #
+    # The step properties look at the world before the last step, unless +look+
+    # is false (see #looked).
+    def replay(instant, path, look: true)
       start(instant)
       rows = @database.snapshot
       around = scene
-      @sights_before_last = nil
+      @sights_before_last = @key_before_last = nil
+      @look_loaded = false
       path.each_with_index.map do |step, position|
         # Whether the last step is to be judged depends on where it leads, which
         # the caller looks at (see Explorer#reproduce).
-        @sights_before_last = sights if position == path.size - 1
+        if position == path.size - 1 && @across.any?
+          @key_before_last = state_key(rows)
+          if look
+            loaded = @autoloads
+            @sights_before_last = sights
+            @look_loaded = @autoloads > loaded
+          end
+        end
         before = @clock.base
+        step = counterpart(step)
         outcome = perform(step, weigh: false)
         now_rows = @database.snapshot
         now_around = scene
@@ -485,6 +609,10 @@ module Proven
     #
     # Each of these is remembered, and then no proof is claimed.
     def watch
+      # (A process started by one that is watching already goes on being watched.)
+      return yield if @watched
+
+      @watched = true
       @home = ambient_now
       find_outbox
 
@@ -550,12 +678,16 @@ module Proven
       # Every thread that begins while a block runs (see other_thread).
       @births = TracePoint.new(:thread_begin) { @begun&.push(Thread.current) }
       @births.enable
+      @clock.company = -> { @begun&.any?(&:alive?) }
       yield
     ensure
-      Chance.listener = nil
-      @births&.disable
-      @refusals&.disable
-      subscribers&.each { |subscriber| ActiveSupport::Notifications.unsubscribe(subscriber) }
+      if subscribers
+        @watched = false
+        Chance.listener = nil
+        @births&.disable
+        @refusals&.disable
+        subscribers.each { |subscriber| ActiveSupport::Notifications.unsubscribe(subscriber) }
+      end
     end
 
     # True once the run has done something that rules out a proof.
@@ -607,7 +739,10 @@ module Proven
       def context
         self.ambient = @ambient
         instance = @proof.new
-        @variables.each { |name, encoded| instance.instance_variable_set(name, Values.decode(encoded)) }
+        @variables.each { |name, encoded| instance.instance_variable_set(name, Values.decode(encoded)) unless name == SAME }
+        if (groups = @variables[SAME])
+          Values.relink(groups, instance.method(:instance_variable_get), instance.method(:instance_variable_set))
+        end
         open_browser(instance) if @browser
         instance
       end
@@ -643,11 +778,13 @@ module Proven
         end
 
         names = (instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys).sort
+        same = Values.aliases(names.to_h { |name| [name, instance.instance_variable_get(name)] }, "#{doing}의 변수")
         encoded = names.to_h do |name|
           [name, Values.encode(instance.instance_variable_get(name), "#{doing}의 #{name}")]
         rescue DefinitionError => error
           raise DefinitionError, "#{error.message} 인스턴스 변수는 다음 블록으로 이어집니다. 블록 안에서만 쓰는 값이면 지역 변수에 담으세요."
         end
+        encoded[SAME] = same unless same.empty?
         Values.exact(encoded.to_a) == Values.exact(@variables.to_a) ? @variables : encoded.freeze
       end
 
@@ -761,17 +898,25 @@ module Proven
       # Strings are left out on purpose. Ruby orders them by their letters, which
       # is hardly ever the order that is meant ("pending" comes after "paid"), and
       # an order nobody meant proves and refutes the wrong things.
+      #
+      # A day and an instant are not put in an order either: which hour of which
+      # zone the day stands for is the app's to say (Ruby reads it as midnight UTC).
+      #
+      # What did not change did not get smaller, whatever it is.
       def at_least(greater, smaller)
         case [family(greater), family(smaller)]
         when %i[hash hash]
           answers = smaller.map { |key, value| greater.key?(key) ? at_least(greater[key], value) : false }
           answers.include?(nil) ? nil : answers.all?
         when %i[set set] then greater.superset?(smaller)
-        when %i[number number], %i[time time]
+        when %i[number number] then amount(greater) >= amount(smaller)
+        when %i[instant instant], %i[day day]
           answer = greater >= smaller
           answer if answer == true || answer == false
+        else
+          true if greater.class == smaller.class && greater == smaller
         end
-      rescue NoMethodError, ArgumentError, TypeError
+      rescue NoMethodError, ArgumentError, TypeError, RangeError
         nil
       end
 
@@ -780,29 +925,59 @@ module Proven
         when Hash then :hash
         when Set then :set
         when Numeric, ActiveSupport::Duration then :number unless value.respond_to?(:nan?) && value.nan?
-        when Time, ActiveSupport::TimeWithZone, Date then :time
+        when Time, ActiveSupport::TimeWithZone then :instant
+        when Date then :day
         end
       end
 
-      ORDERED = "견줄 수 있는 것은 수, 시각, 날짜, 기간, Set, 그리고 그런 값을 키마다 담은 해시입니다."
+      # A number as itself, not as the nearest number of some other kind: a float
+      # is the fraction it stands for (0.1 + 0.2 is more than three tenths).
+      def amount(number)
+        number = number.value if ActiveSupport::Duration === number
+        number.is_a?(Float) && number.infinite? ? number : number.to_r
+      end
 
-      # What to return instead, said for the kind of value that was returned.
+      ORDERED = "견줄 수 있는 것은 수, 시각, 날짜, 기간, Set, 그리고 그런 값을 키마다 담은 해시입니다(같은 종류끼리)."
+      FAMILIES = { number: "수", instant: "시각", day: "날짜", hash: "해시", set: "Set" }.freeze
+
+      # What to return instead, said for the pair of values that could not be
+      # compared: the whole values, or the two under one key of a hash.
       def unordered(was, now)
-        values = [was, now].flat_map { |value| value.is_a?(Hash) ? value.values : [value] }
+        keys, before, after = stumble(was, now, [])
+        kinds = [family(before), family(after)]
+        values = [before, after]
         advice =
-          if values.any?(&:nil?)
+          if values.any?(&:nil?) && keys.any?
+            "nil은 크기가 없습니다. 값이 nil인 행은 빼고 돌려주세요(예: where.not(열: nil).pluck(:id, :열).to_h). 없던 키가 생기는 것은 줄어든 것이 아닙니다."
+          elsif values.any?(&:nil?)
             "nil은 크기가 없습니다. 행이 없으면 nil이 되는 값(maximum, minimum, average)에는 .to_i나 || 0을 붙여 수를 돌려주세요."
           elsif values.any? { |value| value.is_a?(String) || value.is_a?(Symbol) }
             "문자열의 순서는 Proven이 알 수 없습니다(글자 순서로는 \"pending\"이 \"paid\"보다 뒤입니다). 순서를 수로 바꿔 돌려주세요" \
               "(예: %w[pending paid shipped].index(status))."
           elsif values.any?(Array)
-            "배열은 Set으로 바꿔 돌려주세요(.to_set). 빠진 것이 없는지(never_decreases), 더해진 것이 없는지(never_increases)를 봅니다."
+            "배열은 어느 쪽이 큰지 정해져 있지 않습니다. 행마다 견주려면 id를 키로 한 해시를(예: Account.pluck(:id, :balance).to_h), " \
+              "'있던 것이 빠지지 않는다'를 말하려면 Set을(예: Order.shipped.ids.to_set), 합계를 견주려면 수를(.sum) 돌려주세요."
           elsif values.any? { |value| value == true || value == false }
             "참·거짓의 앞뒤는 every_step으로 적으세요(예: every_step \"한번 참이면 계속 참\", watch: -> { … } do |was, now| !was || now end)."
           elsif values.any? { |value| value.is_a?(Numeric) && value.respond_to?(:nan?) && value.nan? }
             "NaN은 어느 수와도 견줄 수 없습니다."
+          elsif kinds.sort == %i[day instant]
+            "날짜와 시각은 견줄 수 없습니다. 날짜를 어느 시간대의 몇 시로 볼지는 앱이 정하는 일입니다(Ruby는 UTC 자정으로 봅니다). " \
+              "둘 다 날짜로(.to_date) 또는 둘 다 시각으로(예: due_on.in_time_zone.end_of_day) 돌려주세요."
+          elsif kinds.all? && kinds.uniq.size == 2
+            "걸음 전의 값은 #{FAMILIES[kinds.first]}이고 걸음 뒤의 값은 #{FAMILIES[kinds.last]}입니다. 같은 종류의 값을 돌려주세요."
           end
-        [advice, ORDERED].compact.join(" ")
+        where = keys.any? ? "키 #{keys.map { |key| glimpse(key) }.join(" 안의 ")}에서 견줄 수 없습니다(#{glimpse(before)} → #{glimpse(after)})." : nil
+        [where, advice, ORDERED].compact.join(" ")
+      end
+
+      # The pair that cannot be put in an order, found by going down into hashes:
+      # [keys that lead to it, the value before, the value after].
+      def stumble(was, now, keys)
+        return [keys, was, now] unless was.is_a?(Hash) && now.is_a?(Hash)
+
+        key = (was.keys & now.keys).find { |name| at_least(now[name], was[name]).nil? || at_least(was[name], now[name]).nil? }
+        key.nil? ? [keys, was, now] : stumble(was[key], now[key], keys + [key])
       end
 
       def broken(property, was, now)
@@ -879,7 +1054,10 @@ module Proven
         data = unpack(job).select { |key, _| key.is_a?(String) }
         data["job_id"] = SecureRandom.uuid if fresh_job_id
         due = data["scheduled_at"] && Time.iso8601(data["scheduled_at"])
-        @clock.pass(due) if due && due > @clock.now # a worker never runs a job before it is due
+        if due && due > @clock.now # a worker never runs a job before it is due
+          @clock.pass(due)
+          @clock.went
+        end
         outcome = finish(step.to_s, -> { 0 }, nil) { ActiveJob::Base.execute(data) }
         if outcome.completed?
           @ambient = ambient_now
@@ -987,7 +1165,7 @@ module Proven
 
       # The name of an instance variable that no longer holds what the block was given.
       def variable_changed(instance)
-        names = (instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys) | @variables.keys
+        names = (instance.instance_variables - Proof::FRAMEWORK_VARIABLES.keys) | (@variables.keys - [SAME])
         names.find do |name|
           next true unless instance.instance_variable_defined?(name) && @variables.key?(name)
 
@@ -1024,6 +1202,7 @@ module Proven
         body = read_only ? -> { ActiveRecord::Base.while_preventing_writes(true, &guarded) } : guarded
         finished = false
         @busy_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @clock.worldly = true
         begin
           value =
             if Rails.application.config.active_support.executor_around_test_case
@@ -1034,6 +1213,7 @@ module Proven
           finished = true
           value
         ensure
+          @clock.worldly = false
           @busy_since = nil
           # Before anything else is touched: a thread still at work may be using it,
           # and then nothing after this block can be relied on, however it ended.
@@ -1253,7 +1433,7 @@ module Proven
         # browser would hold it.)
         return @browser if @browser && @browser.key == key && @browser.tokens == tokens
 
-        Browser.new(settings, cookies.dup.freeze, key, shown_browser(settings, meanings), tokens)
+        Browser.new(settings, cookies.dup.freeze, key, shown_browser(settings, meanings), tokens, meanings.freeze)
       end
 
       def open_browser(instance)
@@ -1371,6 +1551,7 @@ module Proven
           from = before.variables[name]
           to = after.variables[name]
           next if Values.exact(from) == Values.exact(to)
+          next changes << note("변수", "두 변수가 같은 객체(배열·해시·문자열)를 가리키는 자리가 달라졌습니다") if name == SAME
 
           changes << note("변수", "#{name}: #{before.variables.key?(name) ? Values.show(from) : "(없음)"} → #{after.variables.key?(name) ? Values.show(to) : "(없음)"}")
         end

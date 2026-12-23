@@ -53,6 +53,11 @@ module Proven
 
     attr_reader :description
 
+    # The model this argument takes its records from, if it takes records.
+    def record_class
+      @model || @relation&.klass
+    end
+
     # +model+: every record of the class, asked for anew in every state - a default
     # scope that reads the clock (or Current) answers for that moment. +relation+: a
     # scope that was built when the proof file was read; its conditions are what

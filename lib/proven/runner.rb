@@ -33,13 +33,46 @@ module Proven
       ActiveSupport::Notifications.unsubscribe(listener) if listener
     end
 
+    # What the app's autoloaders loaded while the block ran - +file+, a proof file,
+    # was being read - and what had asked for each: [[name, file of the constant,
+    # via, place], ...]. +via+ is the file that was itself being read when it asked
+    # (a class of the app in the middle of being loaded, a file the proof file
+    # requires), nil if the proof file asked by itself. +place+ is where the asking
+    # was done, in words.
+    def self.listen_for_loads(file)
+      heard = []
+      listening = true
+      root = "#{Rails.root}/"
+      Rails.autoloaders.each do |loader|
+        loader.on_load do |name, _value, path|
+          next unless listening
+
+          frames = caller_locations(1, 500)
+          own = frames.index { |frame| frame.absolute_path == file }
+          body = (own ? frames.first(own) : frames).find do |frame|
+            label = frame.label.to_s
+            label.include?("<class:") || label.include?("<module:") || label.include?("<top (required)>")
+          end
+          asked = body || (own && frames[own])
+          place = asked && "#{(asked.absolute_path || asked.path).to_s.delete_prefix(root)}:#{asked.lineno}"
+          heard << [name, path, body&.absolute_path, place]
+        end
+      end
+      yield
+      heard
+    ensure
+      listening = false
+    end
+
     # Things the developer should be told that are not about any one proof.
     attr_reader :notes
 
     # +boot+: what the app did to the database while it booted, if anything (see CLI).
-    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil)
+    # +boot_clock+: where the app read the clock while it booted.
+    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil, boot_clock: [])
       @keep_going = keep_going
       @boot = boot
+      @boot_clock = boot_clock
       @paths = paths
       @budget = budget
       @only = only
@@ -100,7 +133,10 @@ module Proven
       # its author sees in the file.
       def prove(file, expected, database, instant)
         start_empty(database)
-        statements = Runner.listen_for_rows { load_file(file) }
+        loads = []
+        statements = nil
+        heard = Runner.listen_for_loads(file) { statements = Runner.listen_for_rows { load_file(file, loads) } }
+        heed_loads(file, heard)
         boot = @boot || loading_note(file, statements)
         proofs = expected.map do |label, declared|
           proof = Proof.all.find { |candidate| candidate.label == label } or raise DefinitionError,
@@ -122,7 +158,8 @@ module Proven
           proof.definition.validate!(proof.label)
           database.settle_schema
           Explorer.new(
-            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: boot
+            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: boot,
+            load_clock: @boot_clock + loads
           ).run
         end
       end
@@ -135,7 +172,9 @@ module Proven
         marks = Proof.all.to_h { |proof| [proof, proof.own.mark] }
         found = []
         files.each do |file|
-          fresh = load_file(file)
+          fresh = nil
+          heard = Runner.listen_for_loads(file) { fresh = load_file(file) }
+          heed_loads(file, heard)
           here = []
           Proof.all.each do |proof|
             mark = proof.own.mark
@@ -173,6 +212,63 @@ module Proven
         plan
       end
 
+      # In the test environment an app loads a class when it is first used, and what
+      # is loaded by then can make a difference to what it does (see
+      # Explorer#audit_loads). A proof file that is read is no part of the app. What
+      # it has loaded while it is read is there in every process that is started
+      # afterwards, from the very beginning - also in the ones that are to show
+      # what the app does when it has only just been started.
+      #
+      # One kind of loading cannot be done without: an argument that takes records
+      # names its model (order: Order), and whatever that model's class body names
+      # comes with it. That much is a premise of every proof (the README says so).
+      # Anything else is refused, with the way to write it instead: a value written
+      # out, or a lambda, which is only run when the steps of a state are listed.
+      #
+      # +heard+: see Runner.listen_for_loads. (When all the files are read together
+      # a class is heard only where it is first named; each file is read alone
+      # again before its proofs are run, and heard in full then.)
+      def heed_loads(file, heard)
+        files = heard.to_h { |_name, path, *| [path, true] }
+        models = Proof.all.flat_map do |proof|
+          proof.definition.actions.flat_map { |action| action.domains.values.filter_map(&:record_class) }
+        end.filter_map(&:name).uniq
+        heard.each do |name, _path, via, place|
+          next if via && files[via] # a class that was being loaded asked for it, and answers for it
+          next if models.any? { |model| model == name || model.start_with?("#{name}::") }
+
+          common = "test 환경의 앱은 클래스를 처음 쓸 때 로드합니다. 증명 파일을 읽으면서 로드된 클래스는 Proven이 띄우는 모든 프로세스에 " \
+            "처음부터 들어 있게 되고, 그러면 '지금 로드된 클래스'에 따라 달라지는 앱(subclasses, descendants, 클래스가 로드되면서 스스로 " \
+            "등록하는 목록)을 막 시작한 앱과 다르게 보게 됩니다."
+          if via
+            raise DefinitionError,
+              "#{place}: 증명 파일(#{relative(file)})이 읽어 들인 이 파일에서 앱의 클래스 #{name}이(가) 로드됐습니다. #{common} " \
+              "그 줄을 메서드나 블록 안으로 옮기거나, 증명 파일이 이 파일을 require 하지 않게 해 주세요."
+          end
+          if place && inherits?(place)
+            raise DefinitionError,
+              "#{place}: 증명 파일 안에서 앱의 클래스 #{name}을(를) 물려받는 클래스를 정의했습니다. 그러면 #{name}이(가) 증명 파일을 읽는 " \
+              "동안 로드됩니다. #{common} 그 클래스를 앱 안(app/ 아래)에 두면 앱이 처음 쓸 때 로드합니다. 증명에서만 쓰는 클래스라면 앱의 " \
+              "클래스 대신 프레임워크의 클래스를 물려받게 해 주세요(예: ApplicationJob 대신 ActiveJob::Base)."
+          end
+          raise DefinitionError,
+            "#{place || relative(file)}: 증명 파일을 읽는 동안 앱의 클래스 #{name}이(가) 로드됐습니다. #{common} " \
+            "값을 그대로 적거나(예: quantity: 1..3), 지금 적은 식을 그대로 -> { } 안에 넣어 걸음을 고를 때 읽게 해 주세요" \
+            "(예: quantity: -> { 1..Rule::LIMIT }). 인자에 모델을 적는 것(order: Order)과, setup·action·always 같은 블록 안에서 " \
+            "쓰는 것은 괜찮습니다."
+        end
+      end
+
+      # Is the line at +place+ ("path:line") the head of a class definition that
+      # names what the class inherits from?
+      def inherits?(place)
+        path, _, line = place.rpartition(":")
+        path = Rails.root.join(path).to_s unless File.exist?(path)
+        File.exist?(path) && File.foreach(path).lazy.drop(line.to_i - 1).first.to_s.match?(/\A\s*class\s+[\w:]+\s*<\s*[\w:]/)
+      rescue SystemCallError, ArgumentError
+        false
+      end
+
       # A proof file names the app's models, and a class that is named is loaded: its
       # body runs. So before a file is read, the test database is emptied, as it is
       # before every proof: what a class body reads then is what it would read in an
@@ -204,10 +300,11 @@ module Proven
       end
 
       # Returns false if the file had been loaded before (by another proof file, say).
-      def load_file(file)
+      # (+loads+: where classes of the app read the clock while the file had them loaded.)
+      def load_file(file, loads = [])
         Proof.loading = file
         Proof.clock_lines = []
-        Clock.overhear(file, Proof.clock_lines) { require file }
+        Clock.overhear(file, Proof.clock_lines, loads) { require file }
       rescue ScriptError, StandardError => error
         raise if error.is_a?(Proven::Error)
 

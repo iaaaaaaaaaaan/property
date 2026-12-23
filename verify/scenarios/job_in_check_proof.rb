@@ -1,4 +1,4 @@
-class ProvenScenarioIdleJob < ApplicationJob
+class ProvenScenarioIdleJob < ActiveJob::Base
   def perform
   end
 end

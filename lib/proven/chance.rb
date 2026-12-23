@@ -9,8 +9,9 @@ module Proven
   # draw, and running it again only shows another one of them: the one in a
   # hundred may never come up. So a draw is not left to be found by running the
   # step twice. Ruby's own doors to chance are watched - rand, Random.rand,
-  # sample, shuffle, a generator made without a seed, SecureRandom's numbers - and
-  # a world in which one of them was used is not called proved.
+  # sample, shuffle, a generator made without a seed, the seed Ruby drew for
+  # itself, SecureRandom's numbers - and a world in which one of them was used is
+  # not called proved.
   #
   # Nothing is changed: the number drawn is the one that would have been drawn.
   # Only the fact is passed on, with the place it happened, to whoever listens.
@@ -24,6 +25,11 @@ module Proven
   # (Tokens - SecureRandom.hex, uuid, base58 - are not numbers to branch on, and
   # are not reported either; one that is written down shows as a difference
   # between two runs.)
+  #
+  # A gem that only hands a draw on is no drawer of its own: `Server.all.sample`
+  # reaches Array#sample through Active Record's `sample`, which does nothing but
+  # pass it along. A method of a gem that has the very name of the draw it makes
+  # is taken for that, and it is whoever called it that drew.
   module Chance
 
     class << self
@@ -43,15 +49,37 @@ module Proven
         @installed = true
       end
 
-      def drawn(what)
+      # +name+: the method that drew, where a gem's method of that name may have
+      # handed the draw on.
+      def drawn(what, name = nil)
         return unless listener
 
-        frame = caller_locations(2, 1).first
-        path = frame&.absolute_path || frame&.path
-        return if path.nil? || !path.start_with?(@root) || path.start_with?(@vendored)
+        frames = caller_locations(2, name ? HANDS : 1)
+        frame = frames.shift
+        path = place(frame)
+        while name && path && !ours?(path) && frame.base_label == name && frames.any?
+          frame = frames.shift
+          path = place(frame)
+        end
+        return unless path && ours?(path)
 
         listener.call(what, "#{path}:#{frame.lineno}")
       end
+
+      private
+        # Through how many hands a draw may be passed on.
+        HANDS = 6
+
+        def ours?(path)
+          path.start_with?(@root) && !path.start_with?(@vendored)
+        end
+
+        # The file a frame belongs to. (Code that was built from a string - eval,
+        # class_eval - belongs to the file that built it.)
+        def place(frame)
+          path = frame&.absolute_path || frame&.path
+          path && (path[/\A\(eval at (.+):\d+\)\z/, 1] || path)
+        end
     end
 
     module Private
@@ -86,21 +114,36 @@ module Proven
         Chance.drawn("Random.new") if arguments.empty?
         super
       end
+
+      # A seed drawn at random, and the one Ruby drew for itself when it started.
+      def new_seed
+        Chance.drawn("Random.new_seed")
+        super
+      end
+
+      def seed
+        Chance.drawn("Random.seed")
+        super
+      end
     end
 
+    # Drawing from a list with a generator of one's own (random:) is a draw like
+    # any other - SecureRandom and Random are as random as the default - unless
+    # the generator is one that was made from a seed: that one gives the same
+    # numbers every time. (One made without a seed was reported when it was made.)
     module Lists
       def sample(*, **options)
-        Chance.drawn("sample") unless options.key?(:random)
+        Chance.drawn("sample", "sample") unless options[:random].is_a?(::Random)
         super
       end
 
       def shuffle(**options)
-        Chance.drawn("shuffle") unless options.key?(:random)
+        Chance.drawn("shuffle", "shuffle") unless options[:random].is_a?(::Random)
         super
       end
 
       def shuffle!(**options)
-        Chance.drawn("shuffle!") unless options.key?(:random)
+        Chance.drawn("shuffle!", "shuffle!") unless options[:random].is_a?(::Random)
         super
       end
     end

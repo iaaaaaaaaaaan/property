@@ -1,4 +1,4 @@
-class ProvenScenarioReminderJob < ApplicationJob
+class ProvenScenarioReminderJob < ActiveJob::Base
   def perform(order)
     order.update!(shipped_at: Time.current)
   end

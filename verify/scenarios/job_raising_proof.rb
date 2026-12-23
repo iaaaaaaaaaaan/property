@@ -1,4 +1,4 @@
-class ProvenScenarioFragileJob < ApplicationJob
+class ProvenScenarioFragileJob < ActiveJob::Base
   def perform(account)
     raise "boom" if account.balance.zero?
   end

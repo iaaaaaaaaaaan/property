@@ -29,6 +29,10 @@ class StepErrorsProof < Proven::Proof
   end
 
   never_decreases "문자열을 견줌" do
+    "잔액 #{Account.first.balance}"
+  end
+
+  never_decreases "바뀌지 않는 문자열" do
     Account.first.user.name
   end
 

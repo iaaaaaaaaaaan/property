@@ -20,12 +20,24 @@ module Proven
       # +stood_in+: on a walk at the slow pace, at most this many digests held by
       # the proof's variables were other digests than in the search, each standing
       # in for one of them (see Explorer#walk).
-      :stood_in
+      :stood_in,
+      # +apart+: how many states were walked to again with a whole second passing
+      # before each step, and how many steps that took (+apart_runs+); +late+: how
+      # many with the clock started late in its second.
+      # +aligned+: those walks began at such times that the steps taken from
+      # each state came right after a whole minute had begun.
+      # +waits+: nil, or the names of the actions that only let one second pass
+      # and can be taken at will: with them in the world, no walk was made with a
+      # second before each step (see Explorer#waits_at_will).
+      :apart, :apart_runs, :late, :aligned, :waits
     )
     # The search for a real execution (see Explorer#pursue): how many were run, up
     # to which length every one of them was run, and whether there were no more.
     # +pause+: nil, or the microseconds that were let pass before each step.
-    Pursuit = Struct.new(:paths, :depth, :exhausted, :pause)
+    # +manner+: nil, or the other way in which they were lived through:
+    # [:apart, whole seconds before each step] or [:late, microseconds into the
+    # second at which the clock started].
+    Pursuit = Struct.new(:paths, :depth, :exhausted, :pause, :manner)
     ActionStats = Struct.new(:runs, :changed, :failed, :raised, :cut, :assertions)
 
     attr_reader :proof, :file, :world, :stats, :verdicts, :problems, :notes

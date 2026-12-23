@@ -197,7 +197,10 @@ module Proven
     # Where +actual+ is not +expected+, in a few words for a person: the first few
     # rows that are not the same in both. (For saying what a step did differently
     # the second time it was run.)
-    def difference(expected, actual)
+    #
+    # +timeless+: times are not what is being compared - two cells that are the
+    # same but for the times in them are the same.
+    def difference(expected, actual, timeless: false)
       places = []
       @stores.each_with_index do |store, index|
         one = expected.images[index]
@@ -221,6 +224,7 @@ module Proven
                 # how often the clock had been read. (That their order among the
                 # other times differs is said by the caller.)
                 next if from.instance_of?(String) && to.instance_of?(String) && Timeline.whole(from) == Timeline.whole(to)
+                next if timeless && Timeline.timeless(from) == Timeline.timeless(to)
 
                 places << "#{table.name}##{id}의 #{column}(#{brief(from)} / #{brief(to)})"
               end

@@ -161,9 +161,22 @@ module Proven
               lines << "                 (한 길에서 시계를 읽는 횟수가 많아, 한 걸음 안에서 이어 읽는 두 시각 사이는 1밀리초까지 벌리지 못했습니다)"
             end
             if stats.stood_in.to_i.positive?
-              lines << "                 (증명의 변수에 든 식별자 - ETag처럼 16자리가 넘는 16진수 - 는 느린 시계에서 값이 달랐습니다. 한 길에서 많게는 " \
+              lines << "                 (증명의 변수에 든 식별자 - ETag처럼 16자리가 넘는 16진수, Rails가 서명한 토큰 - 는 느린 시계에서 값이 달랐습니다. 한 길에서 많게는 " \
                        "#{number(stats.stood_in)}개가 그랬고, 저마다 탐색 때의 값 하나와 걷는 내내 일대일로 짝을 이뤘으며, 그 밖의 상태와 모든 걸음·확인의 결과는 같았습니다)"
             end
+          end
+          if stats.late.to_i.positive?
+            which = stats.late >= stats.states ? "모든 상태" : "고르게 뽑은 #{number(stats.late)}개"
+            lines << "                 #{which}까지, 시계를 초의 뒷부분(0.6초 지난 때)에서 시작해서도 한 번씩 → 같은 결과"
+          end
+          if stats.apart.to_i.positive?
+            which = stats.apart >= stats.states ? "모든 상태" : "고르게 뽑은 #{number(stats.apart)}개"
+            lines << "                 #{which}까지, 걸음마다 그 앞에 1초를 두고도 한 번씩(#{number(stats.apart_runs.to_i)}걸음" \
+                     "#{stats.aligned ? ". 거기서 나가는 걸음은 분이 바뀐 직후에 오게 맞춤" : ""}) → 시각 말고는 같은 결과. " \
+                     "1초보다 긴 시간(분, 날)이 흐르는 경우는 travel을 쓰는 걸음을 적어야 봅니다"
+          elsif stats.waits
+            lines << "                 걸음과 걸음 사이에 시간이 흐르는 경우는, 아무 때나 밟을 수 있는 '1초만 보내는 걸음'(#{stats.waits.join(", ")})이 " \
+                     "끼어든 실행들로 봤습니다(그 걸음을 밟은 만큼만 흐릅니다. 걸음마다 1초를 두는 재확인은 따로 하지 않음)"
           end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
@@ -178,6 +191,12 @@ module Proven
             if pursuit.pause
               "         실제 실행: 시각들이 더 떨어져 있으면 달라지는 세계라서, 걸음마다 그 앞에 #{number(pursuit.pause)}마이크로초를 두고 " \
                 "실행 #{number(pursuit.paths)}개를 짧은 것부터 각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+            elsif pursuit.manner&.first == :apart
+              "         실제 실행: 걸음 사이에 1초가 지나면 달라지는 세계라서, #{starting(pursuit.manner)}걸음마다 그 앞에 #{number(pursuit.manner[1])}초를 두고 " \
+                "실행 #{number(pursuit.paths)}개를 짧은 것부터 각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+            elsif pursuit.manner
+              "         실제 실행: 초 안의 어디쯤에서 실행되느냐에 따라 달라지는 세계라서, 시계를 초의 뒷부분(#{late(pursuit.manner[1])}초 지난 때)에서 " \
+                "시작해 실행 #{number(pursuit.paths)}개를 짧은 것부터 각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
             else
               "         실제 실행: 탐색이 본 것을 믿을 수 없어, 실행 #{number(pursuit.paths)}개를 짧은 것부터 " \
                 "각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
@@ -214,6 +233,10 @@ module Proven
         elsif trace.reproduced && trace.pauses
           lines << "      빈 데이터베이스에서 처음부터, 걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다" \
                    "(#{trace.pauses.map { |_, gap| "#{number(gap)}마이크로초" }.join(", ")}로 세 번):"
+        elsif trace.reproduced && trace.manner&.first == :apart
+          lines << "      빈 데이터베이스에서 처음부터, #{starting(trace.manner)}걸음마다 그 앞에 #{number(trace.manner[1])}초를 두고 다시 실행해 재현했습니다:"
+        elsif trace.reproduced && trace.manner
+          lines << "      빈 데이터베이스에서 처음부터, 시계를 초의 뒷부분(#{late(trace.manner[1])}초 지난 때)에서 시작해 다시 실행해 재현했습니다:"
         elsif trace.reproduced
           lines << "      빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다:"
         elsif trace.steps.any?
@@ -239,7 +262,34 @@ module Proven
         elsif trace.message
           lines << "      #{broken_at(verdict)}: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
         end
+        if trace.reproduced && trace.apart == false && !verdict.suspect && verdict.status != :unknown
+          lines << "      (걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다: 걸음마다 그 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \
+                   "않았습니다. 걸음을 곧바로 이어 실행하는 테스트나 스크립트에서는 재현되고, 손으로 천천히 따라 하면 재현되지 않습니다.)"
+        end
         lines
+      end
+
+      # How far into a second, in seconds: 600000 is "0.6".
+      def late(microseconds)
+        format("%.6f", microseconds / 1_000_000.0).sub(/0+\z/, "")
+      end
+
+      # (for a manner that says when its runs begin)
+      def starting(manner)
+        case manner[2]
+        when Integer then "시계를 #{Time.at(manner[2]).utc.strftime("%Y-%m-%d %H:%M:%S UTC")}에 맞추고 "
+        when :aligned then "실행마다 마지막 걸음이 분이 바뀐 직후에 오게 시계를 맞추고 "
+        else ""
+        end
+      end
+
+      def manner_data(manner)
+        return nil unless manner
+
+        data = { "kind" => manner.first.to_s, "amount" => manner[1] }
+        data["starts_at"] = Time.at(manner[2]).utc.iso8601 if manner[2].is_a?(Integer)
+        data["aligned"] = true if manner[2] == :aligned
+        data
       end
 
       # A step property is broken by a step, not in a state.
@@ -344,8 +394,14 @@ module Proven
             "unloaded_groups" => stats.unloaded_groups,
             "load_walks" => stats.load_walks,
             "stood_in" => stats.stood_in,
+            "waits" => stats.waits,
+            "apart" => stats.apart,
+            "apart_runs" => stats.apart_runs,
+            "late" => stats.late,
+            "aligned" => stats.aligned,
             "pursuit" => stats.pursuit && {
-              "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted, "pause" => stats.pursuit.pause
+              "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted, "pause" => stats.pursuit.pause,
+              "manner" => manner_data(stats.pursuit.manner)
             },
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,
@@ -374,6 +430,8 @@ module Proven
         {
           "reproduced" => trace.reproduced,
           "pauses" => trace.pauses&.map { |stride, gap| { "stride" => stride, "gap" => gap } },
+          "manner" => manner_data(trace.manner),
+          "apart" => trace.apart,
           "message" => trace.message,
           "location" => trace.location,
           "recipe" => trace.recipe,

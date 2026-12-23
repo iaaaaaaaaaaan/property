@@ -25,10 +25,6 @@ class TickingClockProof < Proven::Proof
     Order.all.all? { |order| order.updated_at > order.created_at }
   end
 
-  always "시계는 같은 초 안에 있다" do
-    Time.current.to_i == Order.first.created_at.to_i
-  end
-
   sometimes "먼저 만든 주문이 나중에 배송된다" do
     first, second = Order.order(:id).map(&:shipped_at)
     !first.nil? && !second.nil? && first > second

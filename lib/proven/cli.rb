@@ -40,7 +40,8 @@ module Proven
       prepare_json
       boot
       runner = Runner.new(
-        paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going, boot: boot_note
+        paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going, boot: boot_note,
+        boot_clock: @boot_clock.to_a
       )
       results = runner.run
       clear_progress
@@ -122,7 +123,8 @@ module Proven
         environment = File.expand_path("config/environment.rb", Dir.pwd)
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
-        watch_boot { require environment }
+        @boot_clock = []
+        Clock.overhear(nil, [], @boot_clock) { watch_boot { require environment } }
         missing = Rails.env.test? && no_database?
         rebuilt = Rails.env.test? && stale_schema?
         ActiveRecord::Migration.maintain_test_schema! if Rails.env.test?

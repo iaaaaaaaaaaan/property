@@ -1,7 +1,7 @@
 # A job that fails while the document has no body yet, and is tried again later (retry_on).
 class ProvenTrapUnready < StandardError; end
 
-class ProvenTrapPublishJob < ApplicationJob
+class ProvenTrapPublishJob < ActiveJob::Base
   retry_on(ProvenTrapUnready, wait: 3.seconds, attempts: 2) { |_job, _error| nil }
 
   def perform(document)

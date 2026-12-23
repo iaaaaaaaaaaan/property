@@ -29,7 +29,10 @@ module Proven
     # +pauses+: nil, or - for a run that shows what it shows only when time passes
     # between its steps - the paces it was made at and came out the same:
     # [[microseconds at each reading of the clock, microseconds before each step], ...].
-    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses) do
+    # +manner+: nil, or the other way in which the run was made and shows what it
+    # shows (see Result::Pursuit). +apart+: for a run made in the usual way - did
+    # it show the same with a second before each of its steps? (nil: not tried.)
+    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart) do
       # The bare steps, as data that `proven --replay` can run again.
       def recipe
         steps.map { |shown| shown.step.recipe }

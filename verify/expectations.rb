@@ -717,6 +717,353 @@ INSERT_ALL_WITH_TIMESTAMPS = {
     RUBY
   ]
 }.freeze
+# ---- 검토 6에서 나온 것들 -------------------------------------------------------------------
+# 걸음과 걸음 사이에 흐르는 시간에 달린 코드들: 초 단위로 적는 시각, 1초가 안 되는 문턱, 구간으로 묶은 시각, 초 안의 어디쯤인가,
+# 밀리초까지 든 서명된 토큰.
+BETWEEN_STEPS = {
+  add: {
+    "app/models/patient.rb" => <<~RUBY,
+      # A waiting room. arrived_at is a Unix time in whole seconds, as payment and message APIs have it.
+      class Patient < ApplicationRecord
+        def self.arrive! = create!(arrived_at: Time.current.to_i)
+
+        # BUG: calls whoever came last, not whoever came first.
+        def self.call_next!
+          where(status: "waiting").order(arrived_at: :desc).first&.update!(status: "called")
+        end
+      end
+    RUBY
+    "app/models/draft.rb" => <<~RUBY,
+      # A draft whose times are kept in whole seconds (precision: 0).
+      class Draft < ApplicationRecord
+        def edited? = updated_at > created_at
+
+        # BUG: meant to throw away untouched drafts, throws away the edited ones.
+        def archive!
+          destroy! if edited?
+        end
+      end
+    RUBY
+    "app/models/sketch.rb" => <<~RUBY,
+      class Sketch < ApplicationRecord
+        # Rows are touched right after they are made (callbacks, counters): that is no edit.
+        def edited? = updated_at - created_at > 0.5
+
+        # BUG: meant to throw away untouched sketches, throws away the edited ones.
+        def archive!
+          destroy! if edited?
+        end
+      end
+    RUBY
+    "app/models/charge.rb" => <<~'RUBY',
+      class Charge < ApplicationRecord
+        # A double click must not charge twice: one charge per amount and ten seconds.
+        # BUG: two clicks on either side of where ten seconds end get two keys.
+        def self.pay!(amount)
+          key = "#{amount}-#{Time.current.to_i / 10}"
+          find_by(idempotency_key: key) || create!(idempotency_key: key, amount: amount)
+        end
+      end
+    RUBY
+    "app/models/pass.rb" => <<~RUBY,
+      class Pass < ApplicationRecord
+        # Whole seconds, for the ticket printer. BUG: round goes up in the second half of a second.
+        def self.issue!
+          now = Time.current.round
+          create!(valid_from: now, valid_until: now + 1.hour)
+        end
+      end
+    RUBY
+    "app/models/login.rb" => <<~RUBY,
+      class Login < ApplicationRecord
+        # The token carries its issue time the way a JWT does: "iat", whole seconds.
+        def token = { "id" => id, "iat" => Time.current.to_i }
+
+        def sign_out_everywhere! = update!(signed_out_everywhere_at: Time.current)
+
+        # BUG: a token issued in the very second of the sign-out is still taken.
+        def self.for(token)
+          login = find_by(id: token["id"]) or return
+          login if login.signed_out_everywhere_at.nil? || token["iat"] >= login.signed_out_everywhere_at.to_i
+        end
+      end
+    RUBY
+    "app/models/card.rb" => <<~RUBY,
+      class Card < ApplicationRecord
+        # What the API shows (JSON, to the millisecond).
+        def edited? = updated_at.as_json != created_at.as_json
+
+        # The editor saves once more by itself right after a card is made: no news within half a second.
+        # BUG: a card edited between a millisecond and half a second after it was made shows as edited, and nobody is told.
+        def edit!(title)
+          update!(title: title)
+          update_columns(watchers_told: true) if updated_at - created_at > 0.5
+        end
+      end
+    RUBY
+    "app/models/member.rb" => <<~RUBY
+      class Member < ApplicationRecord
+        # As has_secure_password defines it in Rails 8 (password_reset_token), without bcrypt.
+        generates_token_for(:password_reset, expires_in: 15.minutes) { password_mark }
+
+        def self.reset!(token, mark)
+          find_by_token_for(:password_reset, token)&.update!(password_mark: mark)
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "patients", force: :cascade do |t|
+      t.string "status", default: "waiting", null: false
+      t.integer "arrived_at", null: false
+    end
+
+    create_table "drafts", force: :cascade do |t|
+      t.string "title", null: false
+      t.datetime "created_at", precision: 0, null: false
+      t.datetime "updated_at", precision: 0, null: false
+    end
+
+    create_table "sketches", force: :cascade do |t|
+      t.string "title", null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+    end
+
+    create_table "charges", force: :cascade do |t|
+      t.string "idempotency_key", null: false
+      t.integer "amount", null: false
+      t.index ["idempotency_key"], name: "index_charges_on_idempotency_key", unique: true
+    end
+
+    create_table "passes", force: :cascade do |t|
+      t.datetime "valid_from", null: false
+      t.datetime "valid_until", null: false
+    end
+
+    create_table "logins", force: :cascade do |t|
+      t.string "name", null: false
+      t.datetime "signed_out_everywhere_at"
+    end
+
+    create_table "cards", force: :cascade do |t|
+      t.string "title", null: false
+      t.boolean "watchers_told", default: false, null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+    end
+
+    create_table "members", force: :cascade do |t|
+      t.string "email", null: false
+      t.string "password_mark", null: false
+    end
+  RUBY
+}.freeze
+# 먼저 온 사람을 부르는 올바른 대기실.
+CALL_THE_FIRST = { file: "app/models/patient.rb", change: ["order(arrived_at: :desc)", "order(:arrived_at, :id)"] }.freeze
+# Proven의 시계 밖에서 시간이 정해지는 코드들: sleep, 파일의 시각, 알림의 시각, 클래스가 로드될 때 읽은 시계.
+OFF_THE_CLOCK = {
+  add: {
+    "app/models/hold.rb" => <<~RUBY,
+      # A seat is held for a short time; whoever holds it may confirm it.
+      class Hold < ApplicationRecord
+        LASTS = 1.second
+
+        def self.take(seat, holder)
+          return if exists?(seat: seat, confirmed: true)
+          return if where(seat: seat).where("expires_at > ?", Time.current).exists?
+
+          create!(seat: seat, holder: holder, expires_at: LASTS.from_now)
+        end
+
+        # BUG: does not look whether the hold has run out (and the seat gone to somebody else).
+        def confirm! = update!(confirmed: true)
+      end
+    RUBY
+    "app/models/receipt.rb" => <<~RUBY,
+      # Receipts are numbered by the second they were issued in. If the number is
+      # taken, wait for the next second: no two receipts ever share a number.
+      class Receipt < ApplicationRecord
+        def self.issue!(amount)
+          number = Time.current.strftime("%Y%m%d%H%M%S")
+          if exists?(number: number)
+            sleep 1
+            number = Time.current.strftime("%Y%m%d%H%M%S")
+          end
+          create!(number: number, amount: amount)
+        end
+      end
+    RUBY
+    "app/models/worker.rb" => <<~'RUBY',
+      # A worker shows that it is alive by touching a file, as process supervisors have it.
+      class Worker < ApplicationRecord
+        def pulse = Rails.root.join("tmp", "worker-#{id}.pulse")
+
+        def beat! = FileUtils.touch(pulse)
+
+        def alive? = pulse.exist? && pulse.mtime > 2.seconds.ago
+
+        def self.supervise! = find_each { |worker| worker.update!(restarts: worker.restarts + 1) unless worker.alive? }
+      end
+    RUBY
+    "app/models/beacon.rb" => <<~'RUBY',
+      # A beacon shows that it is alive by writing down the time. This app asks the operating
+      # system for it with the date command, to agree with the shell scripts around it.
+      class Beacon < ApplicationRecord
+        def self.system_time = `date +%s`.to_i
+
+        def beat! = update!(beat_at: Beacon.system_time)
+
+        def alive? = beat_at.present? && beat_at > 2.seconds.ago.to_i
+
+        def self.supervise! = find_each { |beacon| beacon.update!(restarts: beacon.restarts + 1) unless beacon.alive? }
+      end
+    RUBY
+    "app/models/article.rb" => <<~RUBY,
+      class Article < ApplicationRecord
+        has_one :index_entry
+
+        def self.publish!(title)
+          article = create!(title: title)
+          ActiveSupport::Notifications.instrument("article.changed", article: article)
+        end
+
+        # Tells the listeners once more (a "reindex" button).
+        def announce! = ActiveSupport::Notifications.instrument("article.changed", article: self)
+
+        # Has the search index seen the last change?
+        def searchable? = index_entry.present? && index_entry.indexed_at > updated_at
+      end
+    RUBY
+    "app/models/index_entry.rb" => "class IndexEntry < ApplicationRecord\nend\n",
+    "config/initializers/search_index.rb" => <<~RUBY,
+      # The app's search index, kept up to date by an Active Support notification (the five-argument
+      # block of the Rails guide: started and finished are times).
+      Rails.application.config.after_initialize do
+        ActiveSupport::Notifications.subscribe("article.changed") do |_name, started, _finished, _id, payload|
+          article = payload[:article]
+          IndexEntry.find_or_initialize_by(article_id: article.id).update!(title: article.title, indexed_at: started)
+        end
+      end
+    RUBY
+    "app/models/book.rb" => <<~RUBY
+      class Book < ApplicationRecord
+        validates :published_year, inclusion: { in: 1900..Date.current.year }
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "holds", force: :cascade do |t|
+      t.string "seat", null: false
+      t.string "holder", null: false
+      t.boolean "confirmed", default: false, null: false
+      t.datetime "expires_at", null: false
+    end
+
+    create_table "receipts", force: :cascade do |t|
+      t.string "number", null: false
+      t.integer "amount", null: false
+    end
+
+    create_table "workers", force: :cascade do |t|
+      t.string "name", null: false
+      t.integer "restarts", default: 0, null: false
+    end
+
+    create_table "articles", force: :cascade do |t|
+      t.string "title", null: false
+      t.datetime "updated_at", null: false
+    end
+
+    create_table "index_entries", force: :cascade do |t|
+      t.integer "article_id", null: false
+      t.string "title", null: false
+      t.datetime "indexed_at", null: false
+    end
+
+    create_table "books", force: :cascade do |t|
+      t.string "title", null: false
+      t.integer "published_year", null: false
+    end
+
+    create_table "beacons", force: :cascade do |t|
+      t.string "name", null: false
+      t.integer "beat_at"
+      t.integer "restarts", default: 0, null: false
+    end
+  RUBY
+}.freeze
+# 배송 규칙을 rule_settings 표에서 켜고 끄는 앱(SHIPPING_RULES에 더해서).
+RULE_SETTINGS = {
+  add: SHIPPING_RULES.merge(
+    "app/models/shipping_rule.rb" => <<~RUBY,
+      # Rules an order must pass before it ships. Every subclass is a rule; a rule can be switched off in rule_settings.
+      class ShippingRule
+        class Refused < StandardError; end
+
+        # (The bug: a rule nobody has mentioned yet is not loaded, so it is not among the subclasses.)
+        def self.check!(order)
+          subclasses.select { |rule| RuleSetting.enabled?(rule.name) }.each { |rule| rule.new.check!(order) }
+        end
+      end
+    RUBY
+    "app/models/rule_setting.rb" => <<~RUBY
+      # Which shipping rules are switched on. A rule without a row is on.
+      class RuleSetting < ApplicationRecord
+        def self.enabled?(name)
+          find_by(name: name)&.enabled != false
+        end
+      end
+    RUBY
+  ),
+  tables: tables.(<<~RUBY)
+    create_table "rule_settings", force: :cascade do |t|
+      t.string "name", null: false
+      t.boolean "enabled", default: true, null: false
+    end
+  RUBY
+}.freeze
+# 백 번에 한 번 새 코드를 태우는 앱(CANARY)인데, 뽑는 문이 다르다.
+canary = ->(draw, constant = nil) do
+  changes = [{
+    file: "app/services/withdraw.rb",
+    change: [
+      %(    account.with_lock do\n),
+      %(    # A canary release: the new code serves one request in N. (It forgets the balance check.)\n) +
+        %(    return account.update!(balance: account.balance - amount) if #{draw}\n\n    account.with_lock do\n)
+    ]
+  }]
+  changes << { file: "app/services/withdraw.rb", change: [%(class Withdraw\n), %(class Withdraw\n  #{constant}\n)] } if constant
+  changes.freeze
+end
+CANARY_BY_SECURE_SAMPLE = canary.("SLOTS.sample(random: SecureRandom) == :canary", "SLOTS = (Array.new(99, :stable) + [:canary]).freeze")
+CANARY_BY_RELATION_SAMPLE = canary.("Server.all.sample.canary?")
+SERVERS = {
+  add: { "app/models/server.rb" => "# An app server a request can land on. One of them runs the new release.\nclass Server < ApplicationRecord\nend\n" },
+  tables: tables.(<<~RUBY)
+    create_table "servers", force: :cascade do |t|
+      t.string "name", null: false
+      t.boolean "canary", default: false, null: false
+    end
+  RUBY
+}.freeze
+PROMOTION = {
+  "app/models/promotion.rb" => <<~RUBY
+    # Issues coupons that run for six calendar months from the moment they are issued.
+    module Promotion
+      # Six months later, at the same time of day where the coupon was issued.
+      def self.issue!(code, at:)
+        Coupon.create!(code: code, max_uses: 1, expires_at: at + 6.months)
+      end
+
+      # BUG: does the arithmetic in UTC, so the end is an hour off whenever
+      # daylight saving time begins or ends within the six months.
+      def self.issue_in_utc!(code, at:)
+        Coupon.create!(code: code, max_uses: 1, expires_at: at.getutc + 6.months)
+      end
+    end
+  RUBY
+}.freeze
 RELATIVE_HELPER_PROOF = <<~RUBY
   require_relative "../test_helper" # 테스트 파일에서 하던 대로
 
@@ -971,7 +1318,9 @@ TRAPS = [
     # 테스트 환경이 클래스를 미리 다 읽으면(eager_load, 이 앱에서는 CI=1) 상수는 Proven이 테스트 DB를 비우기도 전에,
     # 거기 남아 있던 내용으로 채워진다. 어느 증명의 세계에도 없는 값이다.
     name: "클래스가 읽힐 때 관리자 목록을 상수에 담는 앱, 부팅하면서 클래스를 다 읽는 설정(CI=1): 부팅 중에 DB를 읽었다고 알리고 판정하지 않는다",
-    changes: BOOT_READ, env: { "CI" => "1" }, truth: ["boot_read_truth.rb", true],
+    # (실제 앱에는 클래스를 쓸 때 읽는 기본 설정에서 물어본다: 그 대본은 "관리자가 요청한 뒤 물러난다"이고, 미리 다 읽는 설정에서는
+    # 상수가 부팅 때의 DB 내용이라 대본을 시작하기도 전에 정해져 있다.)
+    changes: BOOT_READ, env: { "CI" => "1" }, truth: ["boot_read_truth.rb", true], truth_env: {},
     proofs: ["boot_read_proof.rb"], exit: 2,
     verdicts: { "주문은 하나다" => "unknown" },
     says: ["앱이 부팅하는 동안", "app/controllers/application_controller.rb:7"]
@@ -1011,8 +1360,11 @@ TRAPS = [
       "config/initializers/session_store.rb" =>
         %(Rails.application.config.session_store :cookie_store, key: "_shop_session", expire_after: 30.minutes\n)
     },
-    proofs: ["timeout_proof.rb"], exit: 0, proved_ok: true,
-    verdicts: { "행동 list 안의 단언은 언제나 통과한다" => "proved" }
+    # 두 번째 증명에는 시간을 보내는 걸음이 없다. 걸음 앞에 1초를 두고 다시 걸으면 쿠키의 만료 시각이 1초 밀리는데,
+    # 그것을 "앱이 다르게 동작했다"고 하면 안 된다.
+    proofs: ["timeout_proof.rb", "timeout_plain_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "행동 list 안의 단언은 언제나 통과한다" => "proved", "로그인한 사람만 문서 목록을 받는다" => "proved" },
+    says: ["걸음마다 그 앞에 1초를 두고도 한 번씩"], unsaid: ["1초만 지나도 다르게 동작합니다"]
   },
   {
     # 세션 id 는 Rails 가 무작위로 뽑는다. Proven 은 "어느 값이든 같은 것"으로 보고 상태를 합치는데,
@@ -1262,6 +1614,236 @@ TRAPS = [
     proofs: ["test/proofs/relative_helper_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "잔액은 음수가 되지 않는다" => "proved" },
     says: ["테스트 DB가 아직 없어서"], unsaid: ["runs,", "assertions,", "스키마가 바뀌었습니다"]
+  },
+  # ---- 걸음과 걸음 사이에 흐르는 시간 (검토 6) -----------------------------------------------------
+  {
+    # 탐색의 시계는 시간을 보내는 걸음이 없는 세계의 걸음들을 모두 같은 1초 안에 둔다. 예전에는 "범위 안에서 증명됨"이라고 했다.
+    # 두 번째 증명에는 시간이 흐르는 걸음(문 닫기)이 있지만 아무 때나 밟는 '시간만 보내는 걸음'이 아니다: 그런 세계도 다시 걸어 본다.
+    name: "온 시각을 초 단위의 Unix 시각으로 적고 맨 나중에 온 사람을 부르는 대기실: 걸음마다 1초를 둔 실제 실행에서 깨지는 것을 찾아낸다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["waiting_room_truth.rb", true],
+    proofs: ["waiting_room_proof.rb", "waiting_room_closing_proof.rb"], exit: 1,
+    verdicts: {
+      "먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다" => "refuted",
+      "문을 닫는 세계에서도, 먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다" => "refuted"
+    },
+    says: [
+      "걸음마다 그 앞에 1초를 두고 한 실제 실행에서 찾았습니다", "action(:wait) { travel 1.second }",
+      "이 세계에는 시간을 보내는 걸음이 없어서", "이 세계에는 아무 때나 밟을 수 있는 '시간만 보내는 걸음'이 없어서"
+    ],
+    reenact: "waiting_room_trace.rb", only_here: true,
+    refutes: [
+      "먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다",
+      "문을 닫는 세계에서도, 먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다"
+    ]
+  },
+  {
+    name: "같은 대기실, 보고서가 알려 준 대로 기다리는 걸음을 적은 증명(action(:wait) { travel 1.second }): 탐색이 바로 반례를 찾는다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["waiting_room_wait_proof.rb"], exit: 1,
+    verdicts: { "기다리는 걸음이 있는 세계에서, 먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다" => "refuted" },
+    unsaid: ["실제 실행에서 찾았습니다"],
+    reenact: "waiting_room_trace.rb", only_here: true,
+    refutes: "기다리는 걸음이 있는 세계에서, 먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다"
+  },
+  {
+    name: "먼저 온 사람을 부르는 올바른 대기실: 걸음마다 1초를 두고 다시 걸어 본 뒤에 증명하고, 기다리는 걸음이 있는 증명은 그 걸음이 든 실행으로 봤다고 말한다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables], CALL_THE_FIRST], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["waiting_room_proof.rb", "waiting_room_wait_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: {
+      "먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다" => "proved_within_bounds",
+      "기다리는 걸음이 있는 세계에서, 먼저 온 사람이 기다리는데 나중에 온 사람을 부르지 않는다" => "proved_within_bounds"
+    },
+    says: ["걸음마다 그 앞에 1초를 두고도 한 번씩", "아무 때나 밟을 수 있는 '1초만 보내는 걸음'(wait)이 끼어든 실행들로 봤습니다"]
+  },
+  {
+    # 같은 1초 안에서는 고쳐도 updated_at이 created_at과 같거나(초 단위 열) 0.5초 문턱을 넘지 않는다. 예전에는 "증명됨"이라고 했다.
+    name: "'고친 적이 있는가'를 초 단위 시각이나 0.5초 문턱으로 아는 앱이 고친 것을 지운다: 걸음마다 1초를 둔 실제 실행에서 깨지는 것을 찾아낸다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["kept_truth.rb", true],
+    proofs: ["draft_proof.rb", "sketch_proof.rb"], exit: 1,
+    verdicts: { "보관해도 초안은 사라지지 않는다" => "refuted", "보관해도 밑그림은 사라지지 않는다" => "refuted" },
+    says: ["걸음마다 그 앞에 1초를 두고 한 실제 실행에서 찾았습니다"],
+    reenact: "kept_trace.rb", only_here: true,
+    refutes: ["보관해도 초안은 사라지지 않는다", "보관해도 밑그림은 사라지지 않는다"]
+  },
+  {
+    # 두 번의 클릭 사이에 구간이 바뀌는 일은 같은 1초 안에서는 없고, 1초 간격이어도 열 번에 한 번이다. 예전에는 "증명됨"이라고 했다.
+    name: "중복 결제를 '금액과 10초 구간의 번호'로 막는 앱: 구간이 바뀌는 곳의 양쪽에 떨어진 두 번의 클릭을, 분이 바뀌는 곳에 시계를 맞춘 실제 실행에서 찾아낸다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["charge_truth.rb", true],
+    proofs: ["charge_proof.rb", "charge_pinned_proof.rb"], exit: 1,
+    verdicts: { "연달아 눌러도 한 번만 결제된다" => "refuted", "구간이 바뀌기 직전에 시작해도, 연달아 눌러도 한 번만 결제된다" => "refuted" },
+    says: [
+      "실행마다 마지막 걸음이 분이 바뀐 직후에 오도록 시계를 맞췄고", "에 맞추고 걸음마다 그 앞에 1초를 두고 다시 실행해 재현했습니다",
+      "구간이 바뀌는 때를 보려면 clock으로 시작 시각을 그 직전에 맞춥니다"
+    ],
+    reenact: "charge_trace.rb", only_here: true,
+    refutes: ["연달아 눌러도 한 번만 결제된다", "구간이 바뀌기 직전에 시작해도, 연달아 눌러도 한 번만 결제된다"]
+  },
+  {
+    # 탐색의 시계는 초의 맨 앞에서 시작한다. 예전에는 "범위 안에서 증명됨"이라고 했다.
+    name: "표의 시작 시각을 초 단위로 반올림하는 앱(Time.current.round): 초의 뒷부분에서 시작한 실제 실행에서 깨지는 것을 찾아낸다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["pass_truth.rb", true],
+    proofs: ["pass_proof.rb"], exit: 1,
+    verdicts: { "방금 끊은 표는 바로 쓸 수 있다" => "refuted" },
+    says: ["시계를 초의 뒷부분(0.6초 지난 때)에서 시작한 실제 실행에서 찾았습니다", "Time.current.round"],
+    reenact: "pass_trace.rb", only_here: true, refutes: "방금 끊은 표는 바로 쓸 수 있다"
+  },
+  {
+    # 반례는 진짜이지만, 걸음을 손으로 천천히 따라 하면 나타나지 않는다. 예전 보고서에는 그 말이 없었다.
+    name: "로그아웃한 바로 그 초에 발급된 토큰을 받아 주는 앱: 반례를 내고, 걸음 사이가 1초가 안 될 때만 일어나는 일이라고 말한다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["sign_out_truth.rb", true],
+    proofs: ["sign_out_proof.rb"], exit: 1,
+    verdicts: { "모두 로그아웃한 뒤에는 옛 토큰을 쓸 수 없다" => "refuted" },
+    says: ["걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다", "손으로 천천히 따라 하면 재현되지 않습니다"],
+    reenact: "sign_out_trace.rb", only_here: true, refutes: "모두 로그아웃한 뒤에는 옛 토큰을 쓸 수 없다"
+  },
+  {
+    # 걸음 앞에 1밀리초 남짓을 둔 실제 실행에서 찾은 반례. 예전 보고서는 "실제로는 한 걸음이 앞 걸음보다 한참 뒤에 오므로"라고 했는데,
+    # 한참 뒤(0.5초 넘어서)에 오면 바로 이 반례가 나타나지 않는다.
+    name: "만든 지 1밀리초에서 0.5초 사이에 고친 카드를 알리지 않는 앱: 걸음 앞에 시간을 둔 실제 실행에서 찾아내고, 걸음 사이가 1초가 안 될 때만 일어나는 일이라고 말한다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["card_truth.rb", true],
+    proofs: ["card_proof.rb"], exit: 1,
+    verdicts: { "고친 카드는 지켜보는 사람에게 알려져 있다" => "refuted" },
+    says: ["걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다", "걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다"],
+    unsaid: ["한참 뒤에 오므로"],
+    reenact: "card_trace.rb", only_here: true, refutes: "고친 카드는 지켜보는 사람에게 알려져 있다"
+  },
+  {
+    # 토큰에는 만료 시각이 밀리초까지 들어 있다. 예전에는 링크를 한 번만 만드는 증명도 "모름"이었고, 고칠 길도 없었다(Rails의 토큰이므로).
+    name: "Rails의 비밀번호 재설정 토큰(generate_token_for)을 쓰는 올바른 앱: 링크를 한 번 만드는 증명은 증명하고, 걸음마다 새로 만드는 증명은 판정하지 않고 왜인지와 고칠 길을 알려 준다",
+    add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["reset_truth.rb", false],
+    proofs: ["reset_once_proof.rb", "reset_twice_proof.rb"], exit: 2, proved_ok: true,
+    verdicts: { "한 번 쓴 링크로는 다시 바꿀 수 없다" => "proved", "다시 만든 링크도, 한 번 쓰면 다시 쓸 수 없다" => "unknown" },
+    says: ["Rails가 서명한 토큰이 들어 있습니다", "@token ||= ..."]
+  },
+  # ---- Proven의 시계 밖에서 정해지는 시간 (검토 6) ---------------------------------------------------
+  {
+    # 예전에는 sleep이 그냥 지나가서(시계가 흐르지 않아서), 맡은 것이 풀리지 않는 세계를 보고 "범위 안에서 증명됨"이라고 했다.
+    name: "맡아 둔 좌석이 풀린 뒤에도 확정해 주는 앱, 풀리기를 sleep으로 기다리는 증명: sleep 2는 시계를 2초 보내서 반례를 찾고, sleep 1.1은 판정하지 않는다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["hold_truth.rb", true],
+    proofs: ["hold_wait_proof.rb", "hold_nap_proof.rb"], exit: 1,
+    verdicts: {
+      "한 좌석이 두 사람에게 확정되지 않는다" => "refuted",
+      "1.1초를 쉬는 세계에서도, 한 좌석이 두 사람에게 확정되지 않는다" => "unknown"
+    },
+    says: ["걸음 안에서 초 단위로 떨어지지 않는 시간을 쉬었습니다(sleep 1.1", "sleep 2는 travel 2.seconds와 같습니다"],
+    reenact: "hold_trace.rb", only_here: true, refutes: "한 좌석이 두 사람에게 확정되지 않는다"
+  },
+  {
+    # 예전에는 앱의 sleep 1이 그냥 지나가서 같은 초의 번호가 한 번 더 나왔고, 올바른 앱에 "반례"를 냈다.
+    name: "번호가 겹치면 1초를 쉬고 다음 초의 번호를 쓰는 올바른 앱(앱 안의 sleep 1): 증명하고, 걸음마다 1초를 두고도 다시 걸어 본다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["receipt_truth.rb", false],
+    proofs: ["receipt_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "영수증 번호는 겹치지 않는다" => "proved_within_bounds" },
+    says: ["걸음마다 그 앞에 1초를 두고도 한 번씩"]
+  },
+  {
+    # 예전에는 올바른 앱에 "반례"를 냈다(travel 3.seconds 뒤에 건드린 파일이 Proven의 시계로는 3초 전의 것으로 보여서).
+    name: "살아 있다는 신호를 파일의 시각으로 주고받는 올바른 앱(File.mtime): 반례를 내지 않고, 파일의 시각은 Proven의 시계를 따르지 않는다고 알린다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["pulse_truth.rb", false],
+    proofs: ["pulse_proof.rb"], exit: 2,
+    verdicts: { "방금 신호를 보낸 작업자를 다시 띄우지 않는다" => "unknown" },
+    says: ["앱이 파일의 시각을 읽었습니다(app/models/worker.rb:7", "touched_at: Time.current"]
+  },
+  {
+    # 다른 프로그램이 읽는 시각도 운영체제의 시계다. 예전에는 올바른 앱에 "반례"를 냈다.
+    name: "살아 있다는 신호의 시각을 date 명령으로 얻는 올바른 앱(`date +%s`): 반례를 내지 않고, 다른 프로그램은 Proven의 시계를 보지 못한다고 알린다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["beacon_truth.rb", false],
+    proofs: ["beacon_proof.rb"], exit: 2,
+    verdicts: { "방금 신호를 보낸 것을 다시 띄우지 않는다" => "unknown" },
+    says: ["앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb:4", "Time.current를 쓰면 확인할 수 있습니다"]
+  },
+  {
+    # 예전에는 알림의 시각이 실제 시계의 것이어서, 올바른 앱에 "반례"를 내거나 세계가 닫히지 않았다.
+    name: "Active Support 알림이 준 시각(started)을 색인에 적는 올바른 앱: 알림의 시각도 Proven의 시계에서 나오고, 증명한다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["article_truth.rb", false],
+    proofs: ["article_proof.rb", "reindex_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "낸 글은 검색에 반영되어 있다" => "proved_within_bounds", "글은 하나다" => "proved" }
+  },
+  {
+    # 예전에는 실제 시계의 '올해'를 간직한 클래스로 탐색해서, 2030년에 시작한 앱에서는 거짓인 성질을 "증명됨"이라고 했다.
+    name: "'올해'를 클래스 본문에서 읽는 앱(1900..Date.current.year), 2030년에 시작하는 증명: 증명 파일이 클래스를 먼저 부르면 판정하지 않고, 세계 안에서 처음 부르면 2030년에 시작한 앱 그대로 반례를 찾는다",
+    add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["book_truth.rb", true],
+    proofs: ["book_named_proof.rb", "book_unnamed_proof.rb"], exit: 1,
+    verdicts: {
+      "(이름을 부른 증명) 2030년 책은 아직 없다" => "unknown",
+      "(이름을 부른 증명) 올해(2030년) 나온 책을 등록할 수 있다" => "unknown",
+      "2030년 책은 아직 없다" => "refuted",
+      "올해(2030년) 나온 책을 등록할 수 있다" => "proved"
+    },
+    says: ["로드되면서 시계를 읽었습니다(app/models/book.rb:2)", "->(record) { 1900..Date.current.year }"],
+    reenact: "book_trace.rb", only_here: true, refutes: "2030년 책은 아직 없다"
+  },
+  # ---- 값이 블록에서 블록으로 넘어갈 때 (검토 6) ---------------------------------------------------
+  {
+    # 예전에는 변수에 담긴 시각이 다음 블록으로 넘어가면서 고정된 차이(-05:00)만 아는 시각이 됐다:
+    # 올바른 앱에 "반례"를 내고, UTC에서 셈하는 버그는 "증명됨"이라고 했다.
+    name: "서머타임이 있는 시간대(TZ=America/New_York)의 Time.now를 변수에 담아 쓰는 증명: 시각은 자기 시간대를 안 채로 넘어가고, 올바른 발급은 증명하고 UTC에서 여섯 달을 더하는 발급은 반례를 찾는다",
+    add: PROMOTION, env: { "TZ" => "America/New_York" },
+    truth: ["issued_truth.rb", true],
+    proofs: ["issued_proof.rb", "issued_utc_proof.rb"], exit: 1, proved_ok: true,
+    verdicts: {
+      "쿠폰은 발급 여섯 달 뒤 같은 시각에 끝난다" => "proved",
+      "UTC에서 셈하는 앱에서도, 쿠폰은 발급 여섯 달 뒤 같은 시각에 끝난다" => "refuted"
+    },
+    reenact: "issued_trace.rb", only_here: true, refutes: "UTC에서 셈하는 앱에서도, 쿠폰은 발급 여섯 달 뒤 같은 시각에 끝난다"
+  },
+  # ---- 프로세스에 무엇이 로드되어 있는가 (검토 6) --------------------------------------------------
+  {
+    # 예전에는 증명 파일을 읽으면서 로드된 BulkRule을 모든 프로세스가 물려받아 "범위 안에서 증명됨"이라고 했다.
+    name: "배송 규칙을 ShippingRule.subclasses로 찾는 앱, 인자의 범위를 앱의 상수로 적은 증명(1..(BulkRule::LIMIT + 1)): 탐색하지 않고, 왜 안 되는지와 고칠 길을 알려 준다",
+    add: SHIPPING_RULES, changes: SHIPPING_RULES_CHECK,
+    proofs: ["limit_constant_proof.rb"], exit: 3, proved_ok: true,
+    says: ["limit_constant_proof.rb:10: 증명 파일을 읽는 동안 앱의 클래스 BulkRule이(가) 로드됐습니다", "지금 적은 식을 그대로 -> { } 안에 넣어"]
+  },
+  {
+    name: "같은 앱, 알려 준 대로 고친 증명(-> { 1..(BulkRule::LIMIT + 1) })과, 걸음 성질의 블록이 그 상수를 부르는 증명: 새 프로세스의 첫 걸음에서 깨지는 실행을 찾아낸다",
+    add: SHIPPING_RULES, changes: SHIPPING_RULES_CHECK, truth: ["limit_truth.rb", true],
+    proofs: ["limit_lambda_proof.rb", "limit_step_proof.rb"], exit: 1,
+    verdicts: {
+      "범위를 람다로 적어도, 한도를 넘는 주문은 배송되지 않는다" => "refuted",
+      "걸음 성질이 규칙을 불러도, 한도를 넘는 주문은 배송되지 않는다" => "refuted"
+    },
+    says: ["이 프로세스는 이 길에 쓰이는 것만 로드했습니다"],
+    reenact: "limit_trace.rb", only_here: true,
+    refutes: ["범위를 람다로 적어도, 한도를 넘는 주문은 배송되지 않는다", "걸음 성질이 규칙을 불러도, 한도를 넘는 주문은 배송되지 않는다"]
+  },
+  {
+    # 예전에는 '덜 로드된 프로세스'가 상태에 이름이 적힌 클래스("BulkRule")를 먼저 로드하고 걸음을 실행해서 "증명됨"이라고 했다.
+    name: "같은 앱에 규칙을 켜고 끄는 표가 있고, setup이 규칙의 이름이 적힌 행을 만드는 증명: 이름이 적혀 있다고 클래스를 먼저 로드하지 않고, 새 프로세스의 첫 걸음에서 깨지는 실행을 찾아낸다",
+    add: RULE_SETTINGS[:add], changes: SHIPPING_RULES_CHECK + [RULE_SETTINGS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["rule_setting_truth.rb", true],
+    proofs: ["rule_setting_proof.rb"], exit: 1,
+    verdicts: { "규칙을 켜는 행이 있어도, 큰 주문은 배송되지 않는다" => "refuted" },
+    reenact: "rule_setting_trace.rb", only_here: true, refutes: "규칙을 켜는 행이 있어도, 큰 주문은 배송되지 않는다"
+  },
+  {
+    # 예전에는 이 두 문으로 뽑는 것을 듣지 못해서, 백 번에 한 번 타는 코드를 한 번도 못 본 채 "증명됨"이라고 했다.
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 sample(random: SecureRandom): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_SECURE_SAMPLE, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    name: "서버 300대 가운데 한 대가 잔액 검사를 빼먹는 앱, 뽑는 문이 Active Record 관계의 sample(Server.all.sample): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: SERVERS[:add], changes: CANARY_BY_RELATION_SAMPLE + [SERVERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["canary_servers_truth.rb", true],
+    proofs: ["canary_servers_proof.rb"], exit: 2,
+    verdicts: { "서버를 무작위로 골라도, 잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
   }
 ].freeze
 
@@ -1301,13 +1883,59 @@ SCENARIOS = [
   {
     file: "step_errors_proof.rb", exit: 2,
     why: "걸음 전후를 견주는 성질이 답을 낼 수 없는 여덟 가지: 저마다 까닭과 고칠 길을 알려 주고 모름이라 하며, 멀쩡한 성질은 증명한다. " \
-         "문자열은 글자 순서로 견주지 않는다(그 순서로는 뒤로 간 상태가 '줄지 않았다'가 된다)",
+         "문자열은 글자 순서로 견주지 않는다(그 순서로는 뒤로 간 상태가 '줄지 않았다'가 된다). 걸음 전후에 바뀌지 않은 값은 " \
+         "어떤 종류든 '줄지 않았다'",
     verdicts: unknown.("레코드를 돌려줌", "질의를 돌려줌", "참도 거짓도 아닌 답", "읽는 블록이 씀", "견줄 수 없는 값", "문자열을 견줌",
                        "배열을 견줌", "견주다가 예외")
-      .merge("멀쩡한 성질" => "proved"),
+      .merge("멀쩡한 성질" => "proved", "바뀌지 않는 문자열" => "proved"),
     says: ["레코드는 걸음 뒤에 다시 읽으면", "질의는 쓸 때 읽히므로", "true나 false가 아닌 것(Integer)", "읽기만 해야 하는데",
            "크기로 견줄 수 없습니다", "NoMethodError", ".to_i나 || 0을 붙여", "문자열의 순서는 Proven이 알 수 없습니다",
-           "배열은 Set으로 바꿔 돌려주세요(.to_set)"]
+           "배열은 어느 쪽이 큰지 정해져 있지 않습니다", "Order.shipped.ids.to_set"]
+  },
+  {
+    file: "step_hints_proof.rb", exit: 2,
+    why: "'행마다 줄지 않는다'를 처음 적을 때 흔한 세 모양: 견줄 수 없는 키를 짚어 주고(값이 nil인 행), 기본값이 있는 해시(Hash.new(0))는 " \
+         "받고, 걸음 전후에 종류가 달라진 값은 그렇다고 말한다",
+    verdicts: {
+      "어느 주문의 배송 시각도 뒤로 가지 않는다" => "unknown", "배송된 주문 수는 사람마다 줄지 않는다" => "proved",
+      "배송 시각은 뒤로 가지 않는다(없으면 0)" => "unknown"
+    },
+    says: ["키 1에서 견줄 수 없습니다(nil →", "값이 nil인 행은 빼고 돌려주세요", "걸음 전의 값은 수이고 걸음 뒤의 값은 시각입니다"]
+  },
+  {
+    file: "step_hints_followed_proof.rb", exit: 0,
+    why: "그 안내를 그대로 따른 증명: 올바른 앱이므로 증명한다",
+    tally: { "proved" => 3 }
+  },
+  {
+    file: "step_date_time_proof.rb", exit: 2,
+    why: "걸음 전에는 날짜, 걸음 뒤에는 시각인 값: 날짜를 몇 시로 볼지는 앱이 정할 일이므로 견주지 않는다" \
+         "(Ruby는 UTC 자정으로 보고 견준다: 그 순서로는 반례도 증명도 틀릴 수 있다). 시각끼리 견주는 성질은 증명한다",
+    verdicts: {
+      "보여 주는 기한은 당겨지지 않는다" => "unknown", "보여 주는 기한은 미뤄지지 않는다" => "unknown",
+      "만료 시각은 당겨지지 않는다" => "proved"
+    },
+    says: ["날짜와 시각은 견줄 수 없습니다", "키 \"HALF\"에서 견줄 수 없습니다"]
+  },
+  {
+    file: "step_watch_refused_proof.rb", exit: 3,
+    why: "every_step의 모양(watch:)으로 적은 never_decreases는 받지 않고, 어떻게 적는지 알려 준다",
+    says: ["(받은 것: watch:)"]
+  },
+  {
+    file: "step_arity_refused_proof.rb", exit: 3,
+    why: "인자를 받는 블록(|was, now|)으로 적은 never_decreases는 받지 않는다: 블록은 값을 돌려주는 것이지 견주는 것이 아니다",
+    says: ["(받은 것: 인자를 받는 블록)"]
+  },
+  {
+    file: "shared_list_proof.rb", exit: 0,
+    why: "두 변수가 가리키는 같은 목록(과 같은 문자열)은 블록에서 블록으로 넘어가도 같은 것이다: 한쪽에 덧붙이면 다른 쪽에서도 보인다",
+    verdicts: { "잔액은 장부에 적힌 입금의 합이다" => "proved", "두 이름은 같은 것을 가리킨다" => "proved" }
+  },
+  {
+    file: "carried_zone_proof.rb", exit: 0, env: { "TZ" => "America/New_York" },
+    why: "변수에 담아 둔 시각(현지 시각, 시간대가 있는 시각, 고정된 차이의 시각)은 다음 블록에서도 제 시간대를 안다",
+    verdicts: { "쿠폰은 발급 여섯 달 뒤 같은 시각에 끝난다" => "proved", "담아 둔 시각은 제 시간대를 그대로 안다" => "proved" }
   },
   {
     file: "step_hidden_proof.rb", exit: 1,
@@ -1372,7 +2000,7 @@ SCENARIOS = [
   {
     file: "audit_time_proof.rb", exit: 2,
     why: "세계가 닫혔어도 재확인을 시간 안에 끝내지 못하면 증명됐다고 하지 않는다",
-    verdicts: unknown.("계좌가 있다"), says: "재확인"
+    verdicts: unknown.("계좌가 있다"), says: "시간 한도 안에 두 번째 실행(재확인)을 끝내지 못했습니다", unsaid: ["쉬었습니다"]
   },
   {
     file: "empty_world_proof.rb", exit: 2,
@@ -1632,6 +2260,17 @@ SCENARIOS = [
     verdicts: { "행동 rescued 안의 단언은 언제나 통과한다" => "refuted", "행동 threaded 안의 단언은 언제나 통과한다" => "refuted" }
   },
   {
+    file: "sleep_poll_proof.rb", exit: 2,
+    why: "스레드가 끝났는지를 sleep 0.01로 살피는 행동: 초 아래의 길이는 시계가 담지 못하므로 판정하지 않고, join을 쓰라고 알려 준다",
+    verdicts: unknown.("잔액은 2를 넘지 않는다"),
+    says: ["걸음 안에서 초 단위로 떨어지지 않는 시간을 쉬었습니다(sleep 0.01", "sleep으로 살피는 대신 join을 쓰세요"]
+  },
+  {
+    file: "proof_file_subclass_proof.rb", exit: 3,
+    why: "증명 파일 안에서 앱의 클래스를 물려받는 클래스를 정의하면(그 줄에서 앱의 클래스가 로드된다) 받지 않는다",
+    says: ["증명 파일 안에서 앱의 클래스 ApplicationJob을(를) 물려받는 클래스를 정의했습니다"]
+  },
+  {
     file: "exit_action_proof.rb", exit: 2,
     why: "행동이 exit을 불러도 실행이 끝나지 않고, 그 행동을 문제로 알린다",
     verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "SystemExit"
@@ -1756,7 +2395,7 @@ SCENARIOS = [
   {
     file: "travel_block_check_proof.rb", exit: 0,
     why: "확인 블록 안에서 블록을 준 travel_to는(끝나면 시계가 돌아오므로) 쓸 수 있다",
-    verdicts: { "이틀 뒤에도 잔액의 합은 7이다" => "proved", "지금은 실행을 시작한 그 시각이다" => "proved" }
+    verdicts: { "이틀 뒤에도 잔액의 합은 7이다" => "proved", "확인 블록의 travel_to가 끝나면 시계는 돌아와 있다" => "proved" }
   },
   {
     file: "travel_block_true_proof.rb", exit: 0,
@@ -1777,16 +2416,39 @@ SCENARIOS = [
     why: "시계는 읽을 때마다 흐른다: 기록된 시각은 서로 다르고 순서대로이며, 그래도 세계는 닫힌다",
     verdicts: {
       "기록된 시각은 지금보다 앞이다" => "proved", "같은 시각이 두 번 기록되지 않는다" => "proved",
-      "주문을 고친 시각은 만든 시각보다 뒤다" => "proved", "시계는 같은 초 안에 있다" => "proved",
+      "주문을 고친 시각은 만든 시각보다 뒤다" => "proved",
       "먼저 만든 주문이 나중에 배송된다" => "proved", "먼저 만든 주문이 먼저 배송된다" => "proved"
-    }
+    },
+    says: ["걸음마다 그 앞에 1초를 두고도 한 번씩", "시각 말고는 같은 결과"]
+  },
+  {
+    file: "same_second_proof.rb", exit: 1,
+    why: "탐색의 시계에서만 참인 성질(지금은 실행을 시작한 그 초다): 걸음 사이에도 시간은 흐르므로 증명됐다고 하지 않고, " \
+         "걸음마다 1초를 둔 실제 실행에서 깨지는 것을 보여 준다",
+    verdicts: { "시계는 같은 초 안에 있다" => "refuted" },
+    says: ["걸음마다 그 앞에 1초를 두고 한 실제 실행에서 찾았습니다", "action(:wait) { travel 1.second }",
+           "이 블록이 - 또는 블록이 부르는 앱의 코드가 - 시계를 읽고 있고"]
+  },
+  {
+    file: "clock_only_sometimes_proof.rb", exit: 2,
+    why: "시계만 읽는 sometimes 블록(만든 지 0.5초가 넘은 때가 있다): 같은 초 안에서만 본 탐색의 답을 믿지 않는다. 그 블록은 " \
+         "걸음마다 1초를 둔 실제 실행에서 참이 되는 것을 보여 주고, 같은 세계의 다른 성질은 증명됐다고 하지 않는다",
+    verdicts: { "계좌는 하나다" => "unknown", "만든 지 0.5초가 넘은 때가 있다" => "proved" },
+    says: ["이 증거는 탐색이 아니라, 걸음마다 그 앞에 1초를 두고 한 실제 실행에서 찾았습니다",
+           "이 블록이 - 또는 블록이 부르는 앱의 코드가 - 시계를 읽고 있고", "action(:wait) { travel 1.second }"]
+  },
+  {
+    file: "clock_only_sometimes_wait_proof.rb", exit: 0,
+    why: "같은 증명을 알려 준 대로 고침(1초를 보내는 걸음과 범위): 걸음 사이에 시간이 흐르는 경우를 탐색이 직접 보고 판정한다",
+    verdicts: { "계좌는 하나다" => "proved_within_bounds", "만든 지 0.5초가 넘은 때가 있다" => "proved" },
+    says: ["아무 때나 밟을 수 있는 '1초만 보내는 걸음'(wait)이 끼어든 실행들로 봤습니다"], unsaid: ["실제 실행에서 찾았습니다"]
   },
   {
     file: "fractional_clock_proof.rb", exit: 0,
     why: "1초보다 잘게 보낸 시계: with_usec를 주면 그 시각을 지난 때로 가고, 안 주면 Rails 테스트처럼 초 아래를 버린다",
     verdicts: {
-      "시계는 문서에 적힌 횟수만큼 0.25초 이상 흘렀다" => "proved", "흐른 시간은 횟수만큼의 초를 넘지 않는다" => "proved",
-      "0.75초 넘게 흐른다" => "proved", "행동 truncated 안의 단언은 언제나 통과한다" => "proved"
+      "시계는 문서에 적힌 횟수만큼 0.25초 이상 흘렀다" => "proved", "행동 tick 안의 단언은 언제나 통과한다" => "proved",
+      "세 번 보내면 0.75초 넘게 흐른다" => "proved", "행동 truncated 안의 단언은 언제나 통과한다" => "proved"
     }
   },
   {

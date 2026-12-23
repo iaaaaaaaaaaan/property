@@ -5,6 +5,6 @@ class SwallowedAssertProof < Proven::Proof
   rescue Exception
     # e.g. app code that logs everything and carries on
   end
-  action(:threaded) { t = Thread.new { Thread.current.report_on_exception = false; flunk "실패" }; sleep 0.01 while t.alive? }
+  action(:threaded) { Thread.new { Thread.current.report_on_exception = false; flunk "실패" }.join }
   always("계좌가 있다") { Account.exists? }
 end

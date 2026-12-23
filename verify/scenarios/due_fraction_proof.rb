@@ -3,7 +3,7 @@
 class DueFractionProof < Proven::Proof
   DUE = Time.utc(2027, 1, 1, 0, 0, 5) + 0.5
 
-  class StampJob < ApplicationJob
+  class StampJob < ActiveJob::Base
     def perform(document)
       document.update!(body: Time.current >= DUE ? "제때" : "너무 일찍")
     end

@@ -1,4 +1,4 @@
-class ProvenScenarioStampJob < ApplicationJob
+class ProvenScenarioStampJob < ActiveJob::Base
   def perform(document)
     document.update!(body: "stamped by #{job_id}")
   end

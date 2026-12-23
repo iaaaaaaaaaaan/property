@@ -326,9 +326,10 @@ class Verification
       end
 
       # 이 앱이 실제로는(Proven 없이, 실제 시계로) 어떻게 하는가? 판정은 그것과 맞아야 한다.
+      # Proven을 돌릴 때와 같은 환경 변수로 물어본다. 다른 환경에서 물어봐야 하는 함정은 truth_env에 적는다.
       if trap[:truth]
         script, expected = trap[:truth]
-        violated = reenact(copy, script)
+        violated = reenact(copy, script, env: trap.fetch(:truth_env) { trap.fetch(:env, {}) })
         check("#{trap[:name]}: 실제 앱에서(Proven 없이) #{expected ? "깨진다" : "깨지지 않는다"}", violated == expected, violated.inspect)
         return unless violated == expected
       end
@@ -364,7 +365,7 @@ class Verification
 
       refuted.each do |property|
         label = refuted.size > 1 ? "#{trap[:name]} (#{property})" : trap[:name]
-        expect_reenacted(trap, copy, slot, find_verdict(report, property)["trace"], {}, label, property)
+        expect_reenacted(trap, copy, slot, find_verdict(report, property)["trace"], trap.fetch(:env, {}), label, property)
       end
     end
 
@@ -575,7 +576,7 @@ class Verification
     def chosen(items)
       return items unless @filter
 
-      items.select { |item| "#{item[:name]} #{item[:file]} #{item[:proof]}".include?(@filter) }
+      items.select { |item| @filter.split("|").any? { |part| "#{item[:name]} #{item[:file]} #{item[:proof]}".include?(part) } }
     end
 
     # 항목 하나의 출력은 그 항목이 끝났을 때 한꺼번에 찍는다.

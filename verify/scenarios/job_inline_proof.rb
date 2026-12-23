@@ -1,4 +1,4 @@
-class ProvenScenarioInlineJob < ApplicationJob
+class ProvenScenarioInlineJob < ActiveJob::Base
   self.queue_adapter = :inline
 
   def perform(account)

@@ -125,6 +125,78 @@ module Proven
       end
     end
 
+    # The second (since 1970) around which a bare number counts as a time (see
+    # timeless); nil, and none does. Set by a process that compares without times.
+    class << self
+      attr_accessor :around
+    end
+
+    # How far from +around+ such a number may lie: 400 days.
+    HORIZON = 400 * 86_400
+    # A run of digits that may be a time counted since 1970 in seconds,
+    # milliseconds, microseconds or nanoseconds (with what follows a point).
+    EPOCH = /(?<![\d.])\d{10}(?:\d{3}){0,3}(?:\.\d+)?(?![\d.])/
+
+    def epochal?(number)
+      return false unless around && number.finite?
+
+      [1, 1_000, 1_000_000, 1_000_000_000].any? { |scale| (number / scale - around).abs <= HORIZON }
+    end
+
+    # A time written as one run of digits, year first - what strftime("%Y%m%d%H%M%S")
+    # gives, the way receipts and versions are numbered - with or without the
+    # digits of a fraction.
+    STAMP = /(?<![\d.])\d{14}(?:\d{3}){0,3}(?![\d.])/
+
+    def stamp?(digits)
+      return false unless around
+
+      year, *rest = [digits[0, 4], digits[4, 2], digits[6, 2], digits[8, 2], digits[10, 2], digits[12, 2]].map(&:to_i)
+      month, day, hour, minute, second = rest
+      return false unless month.between?(1, 12) && day.between?(1, 31) && hour < 24 && minute < 60 && second < 60
+
+      (Time.utc(year, month, day, hour, minute, second).to_i - around).abs <= HORIZON
+    end
+
+    # A time as text, wherever it stands in a string, with or without a fraction.
+    ANY = /\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z| ?UTC| ?[+-]\d\d:?\d\d)?/
+
+    # +value+ (plain data: a row, the data of a job, the proof's variables) with
+    # every time taken out of it altogether - not cut down to its second, as in a
+    # profile, but gone. What is left is what does not change when the same things
+    # happen at other times.
+    #
+    # A time may also be kept as a bare number - the seconds since 1970
+    # (Time.current.to_i), or the milliseconds - and nothing about a number says
+    # so. Where +around+ is set, a number that lies within HORIZON of that second
+    # counts as a time, and so does such a run of digits in a string; and so does
+    # a run of digits that spells a time within HORIZON, year first (see STAMP).
+    def timeless(value)
+      case value
+      when String
+        return value unless value.valid_encoding?
+
+        bare = value.match?(ANY) ? value.gsub(ANY, MARK) : value
+        return bare unless around
+
+        bare = bare.gsub(EPOCH) { |digits| epochal?(digits.to_r) ? MARK : digits } if bare.match?(EPOCH)
+        bare.match?(STAMP) ? bare.gsub(STAMP) { |digits| stamp?(digits) ? MARK : digits } : bare
+      when Integer then epochal?(value) || (value.positive? && STAMP.match?(value.to_s) && stamp?(value.to_s)) ? MARK : value
+      when Float, Rational then epochal?(value) ? MARK : value
+      # (What a cookie says may hold a time as it is, where the app has Rails
+      # write its cookies with Marshal.)
+      when Time, DateTime then MARK
+      when Array then value.map { |item| timeless(item) }
+      when Hash
+        if value.size == 2 && value["time"].is_a?(Integer) && (value.key?("zone") || value.key?("offset"))
+          MARK
+        else
+          value.to_h { |key, item| [timeless(key), timeless(item)] }
+        end
+      else value
+      end
+    end
+
     # { microseconds => rank } over the fractions of all +profiles+.
     def ranks(profiles)
       profiles.flat_map(&:fractions).uniq.sort.each_with_index.to_h
@@ -147,15 +219,22 @@ module Proven
       [profile.skeleton, profile.fractions.flat_map { |fraction| marks.fetch(fraction) }]
     end
 
-    # A run of hexadecimal digits long enough to be a digest or a version stamp:
-    # what an ETag, a cache key or a fingerprint is made of.
-    DIGEST = /\h{16,}/
+    # A message Rails has signed (generate_token_for, signed_id, a signed global
+    # id): its payload in Base64, two dashes, the signature. With expires_in the
+    # payload carries the time the message runs out at, to the millisecond.
+    SIGNED = %r{[A-Za-z0-9+/_-]{4,}={0,2}--\h{40,}}
+
+    # A run of hexadecimal digits long enough to be a digest or a version stamp -
+    # what an ETag, a cache key or a fingerprint is made of - or a signed message.
+    DIGEST = Regexp.union(SIGNED, /\h{16,}/)
 
     # Are +theirs+ and +ours+ - two values stripped of their fractions (see strip)
     # - the same but for digests in their strings that stand in for one another?
     # A digest made from a time (the ETag of a record is one: Rails makes it from
     # updated_at, microseconds and all) is another digest when the clock keeps
-    # another pace, and says nothing but "this version, not that one".
+    # another pace, and says nothing but "this version, not that one". So is a
+    # signed message that runs out (a password reset link): what the app does
+    # with it - take it, turn it down - still has to come out as it did.
     #
     # +pairs+ - [{ theirs => ours }, { ours => theirs }] - keeps which digest
     # stands for which from one comparison to the next: each must keep the partner

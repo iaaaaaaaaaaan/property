@@ -22,8 +22,10 @@ class ValueKindsProof < Proven::Proof
     @paid <= 35 && @waited <= 15.minutes
   end
 
+  # (흐른 시간은 "기다린 만큼 이상"이라고만 적는다. "정확히 기다린 만큼"은 걸음과 걸음 사이에 시간이 전혀 흐르지 않을 때만
+  # 참이고, 실제 앱에서는 걸음 사이에도 시간이 흐른다 - same_second_proof.rb 가 그 경우다.)
   always "소수는 소수로, 기간은 기간으로 이어진다" do
-    @paid.instance_of?(BigDecimal) && ActiveSupport::Duration === @waited && (Time.current - @opened_at).floor == @waited.to_i
+    @paid.instance_of?(BigDecimal) && ActiveSupport::Duration === @waited && (Time.current - @opened_at).floor >= @waited.to_i
   end
 
   always "나눈 기간과 유리수도 그 값 그대로 이어진다" do

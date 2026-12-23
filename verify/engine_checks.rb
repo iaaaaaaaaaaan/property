@@ -215,6 +215,191 @@ Dir.mktmpdir("proven-engine") do |directory|
       exact.call(encode.call(BigDecimal("2"))) != exact.call(encode.call(2)) &&
       exact.call(encode.call(15.minutes)) != exact.call(encode.call(900))
 
+  # 시각을 실어 나르기: 시각은 순간(나노초까지)과 함께 "어느 시간대의 시각인가"도 그대로 돌아온다.
+  # 오프셋만 적어 두면 서머타임을 건너는 달력 계산(6개월 뒤 같은 시)이 한 시간 어긋난다.
+  eastern = ActiveSupport::TimeZone["America/New_York"].local(2027, 1, 15, 9, 30, 0) + Rational(123_456_789, 1_000_000_000)
+  back = carried.call(eastern)
+  check.call "시간대를 아는 시각(TimeWithZone)은 같은 순간, 같은 시간대로 돌아오고, 달력으로 옮기면 같은 곳에 닿는다",
+    back.is_a?(ActiveSupport::TimeWithZone) && back.time_zone.name == "America/New_York" && back == eastern && back.nsec == eastern.nsec &&
+      back + 6.months == eastern + 6.months && (back + 6.months).hour == 9
+  universal = Time.utc(2027, 1, 15, 9, 30, 0.5r)
+  fixed = Time.new(2027, 1, 15, 9, 30, 0, "+09:00")
+  seoul = Time.new(2027, 1, 15, 9, 30, 0, in: ActiveSupport::TimeZone["Asia/Seoul"])
+  new_york = Time.new(2027, 1, 15, 9, 30, 0, in: TZInfo::Timezone.get("America/New_York"))
+  local = Time.at(1_800_000_000, 5, :usec)
+  check.call "UTC 시각, 오프셋만 아는 시각, 시간대 객체(Rails, TZInfo)가 붙은 시각, 이 기계의 시간대인 시각도 같은 순간과 같은 종류로 돌아온다",
+    (back = carried.call(universal)).utc? && back == universal && back.subsec == universal.subsec &&
+      (back = carried.call(fixed)) == fixed && back.utc_offset == 32_400 && back.zone.nil? &&
+      (back = carried.call(seoul)) == seoul && back.zone.is_a?(ActiveSupport::TimeZone) && back.zone.name == "Asia/Seoul" &&
+      (back = carried.call(new_york)) == new_york && back.zone.is_a?(TZInfo::Timezone) && back.zone.identifier == "America/New_York" &&
+      (back = carried.call(local)) == local && !back.utc? && back.zone.is_a?(String) && back.zone == local.zone && back.usec == 5
+  refuses = lambda do |value|
+    encode.call(value)
+    false
+  rescue Proven::DefinitionError
+    true
+  end
+  check.call "다시 만들면 달라질 값은 받지 않는다: 나노초보다 잘게 쪼개진 시각, 달력을 바꾼 날짜, Array의 서브클래스, 기본값이 있는 Hash",
+    refuses.call(Time.at(0, Rational(1, 3), :nsec)) && refuses.call(Date.new(2027, 1, 1, Date::GREGORIAN)) &&
+      refuses.call(Class.new(Array).new([1])) && refuses.call(Hash.new(0)) && refuses.call([1, Float::NAN]) &&
+      !refuses.call(Date.new(2027, 1, 1)) && !refuses.call([{ "a" => [1.5, :b, nil] }])
+
+  # 두 변수가 한 객체를 가리키면, 다음 블록에서도 한 객체다(테스트에서 @a와 @b가 같은 배열이면 한쪽에 덧붙인 것이 다른 쪽에서도 보인다).
+  list = [1, 2]
+  draft = +"draft"
+  variables = { "@a" => list, "@b" => list, "@c" => { "k" => list, "t" => draft }, "@d" => [draft, "x".freeze, "x".freeze], "@e" => [1, 2] }
+  groups = Proven::Values.aliases(variables, "검사")
+  check.call "같은 배열·해시·문자열이 놓인 자리들을 찾는다(얼린 문자열과, 내용만 같은 다른 객체는 아니다)",
+    groups.sort == [[["@a"], ["@b"], ["@c", 0]], [["@c", 1], ["@d", 0]]]
+  copies = variables.transform_values { |value| carried.call(value) }
+  apart_before = !copies["@a"].equal?(copies["@b"])
+  Proven::Values.relink(groups, copies.method(:fetch), ->(name, value) { copies[name] = value })
+  copies["@a"] << 3
+  copies["@d"][0] << "!"
+  check.call "따로따로 다시 만든 값들에서 그 자리들을 한 객체로 잇는다: 한 이름으로 덧붙인 것이 다른 이름으로도 보인다",
+    apart_before && copies["@b"].equal?(copies["@a"]) && copies["@c"]["k"].equal?(copies["@a"]) && copies["@b"] == [1, 2, 3] &&
+      copies["@c"]["t"] == "draft!" && copies["@e"] == [1, 2] && !copies["@e"].equal?(copies["@a"])
+  knot = []
+  knot << knot
+  tied = begin
+    Proven::Values.aliases({ "@a" => knot }, "검사")
+    false
+  rescue Proven::DefinitionError
+    true
+  end
+  check.call "자기 자신을 담고 있는 배열은 받지 않는다", tied
+  counted = Hash.new(0).merge!("a" => 1)
+  kept = Proven::Values.plain(counted)
+  made_up = begin
+    Proven::Values.plain(Hash.new { 0 })
+    false
+  rescue Proven::Values::NotPlain
+    true
+  end
+  check.call "걸음 전후에 읽는 값: 수를 세는 Hash(Hash.new(0))는 없는 키에 주는 답까지 베끼고, 블록으로 기본값을 만드는 Hash는 받지 않는다",
+    kept == { "a" => 1 } && kept["없는 키"].zero? && !kept.equal?(counted) && made_up
+
+  # 시각을 빼고 견주기: 걸음마다 1초를 두고 다시 걸을 때는 "시각 말고는 같은가"를 본다. 무엇이 시각인가.
+  around = Time.utc(2026, 12, 23, 10, 5, 6).to_i
+  timeline.around = around
+  mark = timeline::MARK
+  check.call "시각으로 친다: 글자로 적은 시각, 1970년부터 센 초·밀리초(수와 글자), 연월일시분초를 붙여 쓴 번호, Time 객체, 적어 둔 시각",
+    timeline.timeless("2026-12-23 10:05:06.123456") == mark && timeline.timeless("sent 2026-12-23T10:05:07Z!") == "sent #{mark}!" &&
+      timeline.timeless(around + 2) == mark && timeline.timeless((around + 2) * 1000) == mark && timeline.timeless(around + 0.25) == mark &&
+      timeline.timeless("at #{around + 2}") == "at #{mark}" && timeline.timeless("20261223100506") == mark &&
+      timeline.timeless("R-20261223100506-7") == "R-#{mark}-7" && timeline.timeless(20_261_223_100_507) == mark &&
+      timeline.timeless("20261223100506123") == mark && timeline.timeless(Time.at(around)) == mark &&
+      timeline.timeless([{ "k" => encode.call(Time.at(around).utc) }]) == [{ "k" => mark }]
+  plain_values = ["20301223100506", "99991399100506", "id 12345678901234", "2026-12-23", 42, 1_000_000, around - (500 * 86_400), 1.5, :sym, nil]
+  check.call "시각으로 치지 않는다: 400일 넘게 떨어진 때를 가리키는 수, 날짜가 될 수 없는 수, 날짜만 적은 글자, 작은 수",
+    plain_values.all? { |value| timeline.timeless(value) == value }
+  timeline.around = nil
+  check.call "기준이 되는 때를 받지 않은 프로세스는 수를 시각으로 치지 않는다(글자로 적은 시각만 뺀다)",
+    timeline.timeless(around + 2) == around + 2 && timeline.timeless("20261223100506") == "20261223100506" &&
+      timeline.timeless("2026-12-23 10:05:06") == mark
+
+  # Rails가 서명한 토큰(generate_token_for, signed_id(expires_in:))에는 만료 시각이 밀리초까지 들어 있다.
+  # 다이제스트처럼, 걷는 내내 탐색 때의 값 하나와 일대일로 짝을 이룰 때만 같은 것으로 본다.
+  signed = ->(payload) { "#{[payload].pack("m0")}--#{Digest::SHA256.hexdigest(payload)}" }
+  first_token = signed.call(%({"exp":"2026-12-23T10:05:06.123Z"}))
+  second_token = signed.call(%({"exp":"2026-12-23T10:05:07.124Z"}))
+  third_token = signed.call(%({"exp":"2026-12-23T10:05:08.125Z"}))
+  pairs = [{}, {}]
+  check.call "서명된 토큰은 서로를 대신할 수 있다: 짝이 한결같을 때만, 그리고 토큰이 아닌 글자는 그대로 같아야 한다",
+    timeline::SIGNED.match?(first_token) && !timeline::SIGNED.match?("plain--text") &&
+      timeline.alike?(["t", first_token], ["t", second_token], pairs) && timeline.alike?({ "k" => first_token }, { "k" => second_token }, pairs) &&
+      !timeline.alike?([first_token], [third_token], pairs) && !timeline.alike?([third_token], [second_token], pairs) &&
+      !timeline.alike?(["a", first_token], ["b", second_token], [{}, {}])
+
+  # 다른 방식으로(느린 시계로, 걸음마다 1초를 두고) 다시 걸어서 달랐을 때, 그 방식 탓인가.
+  blame = lambda do |usual, again|
+    Proven::Explorer.allocate.send(:otherwise, ["달랐습니다.", [:step]], usual, again, "걸음마다 그 앞에 1초를 두고", :passing, "까닭").kind
+  end
+  check.call "다르게 걸어서 달랐던 것은, 같은 방식으로 한 번 더 걸어도 다르고 탐색 때처럼 걸으면 같을 때만 그 방식 탓으로 돌린다",
+    blame.call(nil, ["또 달랐습니다.", [:step]]) == :passing && blame.call(nil, nil) == :unrepeatable &&
+      blame.call(["탐색 때처럼 걸어도 달랐습니다.", [:step]], ["또 달랐습니다.", [:step]]) == :unrepeatable
+
+  # 걸음마다 1초를 두는 재확인을 건너뛰어도 되는 세계: 아무 때나 밟을 수 있고, 1초만 보내고, 다른 것은 바꾸지 않는 걸음이 있는 세계.
+  node = Proven::Explorer::Node
+  transition = Proven::Explorer::Transition
+  step = Proven::Runtime::Step
+  ok = Proven::Runtime::Outcome.new(:ok)
+  failed = Proven::Runtime::Outcome.new(:failed)
+  states = [0, 1, 2].product(%i[a b]).each_with_index.map { |key, id| node.new(id, nil, nil, nil, key) }
+  waits = lambda do |&leads|
+    moves = states.flat_map do |state|
+      leads.call(*state.key).map { |taken, outcome, key| transition.new(state.id, taken, outcome, key) }
+    end
+    explorer = Proven::Explorer.allocate
+    explorer.instance_variable_set(:@nodes, states)
+    explorer.instance_variable_set(:@transitions, moves)
+    explorer.send(:waits_at_will)
+  end
+  wait = step.new(:wait, {})
+  work = ->(second) { [step.new(:work, {}), ok, [second, :b]] }
+  check.call "1초를 보내는 걸음이 모든 상태에서 다른 것을 바꾸지 않고 밟히면 알아본다(범위 밖으로 나가는 마지막 한 번도, 어느 때부터 멈추는 것도)",
+    waits.call { |second, rest| [[wait, ok, [second + 1, rest]], work.call(second)] } == [["wait"], 1] &&
+      waits.call { |second, rest| [[wait, ok, [second < 2 ? second + 1 : second, rest]], work.call(second)] } == [["wait"], 1]
+  long = step.new(:wait, { "seconds" => 60 })
+  short = step.new(:wait, { "seconds" => 1 })
+  check.call "1초보다 길게 보내는 걸음만 있으면 건너뛰지 않는다(가장 짧은 것이 몇 초인지 알려 준다). 인자에 따라 1초를 보내는 걸음이 있으면 건너뛴다",
+    waits.call { |second, rest| [[wait, ok, [second + 60, rest]], work.call(second)] } == [nil, 60] &&
+      waits.call { |second, rest| [[long, ok, [second + 60, rest]], [short, ok, [second + 1, rest]], work.call(second)] } == [["wait"], 1]
+  check.call "기다리는 걸음이 아니다: 멈췄다가 다시 가는 것, 어떤 상태에서는 밟을 수 없는 것, 다른 것도 바꾸는 것, 실패하는 것, 시간이 흐르지 않는 것",
+    waits.call { |second, rest| [[wait, ok, [second.zero? ? second : second + 1, rest]], work.call(second)] }.nil? &&
+      waits.call { |second, rest| rest == :a ? [[wait, ok, [second + 1, rest]], work.call(second)] : [work.call(second)] }.nil? &&
+      waits.call { |second, _| [[wait, ok, [second + 1, :b]], work.call(second)] }.nil? &&
+      waits.call { |second, rest| [[wait, second == 1 ? failed : ok, [second + 1, rest]], work.call(second)] }.nil? &&
+      waits.call { |second, rest| [[wait, ok, [second, rest]], work.call(second)] }.nil?
+
+  # 다른 프로그램을 실행하는 문들. 앱의 코드가(이 프로세스에서는 Rails.root 아래의 파일이) 어느 문으로 실행하든 알아채고,
+  # 실행 자체는 그대로 된다. 앱 밖의 코드(이 파일)가 실행한 것은 적지 않는다.
+  doors = Rails.root.join("tmp", "proven_doors_#{Process.pid}.rb")
+  File.write(doors, <<~'RUBY')
+    require "open3"
+    module ProvenDoors
+      def self.backtick = `echo hi`
+      def self.system_call = system("true")
+      def self.system_failing = system("false")
+      def self.kernel_system = Kernel.system({ "PROVEN_DOOR" => "1" }, "test -n \"$PROVEN_DOOR\"", exception: true)
+      def self.spawned = Process.wait2(spawn("true", out: File::NULL)).last.success?
+      def self.process_spawn = Process.wait2(Process.spawn("true")).last.success?
+      def self.popen = IO.popen(["echo", "hi"], &:read)
+      def self.open3 = Open3.capture2("echo", "hi").first
+    end
+  RUBY
+  begin
+    load doors.to_s
+    through = lambda do |door|
+      clock = Proven::Clock.new
+      clock.set(Time.now)
+      begin
+        value = door.call
+        [clock.program, value]
+      ensure
+        clock.release
+      end
+    end
+    expected = {
+      backtick: ["echo hi", "hi\n"], system_call: ["true", true], system_failing: ["false", false],
+      kernel_system: ["test -n \"$PROVEN_DOOR\"", true], spawned: ["true", true], process_spawn: ["true", true],
+      popen: ["echo hi", "hi\n"], open3: ["echo hi", "hi\n"]
+    }
+    check.call "앱의 코드가 다른 프로그램을 실행하면 어느 문으로든(`…`, system, spawn, Process.spawn, IO.popen, Open3) 알아채고, 실행은 그대로 된다",
+      expected.all? { |door, (words, value)|
+        program, returned = through.call(-> { ProvenDoors.public_send(door) })
+        program && program.first.start_with?("#{doors}:") && program.last == words && returned == value
+      }
+    check.call "앱 밖의 코드가 실행한 프로그램은 적지 않는다",
+      through.call(-> { system("true") }) == [nil, true] && through.call(-> { Open3.capture2("echo", "hi").first }) == [nil, "hi\n"]
+    check.call "시계를 거두면 그 문들은 원래대로다",
+      Kernel.instance_method(:system).source_location.nil? && Kernel.instance_method(:`).source_location.nil? &&
+      Process.method(:spawn).source_location.nil? && IO.method(:popen).source_location.nil? &&
+      !Kernel.private_method_defined?(:__proven_real_system) && !Object.new.respond_to?(:system)
+  ensure
+    File.delete(doors) if File.exist?(doors)
+  end
+
   unsupported = lambda do |name, statements|
     other, other_config = scratch(directory, name, statements)
     other.close
