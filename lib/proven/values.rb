@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "date"
+require "set"
+require "bigdecimal"
 
 module Proven
   # Action arguments and a proof's instance variables are stored as plain data,
@@ -9,6 +11,11 @@ module Proven
   # later, in a fresh database, by another process.
   module Values
     ALLOWED = "레코드, 정수, 실수, 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date)와 그것들의 배열·해시만 쓸 수 있습니다."
+
+    # Raised for something a step property read that cannot be held on to.
+    class NotPlain < StandardError; end
+
+    PLAIN = "수, 문자열, 심볼, true/false/nil, 시각, 날짜와 그것들의 배열·해시·Set을 돌려주세요."
 
     module_function
 
@@ -51,6 +58,40 @@ module Proven
         end
       end
       out
+    end
+
+    # A copy of what a step property read, sharing nothing with the original: it
+    # has to stay what it was while the world moves on, and whatever a block does
+    # to it must not reach the next block that is handed it.
+    #
+    # A record does not stay what it was. Read again, or asked for something it is
+    # related to, it answers from the database as it is by then - after the step.
+    def plain(value)
+      case value
+      when nil, true, false, Integer, Float, Symbol, Rational, BigDecimal, Time, ActiveSupport::TimeWithZone then value
+      when String then String.new(value)
+      when Array then value.map { |item| plain(item) }
+      when Set then Set.new(value.map { |item| plain(item) })
+      else
+        if value.instance_of?(Hash) && value.default.nil? && value.default_proc.nil? && !value.compare_by_identity?
+          value.to_h { |key, item| [plain(key), plain(item)] }
+        elsif value.instance_of?(Date)
+          value
+        elsif value.is_a?(ActiveRecord::Base)
+          model = value.class
+          column = (model.column_names - [model.primary_key, "created_at", "updated_at"]).first
+          raise NotPlain,
+            "걸음 전후에 읽는 값으로 레코드(#{model.name})를 돌려주었습니다. 레코드는 걸음 뒤에 다시 읽으면 걸음 뒤의 값을 보여 주므로 " \
+            "'걸음 전의 값'으로 남지 않습니다. 견줄 값을 꺼내서 돌려주세요" \
+            "(예: #{model.name}.pluck(:#{model.primary_key}, :#{column || "..."}).to_h)."
+        elsif value.is_a?(ActiveRecord::Relation)
+          raise NotPlain,
+            "걸음 전후에 읽는 값으로 아직 읽지 않은 질의(#{value.klass.name}의 Relation)를 돌려주었습니다. 질의는 쓸 때 읽히므로 " \
+            "'걸음 전의 값'으로 남지 않습니다. 값을 꺼내서 돌려주세요(.ids, .pluck(...), .count, .sum(...))."
+        else
+          raise NotPlain, "걸음 전후에 읽는 값으로 #{value.class} 값은 쓸 수 없습니다. #{PLAIN}"
+        end
+      end
     end
 
     def write_text(string, tag, out)
@@ -101,7 +142,14 @@ module Proven
       return nil if record.destroyed?
 
       id = record.id
-      unless record.persisted? && record.class.primary_key.is_a?(String) && (id.is_a?(Integer) || id.is_a?(String))
+      key = record.class.primary_key
+      unless key.is_a?(String)
+        raise DefinitionError,
+          "#{what}: 기본 키가 열 하나인 모델의 레코드만 쓸 수 있습니다(#{record.class.name}의 기본 키: #{key.inspect}). " \
+          "Proven은 레코드를 '모델과 id'로 기억했다가 그 상태에서 다시 읽는데, 여러 열로 된 기본 키와 기본 키가 없는 표는 아직 다루지 못합니다. " \
+          "키의 값(예: [seat.event_id, seat.number])을 인자로 넘기고 블록 안에서 찾아 쓰세요."
+      end
+      unless record.persisted? && (id.is_a?(Integer) || id.is_a?(String))
         raise DefinitionError, "#{what}: 저장된 레코드만 쓸 수 있습니다(#{record.class.name}, id=#{id.inspect})."
       end
 

@@ -38,6 +38,11 @@ class CouponProof < Proven::Proof
     Coupon.unscoped.where("uses > max_uses").none?
   end
 
+  # 걸음마다: 어느 행동도, 어느 순서로도, 이미 쓴 횟수를 되돌리지 못한다.
+  never_decreases "쿠폰을 쓴 횟수는 줄지 않는다" do
+    Coupon.unscoped.sum(:uses)
+  end
+
   sometimes "쿠폰이 한도까지 쓰인다" do
     Coupon.unscoped.exists?(uses: 2)
   end

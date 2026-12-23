@@ -289,27 +289,27 @@ class Verification
         steps = recipe.map { |step| step.key?("job") ? :job : step["action"] }
         check("#{label}: 반례의 걸음에 #{bug[:recipe].join(", ")}이(가) 들어 있다", (bug[:recipe] - steps).empty?, recipe.inspect)
       end
-      expect_reenacted(bug, mutant, slot, verdict["trace"], env, label)
+      expect_reenacted(bug, mutant, slot, verdict["trace"], env, label, bug[:refutes])
     end
 
-    def expect_reenacted(bug, mutant, slot, trace, env, label)
+    def expect_reenacted(bug, mutant, slot, trace, env, label, property)
       trace_file = File.join(mutant, "tmp", "trace.json")
       File.write(trace_file, JSON.generate(trace))
-      violated = reenact(mutant, bug[:reenact], trace_file, bug[:refutes], env: env)
+      violated = reenact(mutant, bug[:reenact], trace_file, property, env: env)
       check("#{label}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
       return if bug[:only_here] # the app without the change has no such feature to run the steps against
 
-      healthy = reenact(pristine(slot), bug[:reenact], trace_file, bug[:refutes], env: env)
+      healthy = reenact(pristine(slot), bug[:reenact], trace_file, property, env: env)
       check("#{label}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
     end
 
     def expect_trap(trap, slot)
       copy = copy_app("w#{slot}-trap")
-      trap.fetch(:changes, []).each { |change| plant(copy, change.merge(name: trap[:name])) }
       trap.fetch(:add, {}).each do |path, content|
         FileUtils.mkdir_p(File.dirname(File.join(copy, path)))
         File.write(File.join(copy, path), content)
       end
+      trap.fetch(:changes, []).each { |change| plant(copy, change.merge(name: trap[:name])) }
       trap.fetch(:prepare, []).each do |command|
         out, status = sh(copy, *command, env: { "RAILS_ENV" => "test" })
         return check("#{trap[:name]}: 준비(#{command.join(" ")})", false, out) unless status.success?
@@ -333,6 +333,12 @@ class Verification
         return unless violated == expected
       end
 
+      # 증명을 돌리기 직전에 테스트 DB에 남겨 두는 것(다른 테스트가 남긴 행 같은 것).
+      trap.fetch(:seed, []).each do |command|
+        out, status = sh(copy, *command, env: { "RAILS_ENV" => "test" })
+        return check("#{trap[:name]}: 준비(#{command.join(" ")})", false, out) unless status.success?
+      end
+
       paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
       report, exit_code, out = proven(copy, *paths, *trap.fetch(:options, []), env: trap.fetch(:env, {}))
       problems = mismatches(trap, report, exit_code, out)
@@ -341,8 +347,11 @@ class Verification
         problems << "증명됨이 나왔다(#{proved.map { |verdict| verdict["description"] }.join(", ")})" unless proved.empty?
         problems << "보고서가 없다" unless report
       end
-      if trap[:reenact] && find_verdict(report, trap[:refutes])&.dig("trace", "reproduced") != true
-        problems << "#{trap[:refutes]}의 반례가 처음부터 다시 실행해 재현된 것이 아니다"
+      refuted = trap[:reenact] ? Array(trap[:refutes]) : []
+      refuted.each do |property|
+        next if find_verdict(report, property)&.dig("trace", "reproduced") == true
+
+        problems << "#{property}의 반례가 처음부터 다시 실행해 재현된 것이 아니다"
       end
       told =
         if !trap[:hidden] then ""
@@ -351,9 +360,12 @@ class Verification
         else ": 증명됐다고도 반례라고도 하지 않는다"
         end
       check("#{trap[:name]}#{told}", problems.empty?, "#{problems.join("; ")}\n#{out}")
-      return unless problems.empty? && trap[:reenact]
+      return unless problems.empty?
 
-      expect_reenacted(trap, copy, slot, find_verdict(report, trap[:refutes])["trace"], {}, trap[:name])
+      refuted.each do |property|
+        label = refuted.size > 1 ? "#{trap[:name]} (#{property})" : trap[:name]
+        expect_reenacted(trap, copy, slot, find_verdict(report, property)["trace"], {}, label, property)
+      end
     end
 
     def expect_verdicts(report, expected, label = "")
@@ -404,6 +416,9 @@ class Verification
       said = "#{report && JSON.generate(report)}\n#{out}"
       Array(expected[:says]).each do |words|
         problems << "설명에 #{words.inspect}이(가) 없음" unless said.include?(words)
+      end
+      Array(expected[:unsaid]).each do |words|
+        problems << "설명에 #{words.inspect}이(가) 있음" if said.include?(words)
       end
       if expected[:states]
         actual = report && report["proofs"].map { |proof| proof["search"]["states"] }

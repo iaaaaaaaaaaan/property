@@ -44,7 +44,7 @@ module Proven
       )
       results = runner.run
       clear_progress
-      report = Report.new(results, color: @out.tty?, notes: runner.notes)
+      report = Report.new(results, color: @out.tty?, notes: [@rebuilt].compact + runner.notes)
       json = report.json if @json
       @out.puts report.text
       File.write(@json, json) if @json
@@ -123,10 +123,51 @@ module Proven
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
         watch_boot { require environment }
+        missing = Rails.env.test? && no_database?
+        rebuilt = Rails.env.test? && stale_schema?
         ActiveRecord::Migration.maintain_test_schema! if Rails.env.test?
+        if rebuilt
+          # Rails remembers, for each connection pool, which tables exist - and
+          # stale_schema? looked while the database was not built yet. With that
+          # memory left as it is, a proof file that begins with `require
+          # "test_helper"`, as a test does, would have Rails find the schema behind
+          # once more and build the database anew under the proof's feet.
+          ActiveRecord::Base.connection_handler.each_connection_pool { |pool| pool.schema_cache.clear! }
+          # (What Rails' own tests do, too. But rows that were in there are gone, and
+          # Proven says it puts the test database back as it found it.)
+          @rebuilt =
+            if missing
+              "테스트 DB가 아직 없어서, Rails가 테스트를 실행하기 전에 하듯 만들었습니다(bin/rails db:test:prepare)."
+            else
+              "테스트 DB의 스키마가 db/schema.rb보다 오래되어, Rails가 테스트를 실행하기 전에 하듯 다시 만들었습니다(bin/rails db:test:prepare). " \
+                "그 DB에 들어 있던 행은 이때 지워졌고 되돌리지 못합니다."
+            end
+        end
         keep_tests_from_running
       rescue ActiveRecord::PendingMigrationError => error
         raise Unsupported, error.message.strip
+      end
+
+      # True if no test database has anything in it yet (asked before anything
+      # connects to one: SQLite makes the file when it is first opened).
+      def no_database?
+        ActiveRecord::Base.configurations.configs_for(env_name: "test").all? do |config|
+          config.adapter.to_s.include?("sqlite") && !File.size?(File.expand_path(config.database.to_s, Rails.root))
+        end
+      rescue StandardError
+        false
+      end
+
+      # True if the test database is behind the schema file, so that Rails is about
+      # to build it anew.
+      def stale_schema?
+        return false unless ActiveRecord.maintain_test_schema
+
+        ActiveRecord::Base.configurations.configs_for(env_name: "test").any? do |config|
+          !ActiveRecord::Tasks::DatabaseTasks.schema_up_to_date?(config, ActiveRecord.schema_format)
+        end
+      rescue StandardError
+        false
       end
 
       # Listens to the SQL the app runs while it boots: its initializers, and with
@@ -143,18 +184,7 @@ module Proven
         require File.realpath(application) if File.exist?(application)
         return yield unless defined?(ActiveSupport::Notifications)
 
-        root = "#{Dir.pwd}/"
-        listener = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
-          next if %w[SCHEMA TRANSACTION].include?(payload[:name]) || payload[:cached] || @boot_statements.size >= 20
-
-          place = caller_locations.find { |frame| frame.path.start_with?(root) && !frame.path.include?("/vendor/") }
-          @boot_statements << [payload[:sql].to_s, place && "#{place.path.delete_prefix(root)}:#{place.lineno}"]
-        end
-        begin
-          yield
-        ensure
-          ActiveSupport::Notifications.unsubscribe(listener)
-        end
+        @boot_statements = Runner.listen_for_rows { yield }
       end
 
       # What the app did to the database while it booted, for the report of every

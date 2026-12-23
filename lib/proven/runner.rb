@@ -11,6 +11,27 @@ module Proven
   # the proofs of another file.
   class Runner
     DEFAULT_GLOBS = ["test/proofs/**/*_proof.rb", "spec/proofs/**/*_proof.rb", "proofs/**/*_proof.rb"].freeze
+    # SQL that names a table reads or writes rows. (SELECT sqlite_version(), SELECT 1
+    # and a PRAGMA name none.)
+    ROWS = /\b(?:FROM|INTO|UPDATE|JOIN)\b/i
+
+    # Listens, for as long as the block runs, to the SQL the app runs on rows, and
+    # returns it with where in the app it came from: [[sql, "file:line" or nil], ...].
+    def self.listen_for_rows
+      statements = []
+      root = "#{Dir.pwd}/"
+      listener = ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+        sql = payload[:sql].to_s
+        next if %w[SCHEMA TRANSACTION].include?(payload[:name]) || payload[:cached] || statements.size >= 20 || !sql.match?(ROWS)
+
+        place = caller_locations.find { |frame| frame.path.start_with?(root) && !frame.path.include?("/vendor/") }
+        statements << [sql, place && "#{place.path.delete_prefix(root)}:#{place.lineno}"]
+      end
+      yield
+      statements
+    ensure
+      ActiveSupport::Notifications.unsubscribe(listener) if listener
+    end
 
     # Things the developer should be told that are not about any one proof.
     attr_reader :notes
@@ -39,7 +60,7 @@ module Proven
         @notes.concat(database.notes)
         # First every file is read once, together, so that a mistake in any of them
         # is reported before anything runs.
-        plan = Child.run("증명 파일 읽기", database: database) { survey(files) }
+        plan = Child.run("증명 파일 읽기", database: database) { survey(files, database) }
         plan.flat_map do |file, proofs|
           database.settle_schema
           Child.run("#{relative(file)}의 증명 실행", database: database) { prove(file, proofs, database, instant) }
@@ -78,7 +99,9 @@ module Proven
       # class it lists was loaded by another file, say) would be run with less than
       # its author sees in the file.
       def prove(file, expected, database, instant)
-        load_file(file)
+        start_empty(database)
+        statements = Runner.listen_for_rows { load_file(file) }
+        boot = @boot || loading_note(file, statements)
         proofs = expected.map do |label, declared|
           proof = Proof.all.find { |candidate| candidate.label == label } or raise DefinitionError,
             "#{relative(file)}: 증명 #{label}은(는) 다른 증명 파일과 함께 읽을 때만 정의됩니다. " \
@@ -99,7 +122,7 @@ module Proven
           proof.definition.validate!(proof.label)
           database.settle_schema
           Explorer.new(
-            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: @boot
+            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: boot
           ).run
         end
       end
@@ -107,7 +130,8 @@ module Proven
       # Which proofs each file holds: [[file, [labels]], ...]. Everything the given
       # files define is run. A file that defines nothing, or a path that matches
       # nothing, is an error: leaving it out without a word would read as "verified".
-      def survey(files)
+      def survey(files, database)
+        start_empty(database)
         marks = Proof.all.to_h { |proof| [proof, proof.own.mark] }
         found = []
         files.each do |file|
@@ -149,10 +173,41 @@ module Proven
         plan
       end
 
+      # A proof file names the app's models, and a class that is named is loaded: its
+      # body runs. So before a file is read, the test database is emptied, as it is
+      # before every proof: what a class body reads then is what it would read in an
+      # app started on an empty database - not the rows some test left behind - and
+      # the file is read as a test file is, with the test directory on the load path
+      # (`require "test_helper"`).
+      def start_empty(database)
+        database.restore(database.empty)
+        %w[test spec].each do |name|
+          directory = Rails.root.join(name).to_s
+          $LOAD_PATH.unshift(directory) if File.directory?(directory) && !$LOAD_PATH.include?(directory)
+        end
+      end
+
+      # What the app did to the database while the proof file was read, in words for
+      # the report of each of its proofs; nil if it did nothing.
+      def loading_note(file, statements)
+        internal = [ActiveRecord::Base.schema_migrations_table_name, ActiveRecord::Base.internal_metadata_table_name]
+        statements = statements.reject { |sql, _| internal.any? { |table| sql.include?(table) } }
+        return nil if statements.empty?
+
+        sql, place = statements.first
+        more = statements.size > 1 ? " (그리고 #{statements.size - 1}개 더)" : ""
+        "증명 파일(#{relative(file)})을 읽는 동안 - 거기 적힌 클래스가 로드되거나, 파일이 직접 - 데이터베이스의 내용을 읽거나 썼습니다: " \
+          "#{sql.length > 160 ? "#{sql[0, 160]}…" : sql}#{" — #{place}" if place}#{more}. 그때는 아직 이 증명의 세계가 시작되기 전이라 " \
+          "빈 데이터베이스를 읽은 것입니다. 그 값이 상수나 클래스 변수에 남아 있다면 Proven이 따라가는 상태 밖에 있고, 실제 앱에서는 " \
+          "그 클래스가 처음 쓰이는 순간의 데이터로 정해진 뒤 데이터가 바뀌어도 그대로 남습니다. 클래스가 로드될 때가 아니라 쓸 때마다 " \
+          "읽도록 고치면 판정할 수 있습니다(증명 파일이 직접 읽는다면 setup이나 블록 안으로 옮기세요)."
+      end
+
       # Returns false if the file had been loaded before (by another proof file, say).
       def load_file(file)
         Proof.loading = file
-        require file
+        Proof.clock_lines = []
+        Clock.overhear(file, Proof.clock_lines) { require file }
       rescue ScriptError, StandardError => error
         raise if error.is_a?(Proven::Error)
 
@@ -161,6 +216,7 @@ module Proven
         raise DefinitionError, "증명 파일을 읽지 못했습니다(#{where}): #{error.class}: #{error.message}"
       ensure
         Proof.loading = nil
+        Proof.clock_lines = nil
       end
 
       def proof_files

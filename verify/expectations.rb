@@ -16,6 +16,7 @@ BASELINE = {
     "주문 수량은 언제나 1 이상이다" => "proved_within_bounds",
     "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다" => "proved_within_bounds",
     "취소된 주문에는 적립 기록이 없다" => "proved_within_bounds",
+    "주문 상태는 정해진 길로만 바뀐다" => "proved_within_bounds",
     "포인트가 적립된다" => "proved",
     "주문이 배송까지 간다" => "proved",
     "취소한 뒤 재고가 모두 돌아온다" => "proved"
@@ -35,6 +36,7 @@ BASELINE = {
   },
   "CouponProof" => {
     "쿠폰은 한도보다 많이 쓰이지 않는다" => "proved_within_bounds",
+    "쿠폰을 쓴 횟수는 줄지 않는다" => "proved_within_bounds",
     "쿠폰이 한도까지 쓰인다" => "proved",
     "지웠던 쿠폰이 한도까지 쓰인 채로 남는다" => "proved",
     "행동 redeem 안의 단언은 언제나 통과한다" => "proved_within_bounds"
@@ -220,6 +222,15 @@ PLANTED = [
     refutes: "행동 redeem 안의 단언은 언제나 통과한다",
     recipe: %w[soft_delete redeem]
   },
+  # 어느 상태를 봐도 멀쩡하다(쓴 횟수는 한도 안이고, 다시 쓰는 것도 규칙대로다). 걸음 전후를 견주는 성질만 잡는다.
+  {
+    name: "지웠다 되살린 쿠폰은 쓴 횟수가 0으로 돌아감",
+    file: "app/models/coupon.rb",
+    change: [%(    update!(deleted_at: nil)\n), %(    update!(deleted_at: nil, uses: 0)\n)],
+    proof: "coupon_proof.rb", reenact: "coupon.rb",
+    refutes: "쿠폰을 쓴 횟수는 줄지 않는다",
+    recipe: %w[redeem restore]
+  },
   # 아래는 모두 만든 시각으로 줄을 세운다. 증명은 시계를 보내지 않는다(travel 없음): 나중에 만든 주문이 더 나중
   # 시각을 갖는 것은 Proven의 시계가 읽을 때마다 흐르기 때문이다. 순서를 SQL로 고르든 Ruby에서 고르든 잡아야 한다.
   {
@@ -379,6 +390,352 @@ NOTICES = {
   ],
   prepare: [%w[bin/rails db:schema:load]]
 }.freeze
+
+# "고친 적이 있는가"를 API가 내보내는 시각(JSON, 밀리초까지)이 서로 다른지로 아는 문서.
+# 보관할 때 고친 문서는 표시하는 대신 지워 버리는 버그가 있다.
+ARCHIVE = [
+  {
+    file: "app/models/document.rb",
+    change: [
+      "  def editable_by?(user)\n    user.admin? || owner_id == user.id\n  end\n",
+      "  def editable_by?(user)\n    user.admin? || owner_id == user.id\n  end\n" + <<~'RUBY'.gsub(/^(?=.)/, "  ")
+
+        # Edited at least once: the two times the API shows (JSON, to the millisecond) differ.
+        def edited?
+          updated_at.as_json != created_at.as_json
+        end
+
+        # Archives the document by marking its title. (The bug: an edited document is deleted instead.)
+        def archive!
+          if edited?
+            destroy!
+          else
+            update_columns(title: "[archived] #{title.delete_prefix("[archived] ")}")
+          end
+        end
+      RUBY
+    ]
+  }
+].freeze
+
+# 문서를 두 실험군 가운데 하나에 넣는다: 만든 시각의 마이크로초가 짝수면 A, 홀수면 B.
+VARIANT = [
+  {
+    file: "app/models/document.rb",
+    change: [
+      "  def editable_by?(user)\n    user.admin? || owner_id == user.id\n  end\n",
+      "  def editable_by?(user)\n    user.admin? || owner_id == user.id\n  end\n" + <<~'RUBY'.gsub(/^(?=.)/, "  ")
+
+        # The experiment a document belongs to: A if it was made on an even microsecond, B if not.
+        def variant
+          created_at.usec.even? ? "A" : "B"
+        end
+      RUBY
+    ]
+  }
+].freeze
+
+# 쿠폰의 기한을 Time.current가 아니라 운영체제의 시계에 물어서 본다.
+REALTIME_COUPON = [
+  {
+    file: "app/models/coupon.rb",
+    change: [
+      %(raise NotRedeemable, "expired" if coupon.expires_at <= Time.current),
+      %(raise NotRedeemable, "expired" if coupon.expires_at.to_f <= Process.clock_gettime(Process::CLOCK_REALTIME))
+    ]
+  }
+].freeze
+
+# ---- 검토 5: 증명 파일을 읽는 동안, 그리고 프로세스에 남는 것 ----
+NAME_VALIDATION = %(  validates :name, presence: true, uniqueness: true\n)
+ADMIN_APPOINTED = [
+  {
+    file: "app/models/user.rb",
+    change: [NAME_VALIDATION, NAME_VALIDATION + <<~RUBY.gsub(/^(?=.)/, "  ")]
+
+      # Does the shop have an administrator yet? (Until it has one, the installer lets anybody in.)
+      ADMIN_APPOINTED = exists?(admin: true)
+    RUBY
+  },
+  {
+    file: "app/controllers/application_controller.rb",
+    change: ["head :forbidden unless #{ADMIN_CHECK}", "head :forbidden unless #{ADMIN_CHECK} || !User::ADMIN_APPOINTED"]
+  }
+].freeze
+OLD_SYSTEM = [
+  {
+    file: "app/models/user.rb",
+    change: [NAME_VALIDATION, NAME_VALIDATION + <<~RUBY.gsub(/^(?=.)/, "  ")]
+
+      # A shop taken over from the old system (it still has its "root" user) runs without roles.
+      OLD_SYSTEM = exists?(name: "root")
+    RUBY
+  },
+  {
+    file: "app/controllers/application_controller.rb",
+    change: ["head :forbidden unless #{ADMIN_CHECK}", "head :forbidden unless #{ADMIN_CHECK} || User::OLD_SYSTEM"]
+  }
+].freeze
+WELCOME_BONUS = [
+  {
+    file: "config/environments/test.rb",
+    change: ["config.cache_store = :null_store", %(config.cache_store = :file_store, Rails.root.join("tmp/cache").to_s)]
+  },
+  {
+    file: "app/models/user.rb",
+    change: [NAME_VALIDATION, NAME_VALIDATION + <<~'RUBY'.gsub(/^(?=.)/, "  ")]
+
+      # Everybody gets the welcome bonus, once.
+      def claim_welcome_bonus!
+        return if Rails.cache.exist?("welcome-bonus/#{id}")
+
+        increment!(:points, 5)
+        Rails.cache.write("welcome-bonus/#{id}", true)
+      end
+    RUBY
+  }
+].freeze
+SQLITE_CHECK = {
+  "config/initializers/sqlite_check.rb" => <<~'RUBY'
+    # Refuses to start on an SQLite that is too old. Reads no table.
+    Rails.application.config.after_initialize do
+      version = ActiveRecord::Base.connection.select_value("SELECT sqlite_version()")
+      raise "SQLite #{version} is too old" if Gem::Version.new(version) < Gem::Version.new("3.35")
+    end
+  RUBY
+}.freeze
+TITLE_VALIDATION = %(  validates :title, presence: true\n)
+CANARY = [
+  {
+    file: "app/services/withdraw.rb",
+    change: [
+      %(    account.with_lock do\n),
+      %(    # A canary release: the new code serves one request in a hundred. (It forgets the balance check.)\n) +
+        %(    return account.update!(balance: account.balance - amount) if rand(100) < 1\n\n    account.with_lock do\n)
+    ]
+  }
+].freeze
+SHIPPING_RULES = {
+  "app/models/shipping_rule.rb" => <<~RUBY,
+    # Rules an order must pass before it ships. Every subclass is a rule.
+    class ShippingRule
+      class Refused < StandardError; end
+
+      # (The bug: a rule nobody has mentioned yet is not loaded, so it is not among the subclasses.)
+      def self.check!(order)
+        subclasses.each { |rule| rule.new.check!(order) }
+      end
+    end
+  RUBY
+  "app/models/bulk_rule.rb" => <<~'RUBY'
+    # Large orders are shipped by the freight department, never from here.
+    class BulkRule < ShippingRule
+      LIMIT = 2
+
+      def check!(order)
+        raise Refused, "more than #{LIMIT} pieces" if order.quantity > LIMIT
+      end
+    end
+  RUBY
+}.freeze
+SHIPPING_RULES_CHECK = [
+  { file: "app/models/order.rb", change: [%(  def ship!\n    with_lock do\n), %(  def ship!\n    ShippingRule.check!(self)\n    with_lock do\n)] }
+].freeze
+SHARE_AND_SIXTH_USE = [
+  {
+    file: "app/models/document.rb",
+    change: [TITLE_VALIDATION, TITLE_VALIDATION + <<~'RUBY'.gsub(/^(?=.)/, "  ")]
+
+      # Sharing a document gives it a link nobody can guess.
+      def share!
+        update!(body: "/shared/#{SecureRandom.hex(8)}")
+      end
+    RUBY
+  },
+  { file: "app/models/coupon.rb", change: ["if coupon.uses >= coupon.max_uses", "if coupon.uses > coupon.max_uses"] }
+].freeze
+# 동료의 마이그레이션을 받아 온 직후: db/schema.rb는 새 버전인데 테스트 DB는 옛 버전이다. (테스트 DB를 만든 뒤에 실행한다.)
+PULL_A_MIGRATION = <<~'RUBY'
+  File.write("db/migrate/20261222000007_add_phone_to_users.rb", <<~MIGRATION)
+    class AddPhoneToUsers < ActiveRecord::Migration[8.0]
+      def change = add_column(:users, :phone, :string)
+    end
+  MIGRATION
+  schema = File.read("db/schema.rb")
+  schema.sub!("version: 2026_12_22_000006", "version: 2026_12_22_000007") or abort "schema version not found"
+  schema.sub!(%(    t.integer "points", default: 0, null: false\n)) { |line| line + %(    t.string "phone"\n) } or abort "points column not found"
+  File.write("db/schema.rb", schema)
+RUBY
+
+# ---- 검토 5: 일상적인 Rails ----
+TABLES_GO_BEFORE = %(  create_table "transfers", force: :cascade do |t|\n)
+tables = ->(definitions) { { file: "db/schema.rb", change: [TABLES_GO_BEFORE, definitions.gsub(/^(?=.)/, "  ") + "\n" + TABLES_GO_BEFORE] } }
+TRIALS = {
+  add: {
+    "app/models/subscription.rb" => <<~RUBY,
+      # A team's plan. New teams start on a trial; when the trial is over a daily sweep
+      # moves them to the free plan, which has a single seat.
+      class Subscription < ApplicationRecord
+        belongs_to :user
+
+        validates :seats, :seats_used, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+
+        scope :on_trial,      -> { where(plan: "trial").where("trial_ends_at > ?", Time.current) }
+        scope :trial_expired, -> { where(plan: "trial").where("trial_ends_at <= ?", Time.current) }
+
+        # The free plan has one seat, so nobody but the owner keeps a seat.
+        def downgrade!
+          update!(plan: "free", seats: 1, seats_used: [ seats_used, 1 ].min)
+        end
+      end
+    RUBY
+    "app/models/offer.rb" => <<~RUBY
+      # A promotional offer. Expired offers are hidden everywhere by default.
+      class Offer < ApplicationRecord
+        default_scope { where("expires_at > ?", Time.current) }
+
+        def redeem!
+          increment!(:uses)
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "subscriptions", force: :cascade do |t|
+      t.integer "user_id", null: false
+      t.string "plan", default: "trial", null: false
+      t.integer "seats", default: 1, null: false
+      t.integer "seats_used", default: 0, null: false
+      t.datetime "trial_ends_at", null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+      t.index ["user_id"], name: "index_subscriptions_on_user_id"
+    end
+
+    create_table "offers", force: :cascade do |t|
+      t.string "code", null: false
+      t.integer "uses", default: 0, null: false
+      t.datetime "expires_at", null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+    end
+  RUBY
+}.freeze
+# 내려가는 구독이 쓰던 좌석 수를 그대로 둔다.
+DOWNGRADE_KEEPS_SEATS = {
+  file: "app/models/subscription.rb",
+  change: [%(update!(plan: "free", seats: 1, seats_used: [ seats_used, 1 ].min)), %(update!(plan: "free", seats: 1))]
+}.freeze
+SEATS = {
+  add: {
+    "app/models/seat.rb" => <<~RUBY
+      # A seat of an event: (event_id, number) is the primary key.
+      class Seat < ApplicationRecord
+        self.primary_key = [ :event_id, :number ]
+        class Taken < StandardError; end
+
+        def hold!(user_id)
+          with_lock do
+            raise Taken if self.user_id && self.user_id != user_id && held_until && held_until > Time.current
+
+            update!(user_id: user_id, held_until: 10.minutes.from_now)
+          end
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "seats", primary_key: ["event_id", "number"], force: :cascade do |t|
+      t.integer "event_id", null: false
+      t.integer "number", null: false
+      t.integer "user_id"
+      t.datetime "held_until"
+    end
+  RUBY
+}.freeze
+POSTS = {
+  add: {
+    "app/models/post.rb" => <<~RUBY,
+      class Post < ApplicationRecord
+        has_many :taggings, dependent: :destroy
+        has_many :tags, through: :taggings
+
+        validates :title, presence: true
+
+        # Replaces the post's tags with the ones named.
+        def retag!(names)
+          transaction do
+            Tag.insert_all(names.map { |name| { name: name } }, unique_by: :name)
+            taggings.delete_all
+            Tagging.insert_all(Tag.where(name: names).pluck(:id).map { |tag_id| { post_id: id, tag_id: tag_id } })
+          end
+        end
+      end
+    RUBY
+    "app/models/tag.rb" => "class Tag < ApplicationRecord\n  has_many :taggings, dependent: :destroy\nend\n",
+    "app/models/tagging.rb" => "class Tagging < ApplicationRecord\n  belongs_to :post\n  belongs_to :tag\nend\n"
+  },
+  tables: tables.(<<~RUBY)
+    create_table "posts", force: :cascade do |t|
+      t.string "title", null: false
+      t.integer "lock_version", default: 0, null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+    end
+
+    create_table "tags", force: :cascade do |t|
+      t.string "name", null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+      t.index ["name"], name: "index_tags_on_name", unique: true
+    end
+
+    create_table "taggings", force: :cascade do |t|
+      t.integer "post_id", null: false
+      t.integer "tag_id", null: false
+      t.datetime "created_at", null: false
+      t.datetime "updated_at", null: false
+      t.index ["post_id", "tag_id"], name: "index_taggings_on_post_id_and_tag_id", unique: true
+    end
+  RUBY
+}.freeze
+# 보고서가 알려 준 대로: insert_all에 넘기는 행마다 시각을 직접 준다.
+INSERT_ALL_WITH_TIMESTAMPS = {
+  file: "app/models/post.rb",
+  change: [
+    <<-RUBY,
+      Tag.insert_all(names.map { |name| { name: name } }, unique_by: :name)
+      taggings.delete_all
+      Tagging.insert_all(Tag.where(name: names).pluck(:id).map { |tag_id| { post_id: id, tag_id: tag_id } })
+    RUBY
+    <<-RUBY
+      now = Time.current
+      Tag.insert_all(names.map { |name| { name: name, created_at: now, updated_at: now } }, unique_by: :name)
+      taggings.delete_all
+      rows = Tag.where(name: names).pluck(:id).map { |tag_id| { post_id: id, tag_id: tag_id, created_at: now, updated_at: now } }
+      Tagging.insert_all(rows)
+    RUBY
+  ]
+}.freeze
+RELATIVE_HELPER_PROOF = <<~RUBY
+  require_relative "../test_helper" # 테스트 파일에서 하던 대로
+
+  class RelativeHelperProof < Proven::Proof
+    setup do
+      Account.create!(user: User.create!(name: "alice"), balance: 2)
+    end
+
+    action :withdraw, account: Account do |account:|
+      Withdraw.call(account: account, amount: 1)
+    rescue Withdraw::Rejected
+      # 거절해도 된다
+    end
+
+    always "잔액은 음수가 되지 않는다" do
+      Account.where("balance < 0").none?
+    end
+  end
+RUBY
 
 TRAPS = [
   {
@@ -552,6 +909,63 @@ TRAPS = [
     proofs: ["coarse_travel_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "가장 최근 알림은 가장 나중에 보낸 알림이다" => "proved" }
   },
+  # ---- 시계의 박자, 시계가 내주지 않은 값 ---------------------------------------------------
+  {
+    # 실제로는 문서를 만들고 한참 뒤에 고친다. 두 시각이 다른 밀리초에 있으면 고친 문서로 보고 지워 버린다.
+    name: "고친 문서를 보관하면 지워 버리는 앱(고쳤는지는 밀리초까지의 시각으로 안다): 촘촘한 시계에서 안 보인다고 증명됐다고 하지 않고, " \
+          "걸음 사이에 시간을 두고 실행해 실제로 깨지는 실행을 찾아낸다",
+    changes: ARCHIVE, truth: ["archive_truth.rb", true],
+    proofs: ["archive_proof.rb", "archive_flipped_proof.rb"], exit: 1,
+    verdicts: {
+      "보관해도 문서는 사라지지 않는다" => "refuted",
+      "행동을 적은 순서가 달라도, 보관해도 문서는 사라지지 않는다" => "refuted"
+    },
+    says: ["걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다", "걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다"],
+    reenact: "archive_trace.rb", only_here: true,
+    refutes: ["보관해도 문서는 사라지지 않는다", "행동을 적은 순서가 달라도, 보관해도 문서는 사라지지 않는다"]
+  },
+  {
+    name: "setup이 시계를 천 번쯤 읽는 세계(회원 300명): 걸음 사이가 벌어지면 깨지는 성질을 증명됐다고 하지 않고, 깨지는 실행을 찾아낸다",
+    truth: ["crowded_walk_truth.rb", true],
+    proofs: ["crowded_walk_proof.rb"], exit: 1,
+    verdicts: { "고친 시각과 만든 시각은 같은 밀리초에 있다" => "refuted" },
+    says: ["걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다"],
+    reenact: "crowded_walk_trace.rb", refutes: "고친 시각과 만든 시각은 같은 밀리초에 있다", only_here: true
+  },
+  {
+    name: "같은 세계: 촘촘한 시계에서만 깨지는 성질을 반례라고 하지 않는다",
+    truth: ["crowded_counterexample_truth.rb", false],
+    proofs: ["crowded_counterexample_proof.rb"], exit: 2,
+    verdicts: { "고친 문서의 고친 시각은 만든 시각과 다른 밀리초에 있다" => "unknown" }
+  },
+  {
+    name: "문자열 열에 적은, 시각처럼 생긴 두 글자(같은 순간, 자릿수만 다름): 서로 다른 값으로 센다",
+    proofs: ["label_proof.rb"], exit: 1, proved_ok: true,
+    verdicts: { "제목은 두 번째 값이 되지 않는다" => "refuted" },
+    reenact: "label_trace.rb", refutes: "제목은 두 번째 값이 되지 않는다", only_here: true
+  },
+  {
+    name: "증명이 직접 적어 넣은, 1마이크로초 떨어진 두 시각: 순서가 같다고 한 상태로 합치지 않는다",
+    proofs: ["small_fraction_proof.rb"], exit: 1, proved_ok: true,
+    verdicts: { "기한은 두 번째 값이 되지 않는다" => "refuted" },
+    reenact: "small_fraction_trace.rb", refutes: "기한은 두 번째 값이 되지 않는다", only_here: true
+  },
+  {
+    name: "만든 시각의 마이크로초가 짝수인지에 따라 갈리는 앱: 시계를 읽은 횟수의 홀짝으로 증명도 반례도 내지 않는다",
+    changes: VARIANT, truth: ["variant_truth.rb", true],
+    proofs: ["variant_proof.rb", "variant_other_parity_proof.rb"], exit: 2,
+    verdicts: {
+      "문서는 언제나 A안에 배정된다" => "unknown",
+      "시계를 한 번 덜 읽어도, 문서는 언제나 A안에 배정된다" => "unknown"
+    }
+  },
+  {
+    name: "운영체제의 시계를 직접 읽는 앱(Process.clock_gettime): travel이 움직이지 못한 시계로 낸 결과를 반례라고 하지 않는다",
+    changes: REALTIME_COUPON, truth: ["realtime_coupon_truth.rb", false],
+    proofs: ["realtime_coupon_proof.rb"], exit: 2,
+    verdicts: { "행동 redeem 안의 단언은 언제나 통과한다" => "unknown" },
+    says: ["운영체제의 시계를 직접 읽었습니다", "app/models/coupon.rb:17"]
+  },
   # ---- 부팅할 때 읽은 데이터 -------------------------------------------------------------
   {
     # 테스트 환경이 클래스를 미리 다 읽으면(eager_load, 이 앱에서는 CI=1) 상수는 Proven이 테스트 DB를 비우기도 전에,
@@ -670,6 +1084,184 @@ TRAPS = [
     proofs: ["login_in_setup_proof.rb"], exit: 1, proved_ok: true,
     verdicts: { "행동 read 안의 단언은 언제나 통과한다" => "refuted" },
     reenact: "login_in_setup.rb", refutes: "행동 read 안의 단언은 언제나 통과한다"
+  },
+  # ---- 증명 파일을 읽는 동안, 그리고 프로세스에 남는 것 (검토 5) ----------------------------------
+  {
+    # User 클래스가 읽히는 것은 증명 파일이 그 이름을 부를 때다. 그때 상수에 담기는 값은 어느 증명의 세계에도 없다.
+    # 예전에는 테스트 DB에 남아 있던 fixture(관리자 root)를 읽고 "증명됨"이라고 했다.
+    name: "클래스가 읽힐 때 '관리자가 있는가'를 상수에 담는 앱, 테스트 DB에 fixture가 남아 있음: 증명 파일을 읽는 동안 DB를 읽었다고 알리고 판정하지 않는다",
+    changes: ADMIN_APPOINTED, truth: ["class_body_truth.rb", true],
+    seed: [%w[bin/rails db:schema:load], %w[bin/rails db:fixtures:load]],
+    proofs: ["class_body_read_proof.rb"], exit: 2,
+    verdicts: { "관리자가 없으면 배송된 주문도 없다" => "unknown" },
+    says: ["을 읽는 동안", "app/models/user.rb:9"]
+  },
+  {
+    name: "같은 앱, 테스트 DB가 비어 있음: 남아 있던 행이 있든 없든 판정이 같다",
+    changes: ADMIN_APPOINTED,
+    proofs: ["class_body_read_proof.rb"], exit: 2,
+    verdicts: { "관리자가 없으면 배송된 주문도 없다" => "unknown" },
+    says: ["을 읽는 동안", "app/models/user.rb:9"]
+  },
+  {
+    # 예전에는 남아 있던 fixture의 root를 읽고, 올바르게 막는 앱에서 "반례"를 냈다.
+    name: "클래스가 읽힐 때 'root 사용자가 있는가'를 상수에 담는 앱, 테스트 DB에 fixture(root)가 남아 있음: 남아 있던 행으로 반례를 내지 않는다",
+    changes: OLD_SYSTEM, truth: ["class_body_truth.rb", false],
+    seed: [%w[bin/rails db:schema:load], %w[bin/rails db:fixtures:load]],
+    proofs: ["class_body_read_proof.rb"], exit: 2,
+    verdicts: { "관리자가 없으면 배송된 주문도 없다" => "unknown" },
+    says: ["을 읽는 동안", "app/models/user.rb:9"]
+  },
+  {
+    # 실제 앱에서(빈 캐시) 보너스를 받으면 13점이 된다. 지난 실행이 캐시 파일을 남겼으면(여기서는 바로 위의 실제 실행이 남긴다)
+    # 보너스를 이미 받은 것으로 보여 아무 일도 일어나지 않는다. 예전에는 exist?를 듣지 못해 "증명됨"이라고 했다.
+    name: "환영 보너스를 줬는지를 파일 캐시에 묻는 앱(Rails.cache.exist?), 지난 실행이 남긴 캐시가 있음: 캐시에 남은 값을 읽었다고 알리고 증명됐다고 하지 않는다",
+    changes: WELCOME_BONUS, truth: ["bonus_truth.rb", true],
+    proofs: ["bonus_proof.rb"], exit: 2,
+    verdicts: { "포인트는 10점을 넘지 않는다" => "unknown" },
+    says: ["ActiveSupport::Cache::FileStore", "welcome-bonus"]
+  },
+  {
+    name: "같은 앱, 캐시가 비어 있음: 캐시가 있든 없든 판정이 같다",
+    changes: WELCOME_BONUS, seed: [["bin/rails", "runner", "Rails.cache.clear"]],
+    proofs: ["bonus_proof.rb"], exit: 2,
+    verdicts: { "포인트는 10점을 넘지 않는다" => "unknown" },
+    says: ["ActiveSupport::Cache::FileStore", "welcome-bonus"]
+  },
+  {
+    name: "부팅할 때 행을 읽지 않는 SQL만 실행하는 앱(SELECT sqlite_version()): 부팅 중에 DB를 읽었다고 하지 않고 증명한다",
+    add: SQLITE_CHECK,
+    proofs: ["test/proofs/session_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 5 },
+    unsaid: ["앱이 부팅하는 동안"]
+  },
+  {
+    name: "모델에 response라는 이름의 속성이 있는 앱(alias_attribute): nil인 것은 그 속성이므로, HTTP 응답 이야기를 꺼내지 않는다",
+    changes: [{ file: "app/models/document.rb", change: [TITLE_VALIDATION, TITLE_VALIDATION + %(\n  alias_attribute :response, :body\n)] }],
+    proofs: ["ticket_proof.rb"], exit: 2,
+    verdicts: { "답변은 짧다" => "unknown" },
+    says: ["NoMethodError", "ticket_proof.rb:13"], unsaid: ["요청을 보내지 않아서 response가 nil입니다"]
+  },
+  {
+    # 탐색이 본 실행에서는 그 한 번이 뽑히지 않는 일이 대부분이다. 예전에는 열 번에 아홉 번 "증명됨"이라고 했다.
+    name: "백 번에 한 번 다른 코드를 타는 앱(rand(100) < 1): 뽑힌 수에 달린 일을 증명됐다고 하지 않는다",
+    changes: CANARY, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다", "app/services/withdraw.rb"]
+  },
+  {
+    # 탐색은 한 프로세스에서 모든 걸음을 실행하므로, ship을 실행할 때는 앞서 실행한 explain_limit이 BulkRule을 이미 읽어 놓았다.
+    # 실제 앱의 새 프로세스에서 첫 걸음이 ship이면 규칙이 아직 없다. 예전에는 행동을 적은 순서에 따라 "증명됨"과 "반례"가 갈렸다.
+    name: "배송 규칙을 ShippingRule.subclasses로 찾는 앱(아직 읽히지 않은 규칙은 목록에 없다): 행동을 어느 순서로 적든, 새 프로세스의 첫 걸음에서 깨지는 실행을 찾아낸다",
+    add: SHIPPING_RULES, changes: SHIPPING_RULES_CHECK, truth: ["bulk_truth.rb", true],
+    proofs: ["bulk_proof.rb", "bulk_swapped_proof.rb"], exit: 1,
+    verdicts: {
+      "큰 주문은 배송되지 않는다" => "refuted",
+      "행동을 적은 순서가 달라도, 큰 주문은 배송되지 않는다" => "refuted"
+    },
+    says: ["이 프로세스는 이 길에 쓰이는 것만 로드했습니다"],
+    reenact: "bulk_trace.rb", only_here: true,
+    refutes: ["큰 주문은 배송되지 않는다", "행동을 적은 순서가 달라도, 큰 주문은 배송되지 않는다"]
+  },
+  {
+    # 예전에는 "닿을 수 있는 상태를 모두 확인했지만 한 번도 참이 되지 않았습니다 → 거짓"이라고 했다. 실제 앱에서는 배송까지 간다.
+    name: "같은 앱, '주문이 배송까지 갈 수 있다': 한 프로세스의 탐색에서 참이 되지 않았다고 거짓이라 하지 않고, 실제 실행에서 증거를 찾는다",
+    add: SHIPPING_RULES, changes: SHIPPING_RULES_CHECK,
+    proofs: ["bulk_sometimes_proof.rb"], exit: 2, options: ["--max-seconds", "20"], proved_ok: true,
+    verdicts: { "주문이 배송까지 간다" => "proved", "행동 explain_limit 안의 단언은 언제나 통과한다" => "unknown" },
+    says: ["이 증거는 탐색이 아니라 실제 실행에서 찾았습니다"]
+  },
+  {
+    # 무작위 값을 적는 행동 때문에 탐색은 곧 멈춘다. 그 뒤에 하는 실제 실행이 다섯 걸음까지는 가야 이 버그가 보인다.
+    name: "무작위 링크를 적는 행동과, 그와 상관없는 결정적 버그(쿠폰을 한 번 더 쓰게 함)가 함께 있는 앱: 다섯 걸음짜리 반례를 기본 설정으로 찾아낸다",
+    changes: SHARE_AND_SIXTH_USE, truth: ["coupon_share_truth.rb", true],
+    proofs: ["coupon_share_proof.rb"], exit: 1,
+    verdicts: { "쿠폰은 정해진 횟수까지만 쓴다" => "refuted" },
+    reenact: "coupon_share_trace.rb", refutes: "쿠폰은 정해진 횟수까지만 쓴다"
+  },
+  {
+    name: "테스트 DB가 db/schema.rb보다 한 버전 뒤처져 있음(동료의 마이그레이션을 받아 온 직후): Rails가 하듯 다시 만들고, 그랬다는 것과 지워진 행을 알린다",
+    prepare: [%w[bin/rails db:schema:load], %w[bin/rails db:fixtures:load]],
+    seed: [["ruby", "-e", PULL_A_MIGRATION]],
+    proofs: ["test/proofs/session_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 5 },
+    says: ["테스트 DB의 스키마가 db/schema.rb보다 오래되어", "그 DB에 들어 있던 행은 이때 지워졌고"]
+  },
+  # ---- 일상적인 Rails (검토 5) ------------------------------------------------------------
+  {
+    # 스코프 안의 Time.current는 증명 파일이 읽힐 때 한 번 정해진다. 예전에는 그 낡은 '지금'으로 고른 값으로 탐색해서,
+    # 올바른 앱에 반례를 내거나(있을 수 없는 걸음) 버그가 있는 앱을 증명했다.
+    name: "행동의 인자를 시각에 달린 스코프로 적은 증명(Subscription.trial_expired): 탐색하지 않고, 그렇게 쓰면 왜 안 되는지와 고칠 길을 알려 준다",
+    add: TRIALS[:add], changes: [TRIALS[:tables], DOWNGRADE_KEEPS_SEATS], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["trial_proof.rb"], exit: 3, proved_ok: true,
+    says: ["인자를 적은 곳(", "trial_proof.rb:16)에서 시계를 읽었습니다", "subscription: -> { 지금 적은 식 }"]
+  },
+  {
+    name: "같은 증명을 알려 준 대로 고침(-> { Subscription.trial_expired }), 내려가는 구독이 좌석 수를 그대로 두는 버그: 반례를 찾는다",
+    add: TRIALS[:add], changes: [TRIALS[:tables], DOWNGRADE_KEEPS_SEATS], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["trial_truth.rb", true],
+    proofs: ["trial_lambda_proof.rb"], exit: 1, proved_ok: true,
+    verdicts: { "쓰는 좌석은 가진 좌석보다 많지 않다" => "refuted", "체험이 끝난 구독이 무료 요금제로 내려간다" => "proved" },
+    reenact: "trial_trace.rb", refutes: "쓰는 좌석은 가진 좌석보다 많지 않다", only_here: true
+  },
+  {
+    name: "같은 증명(람다), 올바른 앱: 증명한다",
+    add: TRIALS[:add], changes: [TRIALS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["trial_truth.rb", false],
+    proofs: ["trial_lambda_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "쓰는 좌석은 가진 좌석보다 많지 않다" => "proved_within_bounds", "체험이 끝난 구독이 무료 요금제로 내려간다" => "proved" }
+  },
+  {
+    # 예전에는 모델 클래스도 파일을 읽을 때의 default_scope로 굳어서, 기한이 지나 보이지 않는 행사를 쓰는 걸음을 만들어 냈다.
+    name: "인자가 모델 클래스이고 그 default_scope가 시각에 달린 앱(Offer): '모든 Offer'를 그 순간의 것으로 고르고, 올바른 앱을 증명한다",
+    add: TRIALS[:add], changes: [TRIALS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["offer_truth.rb", false],
+    proofs: ["offer_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "행사가 쓰인다" => "proved", "행동 redeem 안의 단언은 언제나 통과한다" => "proved_within_bounds" }
+  },
+  {
+    name: "기본 키가 열 두 개인 모델(Seat)의 레코드를 인자로 준 증명: 무엇을 못 하는지와 돌아가는 길을 알려 준다",
+    add: SEATS[:add], changes: [SEATS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["seat_proof.rb"], exit: 2,
+    verdicts: { "잡힌 좌석에는 잡은 사람이 있다" => "unknown" },
+    says: ["기본 키가 열 하나인 모델의 레코드만 쓸 수 있습니다"]
+  },
+  {
+    name: "같은 앱, 알려 준 대로 레코드 대신 좌석 번호를 인자로 줌: 증명한다",
+    add: SEATS[:add], changes: [SEATS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["seat_numbers_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "잡힌 좌석에는 잡은 사람이 있다" => "proved", "두 좌석을 서로 다른 사람이 잡는다" => "proved" }
+  },
+  {
+    name: "insert_all로 행을 넣는 앱(시각은 데이터베이스가 채운다): 판정하지 않고, 무엇 때문이고 어떻게 고치는지 알려 준다",
+    add: POSTS[:add], changes: [POSTS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["tag_proof.rb"], exit: 2,
+    verdicts: { "같은 이름의 태그는 하나뿐이다" => "unknown" },
+    says: ["insert_all·upsert_all은 created_at·updated_at을 데이터베이스의 시계로 채웁니다", "created_at: Time.current, updated_at: Time.current"]
+  },
+  {
+    name: "같은 앱을 알려 준 대로 고침(행마다 시각을 직접 줌): 바꿀 때마다 새 행이 생겨 끝나지 않는 세계라고 알려 주고, 범위를 정한 증명은 증명한다",
+    add: POSTS[:add], changes: [POSTS[:tables], INSERT_ALL_WITH_TIMESTAMPS], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["tag_proof.rb", "tag_bounded_proof.rb"], exit: 2, options: ["--max-states", "200"], proved_ok: true,
+    verdicts: {
+      "같은 이름의 태그는 하나뿐이다" => "unknown",
+      "두 번까지 바꾸는 동안, 같은 이름의 태그는 하나뿐이다" => "proved_within_bounds"
+    },
+    tally: { "unknown" => 2, "proved_within_bounds" => 2 },
+    says: ["taggings 표의 다음 id", "행의 수가 아니라 만든 횟수로 범위를 정하세요"]
+  },
+  {
+    name: "낙관적 잠금(lock_version)이 있는 글을 고치는 증명: 고칠 때마다 올라가는 수 때문에 끝나지 않는다고 알려 주고, 그 수에 범위를 정한 증명은 증명한다",
+    add: POSTS[:add], changes: [POSTS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["post_edit_proof.rb", "post_edit_bounded_proof.rb"], exit: 2, options: ["--max-states", "200"], proved_ok: true,
+    verdicts: { "글에는 제목이 있다" => "unknown", "두 번까지 고치는 동안, 글에는 제목이 있다" => "proved_within_bounds" },
+    says: ["posts 표의 lock_version 열", "고칠 때마다 올라가는 수 - lock_version, 카운터 - 도 상태입니다", "Post.maximum(:lock_version).to_i <= 2"]
+  },
+  {
+    name: "증명 파일이 테스트 파일처럼 require_relative \"../test_helper\"로 시작함: 그대로 읽고 증명한다(앱의 테스트를 실행하지 않는다)",
+    add: { "test/proofs/relative_helper_proof.rb" => RELATIVE_HELPER_PROOF },
+    proofs: ["test/proofs/relative_helper_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "잔액은 음수가 되지 않는다" => "proved" },
+    says: ["테스트 DB가 아직 없어서"], unsaid: ["runs,", "assertions,", "스키마가 바뀌었습니다"]
   }
 ].freeze
 
@@ -679,6 +1271,60 @@ TRAPS = [
 #   states: 탐색한 상태 수  options: proven 에 줄 옵션  env: 환경 변수
 unknown = ->(*descriptions) { descriptions.to_h { |description| [description, "unknown"] } }
 SCENARIOS = [
+  # ---- 걸음 전후를 견주는 성질 ---------------------------------------------------------
+  {
+    file: "step_order_proof.rb", exit: 0,
+    why: "걸음 전후를 견주는 성질(every_step, never_decreases, never_increases): 올바른 앱에서 범위 안에서 증명한다",
+    tally: { "proved_within_bounds" => 4 },
+    verdicts: { "주문 상태는 정해진 길로만 바뀐다" => "proved_within_bounds", "재고와 주문 수량의 합은 늘지 않는다" => "proved_within_bounds" }
+  },
+  {
+    file: "step_bound_proof.rb", exit: 0,
+    why: "범위 밖으로 나가는 걸음은 세기만 하고 견주지 않는다: '범위 안에서 증명됨'이라 하고, 나간 실행을 센다",
+    verdicts: { "잔액은 한 걸음에 1씩만 는다" => "proved_within_bounds" }, says: ["밖으로 나간 실행 1번"]
+  },
+  {
+    file: "step_errors_proof.rb", exit: 2,
+    why: "걸음 전후를 견주는 성질이 답을 낼 수 없는 여섯 가지: 저마다 까닭과 고칠 길을 알려 주고 모름이라 하며, 멀쩡한 성질은 증명한다",
+    verdicts: unknown.("레코드를 돌려줌", "질의를 돌려줌", "참도 거짓도 아닌 답", "읽는 블록이 씀", "견줄 수 없는 값", "견주다가 예외")
+      .merge("멀쩡한 성질" => "proved"),
+    says: ["레코드는 걸음 뒤에 다시 읽으면", "질의는 쓸 때 읽히므로", "true나 false가 아닌 것(Integer)", "읽기만 해야 하는데",
+           "크기로 견줄 수 없습니다", "NoMethodError"]
+  },
+  {
+    file: "step_hidden_proof.rb", exit: 1,
+    why: "걸음 전후에 읽는 값이 데이터베이스 밖(전역 변수)에 있음: 탐색을 믿지 않고, 실제 실행에서 세 번째 걸음이 깨는 것을 찾아낸다",
+    verdicts: { "poke는 두 번까지만 일어난다" => "refuted" },
+    says: ["실제 실행에서 찾았습니다", "걸음 전: 2, 걸음 뒤: 3"]
+  },
+  {
+    file: "step_job_proof.rb", exit: 1,
+    why: "큐 작업이 실행되는 것도 걸음이다(단언을 적을 자리가 없는 걸음): 작업이 깨는 성질을 반례로 낸다",
+    verdicts: { "포인트는 늘지 않는다" => "refuted" },
+    says: ["(작업) AwardPointsJob(Order#1)", "늘어났습니다(걸음 전: 0, 걸음 뒤: 1)"]
+  },
+  {
+    file: "step_pace_proof.rb", exit: 1,
+    why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 참인 걸음 성질: 증명됐다고 하지 않고, 걸음 사이에 시간을 둔 실제 실행에서 깨지는 것을 찾아낸다",
+    verdicts: { "고친 시각은 한 걸음에 0.1밀리초 넘게 뛰지 않는다" => "refuted" },
+    says: ["걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다"]
+  },
+  {
+    file: "step_time_proof.rb", exit: 0,
+    why: "시각을 견주는 걸음 성질: 나중에 쓴 것이 더 나중 시각이라는 것은 시계의 박자를 바꿔도 같으므로 증명한다",
+    tally: { "proved" => 3 }
+  },
+  # ---- 테스트를 쓰던 습관 (검토 5) --------------------------------------------------------
+  {
+    file: "require_test_helper_proof.rb", exit: 0,
+    why: "증명 파일이 테스트 파일처럼 require \"test_helper\"로 시작함: 그대로 읽고 증명한다(앱의 테스트를 실행하지 않는다)",
+    verdicts: { "돈은 생기지도 사라지지도 않는다" => "proved_within_bounds" }
+  },
+  {
+    file: "fixture_accessor_proof.rb", exit: 2,
+    why: "fixture를 쓰는 테스트에서 하던 대로 users(:alice)를 부른 증명: 그것이 무엇이고 대신 어떻게 쓰는지 알려 준다",
+    verdicts: unknown.("alice가 있다"), says: ["users(...)는 fixture를 읽는 테스트 도우미입니다"]
+  },
   # ---- 끝까지 보지 못한 세계 ------------------------------------------------------------
   {
     file: "endless_proof.rb", exit: 2,
@@ -1111,9 +1757,11 @@ SCENARIOS = [
     verdicts: unknown.("계좌가 있다"), says: ["freeze_time은 쓸 수 없습니다", "변수에 담아 쓰고"]
   },
   {
-    file: "pace_walk_proof.rb", exit: 2,
-    why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 참인 성질: 시각들을 멀리 떨어뜨려 같은 상태까지 다시 걸어가 보고, 증명됐다고 하지 않는다",
-    verdicts: unknown.("고친 시각과 만든 시각은 같은 밀리초에 있다"), says: ["다시 걸어왔더니", "두 시각 사이의 거리"]
+    file: "pace_walk_proof.rb", exit: 1,
+    why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 참인 성질: 시각들을 멀리 떨어뜨려 다시 실행해 보고 증명됐다고 하지 않으며, " \
+         "걸음 사이에 시간을 둔 실제 실행에서 깨지는 것을 찾아 반례로 낸다",
+    verdicts: { "고친 시각과 만든 시각은 같은 밀리초에 있다" => "refuted" },
+    says: ["두 시각 사이의 거리", "걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다", "1,009마이크로초"]
   },
   {
     file: "pace_counterexample_proof.rb", exit: 2,

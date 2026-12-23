@@ -33,7 +33,14 @@ module Proven
   # Rails integration helpers (assert_equal, get, post, assert_response, ...).
   class Proof
     Action = Struct.new(:name, :domains, :block)
-    Property = Struct.new(:kind, :description, :block)
+    # +watch+ and +rule+ belong to a step property (kind :step): the block that
+    # reads what is compared from one side of a step to the other, and, for
+    # never_decreases / never_increases, which comparison that is (+block+ is then
+    # the watch block itself: there is no other).
+    Property = Struct.new(:kind, :description, :block, :watch, :rule)
+
+    # What each kind of property is called where the developer wrote it.
+    WORDS = { always: "always", sometimes: "sometimes", bound: "bound", step: "every_step" }.freeze
 
     Definition = Struct.new(:setups, :actions, :properties, :budget, :clock) do
       def self.blank
@@ -68,7 +75,7 @@ module Proven
         raise DefinitionError, "#{label}: 행동 #{repeated.first}이 두 번 정의되었습니다." if repeated
 
         repeated = properties.map { |property| [property.kind, property.description] }.tally.find { |_, count| count > 1 }
-        raise DefinitionError, "#{label}: #{repeated.first.first} #{repeated.first.last.inspect}이 두 번 정의되었습니다." if repeated
+        raise DefinitionError, "#{label}: #{WORDS.fetch(repeated.first.first)} #{repeated.first.last.inspect}이 두 번 정의되었습니다." if repeated
       end
     end
 
@@ -127,6 +134,10 @@ module Proven
       # The proof file the runner is loading right now (kept on Proven::Proof itself).
       attr_accessor :loading
 
+      # The lines of that file on which the clock was read while it was being
+      # loaded (see Clock.overhear); nil when nobody listens.
+      attr_accessor :clock_lines
+
       # Every proof class there is, in the order they were made. Ruby itself only
       # remembers subclasses for as long as something else holds on to them: a proof
       # made in a loop (Class.new(Proven::Proof) { ... }) and kept nowhere would be
@@ -170,9 +181,29 @@ module Proven
         raise DefinitionError, "행동 #{name}에는 블록이 필요합니다." unless block
         raise DefinitionError, "행동 #{name}이 두 번 정의되었습니다." if definition.actions.any? { |action| action.name == name }
 
-        built = domains.to_h { |argument, spec| [argument, Domain.build(name, argument, spec)] }
+        timed = timed_at(caller_locations(1, 1).first, block)
+        built = domains.to_h { |argument, spec| [argument, Domain.build(name, argument, spec, timed: timed)] }
         own.actions << Action.new(name, built, block)
       end
+
+      # "file:line" if the clock was read while the arguments of the declaration
+      # at +frame+ were being worked out - between the line it begins on and the
+      # line its block begins on. What was made of that reading was made once, when
+      # the file was read, and stays what it was however far the world travels.
+      def timed_at(frame, block)
+        lines = Proof.clock_lines
+        return nil if lines.nil? || lines.empty? || frame.nil? || frame.absolute_path != Proof.loading
+
+        last =
+          begin
+            RubyVM::AbstractSyntaxTree.of(block).first_lineno
+          rescue StandardError, NotImplementedError, NameError
+            frame.lineno
+          end
+        line = lines.find { |read| read.between?(frame.lineno, last) }
+        line && "#{frame.absolute_path.delete_prefix("#{Dir.pwd}/")}:#{line}"
+      end
+      private :timed_at
 
       # Must be true in every state the world can reach.
       def always(description, &block)
@@ -182,6 +213,34 @@ module Proven
       # Must be true in at least one state the world can reach.
       def sometimes(description, &block)
         property(:sometimes, description, block)
+      end
+
+      # Must hold across every step the world can take, whether an action or a job
+      # that runs: +watch+ is read before the step and again after it, and the block
+      # is handed both and answers true or false.
+      #
+      #   every_step "배송된 주문은 계속 배송된 채다", watch: -> { Order.shipped.ids } do |was, now|
+      #     (was - now).empty?
+      #   end
+      def every_step(description, watch: nil, &block)
+        unless watch.is_a?(Proc)
+          raise DefinitionError,
+            "every_step #{description.to_s.inspect}: watch:에 걸음 전과 뒤에 읽을 값을 돌려주는 블록을 주세요" \
+            "(예: every_step \"...\", watch: -> { Order.pluck(:id, :status).to_h } do |was, now| ... end)."
+        end
+
+        property(:step, description, block, watch: watch)
+      end
+
+      # The value of the block is never smaller after a step than it was before it.
+      # (For a Set: nothing that was in it is missing afterwards.)
+      def never_decreases(description, &block)
+        property(:step, description, block, watch: block, rule: :never_decreases)
+      end
+
+      # The value of the block is never greater after a step than it was before it.
+      def never_increases(description, &block)
+        property(:step, description, block, watch: block, rule: :never_increases)
       end
 
       # Limits the world: states where the block is false are neither explored nor
@@ -268,15 +327,16 @@ module Proven
       end
 
       private
-        def property(kind, description, block)
+        def property(kind, description, block, watch: nil, rule: nil)
+          word = rule || WORDS.fetch(kind)
           description = description.to_s.strip
-          raise DefinitionError, "#{kind}에는 설명이 필요합니다." if description.empty?
-          raise DefinitionError, "#{kind} #{description.inspect}에는 블록이 필요합니다." unless block
+          raise DefinitionError, "#{word}에는 설명이 필요합니다." if description.empty?
+          raise DefinitionError, "#{word} #{description.inspect}에는 블록이 필요합니다." unless block
           if definition.properties.any? { |existing| existing.kind == kind && existing.description == description }
-            raise DefinitionError, "#{kind} #{description.inspect}이 두 번 정의되었습니다."
+            raise DefinitionError, "#{word} #{description.inspect}이 두 번 정의되었습니다."
           end
 
-          own.properties << Property.new(kind, description, block)
+          own.properties << Property.new(kind, description, block, watch, rule)
         end
     end
 

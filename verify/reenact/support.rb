@@ -5,8 +5,25 @@ require "json"
 module Reenact
   module_function
 
+  def trace
+    @trace ||= JSON.parse(File.read(ARGV.fetch(0)))
+  end
+
   def recipe
-    @recipe ||= JSON.parse(File.read(ARGV.fetch(0))).fetch("recipe")
+    trace.fetch("recipe")
+  end
+
+  # 걸음마다 그 앞에서 부른다. 반례가 '걸음과 걸음 사이에 시간이 흘러야' 나타나는 것이면(보고서의 pauses),
+  # Proven이 그 반례를 찾을 때 둔 시간만큼 실제로 기다린다. 그렇지 않은 반례에서는 아무것도 하지 않는다.
+  def pause
+    pauses = trace["pauses"] or return
+    sleep(pauses.first.fetch("gap") / 1_000_000.0)
+  end
+
+  # 보고서에 적힌 시각 인자({"time": 나노초, "offset" 또는 "zone": ...})를 Time으로.
+  def time(encoded)
+    seconds, nanoseconds = encoded.fetch("time").divmod(1_000_000_000)
+    Time.at(seconds, nanoseconds, :nsec).utc
   end
 
   def property

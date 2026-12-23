@@ -23,6 +23,7 @@ module Proven
   autoload :Domain, "proven/domain"
   autoload :Values, "proven/values"
   autoload :Clock, "proven/clock"
+  autoload :Chance, "proven/chance"
   autoload :Timeline, "proven/timeline"
   autoload :Database, "proven/database"
   autoload :Snapshot, "proven/snapshot"

@@ -2,6 +2,9 @@
 # 결제하면 포인트 적립 작업(AwardPointsJob)이 큐에 들어간다. 그 작업은 결제 직후에 실행될 수도,
 # 주문이 배송되거나 취소된 뒤에야 실행될 수도 있다. Proven은 그 모든 순서를 살펴본다.
 class OrderProof < Proven::Proof
+  # 주문 상태가 갈 수 있는 길.
+  NEXT = { "pending" => %w[paid cancelled], "paid" => %w[shipped cancelled], "shipped" => [], "cancelled" => [] }.freeze
+
   setup do
     @buyer = User.create!(name: "buyer")
     Product.create!(name: "Mug", stock: 2, price: 1200)
@@ -56,6 +59,11 @@ class OrderProof < Proven::Proof
 
   always "취소된 주문에는 적립 기록이 없다" do
     Order.cancelled.where.not(points_awarded_at: nil).none?
+  end
+
+  # 걸음마다: 걸음 전의 주문 상태와 걸음 뒤의 주문 상태를 견준다.
+  every_step "주문 상태는 정해진 길로만 바뀐다", watch: -> { Order.pluck(:id, :status).to_h } do |was, now|
+    was.all? { |id, status| now[id] == status || NEXT.fetch(status).include?(now[id]) }
   end
 
   sometimes "포인트가 적립된다" do

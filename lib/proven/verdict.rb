@@ -26,7 +26,10 @@ module Proven
     # A run from an empty database that shows a property false (or, for
     # "sometimes", true). +reproduced+ is true only if a second, from-scratch run
     # of the same steps showed the same thing.
-    Trace = Struct.new(:steps, :message, :location, :reproduced) do
+    # +pauses+: nil, or - for a run that shows what it shows only when time passes
+    # between its steps - the paces it was made at and came out the same:
+    # [[microseconds at each reading of the clock, microseconds before each step], ...].
+    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses) do
       # The bare steps, as data that `proven --replay` can run again.
       def recipe
         steps.map { |shown| shown.step.recipe }

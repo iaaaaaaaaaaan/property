@@ -53,6 +53,8 @@ module Proven
 
     # A job waiting on the queue. +shape+ is everything about it except the ids that
     # are drawn at random; two jobs of the same shape are interchangeable. +entry+
+    # (kept as Marshal wrote it - it names the job's class, and a process that
+    # only passes the job on must not load that class by reading it: see unpack)
     # is the job as Rails' test adapter keeps it. +profile+ is the shape with its
     # times taken out (see Timeline).
     Waiting = Struct.new(:shape, :entry, :profile)
@@ -80,11 +82,15 @@ module Proven
     # request it made, the status and where it was sent on to. Two runs of a step
     # that got different answers were not the same run, even if both ran to their
     # end and left the same state behind.
-    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen) do
+    #
+    # +held+: what each step property said about the step, if it ran to its end:
+    # [number, status, message, location]. Their answers are part of what a step
+    # did, like the answers to its requests.
+    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen, :held) do
       # (A time in a message is told to the second: the fraction below it only
       # says how often the clock had been read by then.)
       def signature
-        [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen]
+        [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen, held&.map { |answer| answer.first(2) }]
       end
 
       def completed?
@@ -94,6 +100,13 @@ module Proven
 
     # A check block's answer. status is :true, :false, or :error (no answer).
     Check = Struct.new(:status, :message, :location)
+
+    # What a step property read in one state: the value, or why there is none.
+    Sight = Struct.new(:value, :refusal)
+
+    # Raised inside a look-only block when it has no answer to give, with the
+    # reason. (Not one of Proven's own errors: those end the whole run.)
+    class Unanswerable < StandardError; end
 
     # Raised when a block that may only look reaches for the list of sent mail.
     # Not a StandardError, so that no rescue in the app takes it for its own.
@@ -126,7 +139,8 @@ module Proven
       "priority" => "우선순위", "enqueued_at" => "큐에 넣은 시각(enqueued_at)", "locale" => "로캘", "timezone" => "시간대"
     }.freeze
     # Words on a line of a proof that reach for the answer to a request.
-    ANSWER = /\bresponse\b|\bassert_select\b|\bassert_dom\b|\bcss_select\b|\bhtml_document\b|\bparsed_body\b/
+    # (Not a method called on something else: document.response is the app's own.)
+    ANSWER = /(?<![.\w@:])response\b|\bassert_select\b|\bassert_dom\b|\bcss_select\b|\bhtml_document\b|(?<![.\w@:])parsed_body\b/
 
     # SQL that asks the database for a random value, and SQL that makes storage
     # belonging to one connection only. Neither can be followed.
@@ -138,7 +152,7 @@ module Proven
     # value, it reads the database's clock just as it does when the word is in the text.
     TIME_FUNCTION = /\b(?:unixepoch|julianday|datetime|date|time|strftime|timediff)\s*\(/i
     CLOCK_WORD = /\A\s*(?:now|subsec|subsecond)\s*\z/i
-    CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit)\.active_support\z/
+    CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit|exist\?)\.active_support\z/
     NOTHING = [].freeze
 
     class << self
@@ -160,6 +174,15 @@ module Proven
     # ({ database_clock: ["SELECT ..."], ... }).
     attr_reader :proof, :clock, :unexplorable_jobs, :unseen, :busy_since, :busy_with, :cache_users
 
+    # The smallest fraction of a second (in microseconds) met in any state that
+    # somebody wrote down, rather than the clock; nil if there was none.
+    attr_reader :least_written
+
+    # Microseconds that pass before every step, as if the one who takes it had
+    # waited that long. Anything but 0 is for finding out whether the app makes
+    # something of how soon one step follows another (see Explorer#keep_pace).
+    attr_accessor :gap
+
     def initialize(proof, database:, clock:)
       @proof = proof
       @definition = proof.definition
@@ -178,6 +201,10 @@ module Proven
       @cache_users = []
       @failures = [Minitest::Assertion]
       @failures << RSpec::Expectations::ExpectationNotMetError if defined?(RSpec::Expectations::ExpectationNotMetError)
+      # Step properties, each with its number (see Explorer#properties).
+      @across = @definition.properties.each_with_index.select { |property, _| property.kind == :step }
+      @last_sights = nil
+      @gap = 0
     end
 
     # Empties the database and the scene, sets the clock, and runs the setup blocks.
@@ -197,6 +224,8 @@ module Proven
 
       @waiting = @arrived
       keep(instance, "setup")
+    ensure
+      @taken_stock = false
     end
 
     # ---- the scene ---------------------------------------------------------------
@@ -205,11 +234,13 @@ module Proven
       Scene.new(@waiting.dup.freeze, @variables, @browser, @ambient)
     end
 
+    # (The rows and the clock are put back by the caller, before this.)
     def scene=(scene)
       @waiting = scene.jobs.dup
       @variables = scene.variables
       @browser = scene.browser
       @ambient = scene.ambient
+      @taken_stock = @clock.settled?
     end
 
     # What makes two states the same state: every row of every table, the id
@@ -217,34 +248,60 @@ module Proven
     # the queue - which ones, not in which order they came - the proof's own
     # variables, its browser, the locale and time zone in force). Times count by
     # their second and by the order they come in (see Timeline).
+    #
+    # +snapshot+ is the rows as they are now. Working out the key takes stock of
+    # the state: which of its times are the clock's is settled here (see Clock#own?).
     def state_key(snapshot)
-      ranks, count = chronology(snapshot)
+      marks, own = chronology(snapshot)
       snapshot.images.each do |image|
         image.profiles.each do |table, profile|
           @unseen[:time_ties] ||= ["#{table}.#{profile.tie[0]}", profile.tie[1].to_s] if profile.tie
         end
       end
-      [
+      key = [
         @clock.base,
         snapshot.images.map do |image|
-          [image.profiles.values.map { |profile| Timeline.key(profile, ranks, count) }, image.sequences, image.header]
+          [image.profiles.values.map { |profile| Timeline.key(profile, marks) }, image.sequences, image.header]
         end,
-        @waiting.map { |job| Values.exact(Timeline.key(job.profile, ranks, count)) }.sort,
-        Timeline.key(variables_profile, ranks, count),
-        Timeline.key(browser_profile, ranks, count),
+        @waiting.map { |job| Values.exact(Timeline.key(job.profile, marks)) }.sort,
+        Timeline.key(variables_profile, marks),
+        Timeline.key(browser_profile, marks),
         @ambient
       ]
+      @clock.settle(own)
+      @taken_stock = true
+      key
     end
 
-    # The state with every time cut down to its second. States that differ in
-    # nothing but the order their times come in have the same shape.
+    # Where the proof's variables stand in a state key.
+    VARIABLES = 3
+
+    # Is the state the world is in now (its key is +key+) the state of the search
+    # with the key +expected+ and the scene +scene+ - when the clock keeps another
+    # pace than it did in the search? It is if the keys are the same, or differ only
+    # in digests held by the proof's variables that stand in for the search's
+    # (see Timeline.alike? and +pairs+ there).
+    def same_state?(key, expected, scene, pairs)
+      return key == expected unless scene && key.size == expected.size
+      return false unless key.each_index.all? { |index| index == VARIABLES || key[index] == expected[index] }
+      return false unless Array(key[VARIABLES]).drop(1) == Array(expected[VARIABLES]).drop(1)
+
+      Timeline.alike?(Timeline.strip(scene.variables.to_a, []), Timeline.strip(@variables.to_a, []), pairs)
+    end
+
+    # The state with every time the clock gave out cut down to its second. States
+    # that differ in nothing but the order those times come in have the same shape.
     def shape_key(snapshot)
+      marks, = chronology(snapshot)
+      shape = lambda do |profile|
+        [profile.skeleton, profile.fractions.map { |fraction| marks.fetch(fraction).last }]
+      end
       [
         @clock.base,
-        snapshot.images.map { |image| [image.profiles.values.map(&:skeleton), image.sequences, image.header] },
-        @waiting.map { |job| job.profile.skeleton }.sort,
-        variables_profile.skeleton,
-        browser_profile.skeleton,
+        snapshot.images.map { |image| [image.profiles.values.map(&shape), image.sequences, image.header] },
+        @waiting.map { |job| Values.exact(shape.call(job.profile)) }.sort,
+        shape.call(variables_profile),
+        shape.call(browser_profile),
         @ambient
       ].hash
     end
@@ -335,53 +392,59 @@ module Proven
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
     # that a job whose effect depends on its id shows up as unrepeatable.
-    def perform(step, fresh_job_id: false)
+    #
+    # A proof with step properties has them look at the world before the step and
+    # again after it, unless +weigh+ is false: a step that leads out of the proof's
+    # bounds is not judged, and only the caller knows where it led (it then asks
+    # with #compare, or not at all). +sights+ is what the properties saw before,
+    # for a caller that has it already; otherwise they look now.
+    def perform(step, fresh_job_id: false, sights: nil, weigh: true)
+      take_stock
+      @clock.skip(@gap) if @gap.positive?
+      weigh &&= @across.any?
+      sights ||= self.sights if weigh
       @performing = step
-      step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
+      outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
+      @performing = nil
+      outcome.held = compare(sights) if weigh && outcome.completed?
+      outcome
     ensure
       @performing = nil
+      @taken_stock = false
     end
+
+    # What each step property reads in the state the world is in now, by number
+    # (nil if the proof has none).
+    def sights
+      @across.to_h { |property, number| [number, sight(property)] } if @across.any?
+    end
+
+    # Asks every step property about the step just taken: +before+ is what each
+    # read before it. Returns their answers as Outcome#held has them. What each
+    # reads now is kept (#last_sights): the same as #sights would give here.
+    def compare(before)
+      @last_sights = {}
+      @across.map do |property, number|
+        check, @last_sights[number] = judge(property, before.fetch(number))
+        [number, check.status, check.message, check.location]
+      end
+    end
+
+    attr_reader :last_sights, :sights_before_last
 
     # Evaluates a check block (always / sometimes / bound). The block may only look:
     # if it writes, enqueues, moves the clock or changes the scene, there is no
     # answer. Its answer is true or false and nothing else - a truthy relation or
     # a count is no answer.
     def check(property)
-      where = block_location(property.block)
-      instance = context
-      value, disturbed = look(property.description, instance) { instance.instance_exec(&property.block) }
-      return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{disturbed}.", where) if disturbed
-
-      if (failure = @noted.first)
-        return Check.new(:error,
-          "단언이 실패했는데도(#{failure.message.to_s.lines.first.to_s.strip}) 블록이 끝까지 실행되었습니다. " \
-          "실패를 삼키는 rescue나 다른 스레드가 있으면 블록의 답을 믿을 수 없습니다.", where)
-      end
+      value, refusal = consult(property.description, property.block) { |instance| instance.instance_exec(&property.block) }
+      return refusal if refusal
 
       case value
       when true then Check.new(:true)
       when false then Check.new(:false, "블록이 false를 돌려주었습니다")
-      else Check.new(:error, not_an_answer(value), where)
+      else Check.new(:error, not_an_answer(value), block_location(property.block))
       end
-    rescue Proven::Error
-      raise
-    rescue Minitest::Skip
-      Check.new(:error, "확인 블록 안에서는 skip을 쓸 수 없습니다. 참인지 거짓인지를 돌려주세요.", where)
-    rescue Minitest::UnexpectedError => wrapped
-      raise wrapped.error if passes_through?(wrapped.error)
-      return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
-
-      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}#{hint(wrapped.error)}",
-        location(wrapped.error, property.block))
-    rescue *@failures => failure
-      return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
-
-      Check.new(:false, failure.message, location(failure, property.block))
-    rescue Exception => error # rubocop:disable Lint/RescueException
-      raise if passes_through?(error)
-      return Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where) if @disturbed
-
-      Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}#{hint(error)}", location(error, property.block))
     end
 
     # Runs +path+ from an empty database, one step after another, with nothing
@@ -390,9 +453,13 @@ module Proven
       start(instant)
       rows = @database.snapshot
       around = scene
-      path.map do |step|
+      @sights_before_last = nil
+      path.each_with_index.map do |step, position|
+        # Whether the last step is to be judged depends on where it leads, which
+        # the caller looks at (see Explorer#reproduce).
+        @sights_before_last = sights if position == path.size - 1
         before = @clock.base
-        outcome = perform(step)
+        outcome = perform(step, weigh: false)
         now_rows = @database.snapshot
         now_around = scene
         changes = @database.changes(rows, now_rows) + scene_changes(around, now_around, step)
@@ -422,7 +489,7 @@ module Proven
       find_outbox
 
       subscribers = %w[enqueue.active_job enqueue_at.active_job enqueue_all.active_job].map do |event|
-        ActiveSupport::Notifications.subscribe(event) do |_name, _start, _finish, _id, payload|
+        ActiveSupport::Notifications.monotonic_subscribe(event) do |_name, _start, _finish, _id, payload|
           adapter = payload[:adapter]
           if test_queue?(adapter)
             @queues << adapter unless @queues.any? { |queue| queue.equal?(adapter) }
@@ -438,7 +505,7 @@ module Proven
       # An app runs the same few statements over and over; each text is judged once.
       judged = {}
       home = Thread.current
-      subscribers << ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      subscribers << ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
         next if payload[:name] == "SCHEMA"
 
         sql = payload[:sql].to_s
@@ -456,7 +523,7 @@ module Proven
         kind = :database_clock if kind.nil? && timed && clock_word_bound?(payload)
         @unseen[kind] ||= [sql] if kind
       end
-      subscribers << ActiveSupport::Notifications.subscribe(CACHE) do |name, _start, _finish, _id, payload|
+      subscribers << ActiveSupport::Notifications.monotonic_subscribe(CACHE) do |name, _start, _finish, _id, payload|
         store = payload[:store].to_s
         next if store.empty? || store.end_with?("NullStore")
         # Reading counts only if something was there: a value left by an earlier run
@@ -471,6 +538,8 @@ module Proven
         @cache_users << @performing.key if @performing && @cache_users.size < 64 && !@cache_users.include?(@performing.key)
       end
       remember_default_queue
+      Chance.install
+      Chance.listener = ->(what, place) { @unseen[:chance] ||= [what, place] }
       # See look: a write that Rails refuses inside a check block is noticed at the
       # moment the refusal is raised. (Switched on once; switching a trace on and
       # off around every check costs more than the checks do.)
@@ -483,6 +552,7 @@ module Proven
       @births.enable
       yield
     ensure
+      Chance.listener = nil
       @births&.disable
       @refusals&.disable
       subscribers&.each { |subscriber| ActiveSupport::Notifications.unsubscribe(subscriber) }
@@ -581,6 +651,133 @@ module Proven
         Values.exact(encoded.to_a) == Values.exact(@variables.to_a) ? @variables : encoded.freeze
       end
 
+      # Runs a block that may only look, on an instance of its own. Returns
+      # [value, nil], or [nil, check] where there is no value to go by: the block
+      # did more than look or did not end well (an :error), or an assertion in it
+      # failed (a :false). +block+ is where a location is taken from.
+      def consult(description, block)
+        where = block_location(block)
+        instance = context
+        value, disturbed = look(description, instance) { yield instance }
+        return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{disturbed}.", where)] if disturbed
+
+        if (failure = @noted.first)
+          return [nil, Check.new(:error,
+            "단언이 실패했는데도(#{failure.message.to_s.lines.first.to_s.strip}) 블록이 끝까지 실행되었습니다. " \
+            "실패를 삼키는 rescue나 다른 스레드가 있으면 블록의 답을 믿을 수 없습니다.", where)]
+        end
+
+        [value, nil]
+      rescue Proven::Error
+        raise
+      rescue Minitest::Skip
+        [nil, Check.new(:error, "확인 블록 안에서는 skip을 쓸 수 없습니다. 참인지 거짓인지를 돌려주세요.", where)]
+      rescue Minitest::UnexpectedError => wrapped
+        raise wrapped.error if passes_through?(wrapped.error)
+        return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
+
+        [nil, Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}#{hint(wrapped.error)}",
+          location(wrapped.error, block))]
+      rescue *@failures => failure
+        return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
+
+        [nil, Check.new(:false, failure.message, location(failure, block))]
+      rescue Unanswerable, Values::NotPlain => error
+        return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
+
+        [nil, Check.new(:error, error.message, where)]
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        raise if passes_through?(error)
+        return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
+
+        [nil, Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}#{hint(error)}", location(error, block))]
+      end
+
+      # ---- step properties --------------------------------------------------------
+
+      # What a step property reads in the state the world is in now.
+      def sight(property)
+        value, refusal = consult(property.description, property.watch) { |instance| Values.plain(instance.instance_exec(&property.watch)) }
+        refusal ? Sight.new(nil, unread(refusal)) : Sight.new(value, nil)
+      end
+
+      # An assertion that fails while the value is being read leaves no value.
+      def unread(refusal)
+        return refusal unless refusal.status == :false
+
+        Check.new(:error, "걸음 전후에 읽는 값을 구하는 중에 단언이 실패했습니다: #{refusal.message.to_s.lines.first.to_s.strip}", refusal.location)
+      end
+
+      # One look: reads the value as it is now, and has the property compare it with
+      # what it was. Returns the answer and what was read.
+      #
+      # What was read has to be what #sight gives in this state, whatever became of
+      # the comparison: the next step starts from it. Where the look did not end
+      # with an answer, the value is read once more, by itself.
+      def judge(property, was)
+        return [was.refusal, sight(property)] if was.refusal
+
+        now = nil
+        answer, refusal = consult(property.description, property.block) do |instance|
+          now = Sight.new(Values.plain(instance.instance_exec(&property.watch)), nil)
+          relate(instance, property, was.value, now.value)
+        end
+        return [unread(refusal), sight(property)] if refusal && now.nil?
+        return [told(refusal, was.value, now.value), refusal.status == :false ? now : sight(property)] if refusal
+
+        [answer ? Check.new(:true) : Check.new(:false, broken(property, was.value, now.value), block_location(property.block)), now]
+      end
+
+      # True or false, or no answer (Unanswerable).
+      def relate(instance, property, was, now)
+        case property.rule
+        when :never_decreases then ordered(now, was, was, now)
+        when :never_increases then ordered(was, now, was, now)
+        else
+          answer = instance.instance_exec(Values.plain(was), Values.plain(now), &property.block)
+          return answer if answer == true || answer == false
+
+          raise Unanswerable, not_an_answer(answer)
+        end
+      end
+
+      # +greater+ >= +smaller+, for values that can be put in an order.
+      def ordered(greater, smaller, was, now)
+        answer = begin
+          greater >= smaller
+        rescue NoMethodError, ArgumentError, TypeError
+          nil
+        end
+        return answer if answer == true || answer == false
+
+        raise Unanswerable,
+          "걸음 전의 값과 걸음 뒤의 값을 크기로 견줄 수 없습니다(#{passage(was, now)}). 수, 시각, 날짜처럼 크기를 견줄 수 있는 값이나 Set을 돌려주세요."
+      end
+
+      def broken(property, was, now)
+        case property.rule
+        when :never_decreases then "줄어들었습니다(#{passage(was, now)})"
+        when :never_increases then "늘어났습니다(#{passage(was, now)})"
+        else "블록이 false를 돌려주었습니다(#{passage(was, now)})"
+        end
+      end
+
+      # An assertion that failed in the comparison says what it has to say itself.
+      def told(refusal, was, now)
+        return refusal unless refusal.status == :false
+
+        Check.new(:false, "#{refusal.message.to_s.rstrip}\n(#{passage(was, now)})", refusal.location)
+      end
+
+      def passage(was, now)
+        "걸음 전: #{glimpse(was)}, 걸음 뒤: #{glimpse(now)}"
+      end
+
+      def glimpse(value)
+        text = value.inspect
+        text.size > 160 ? "#{text[0, 160]}…" : text
+      end
+
       def act(step)
         action = @definition.action(step.action)
         instance = context
@@ -612,7 +809,7 @@ module Proven
         return Outcome.new(:missing, nil, "이 작업은 큐에 없습니다", nil, 0) unless index
 
         job = @waiting.delete_at(index)
-        data = Marshal.load(Marshal.dump(job.entry)).select { |key, _| key.is_a?(String) }
+        data = unpack(job).select { |key, _| key.is_a?(String) }
         data["job_id"] = SecureRandom.uuid if fresh_job_id
         due = data["scheduled_at"] && Time.iso8601(data["scheduled_at"])
         @clock.pass(due) if due && due > @clock.now # a worker never runs a job before it is due
@@ -1168,14 +1365,35 @@ module Proven
 
       # Every waiting job with the key a JobStep for it carries.
       def waiting_keys
-        ranks, count = chronology(@database.snapshot)
-        @waiting.map { |job| [job, "job:#{Values.exact(Timeline.key(job.profile, ranks, count))}"] }
+        marks, = chronology(@database.snapshot)
+        @waiting.map { |job| [job, "job:#{Values.exact(Timeline.key(job.profile, marks))}"] }
       end
 
-      # How the fractions of all the times in the current state rank, and how often
-      # the clock has been read.
+      # What the fractions of all the times in the current state count as (see
+      # Timeline.marks), and which of them are the clock's, in ascending order.
       def chronology(snapshot)
-        [Timeline.ranks(snapshot.profiles + @waiting.map(&:profile) + [variables_profile, browser_profile]), @clock.count]
+        ranks = Timeline.ranks(snapshot.profiles + @waiting.map(&:profile) + [variables_profile, browser_profile])
+        own = ranks.empty? ? Clock::NONE : ranks.each_key.select { |fraction| @clock.own?(fraction) }.freeze
+        last = 0
+        marks = Timeline.marks(ranks) do |fraction|
+          next last += 1 if last < own.size && own[last] == fraction
+
+          @least_written = fraction if @least_written.nil? || fraction < @least_written
+          false
+        end
+        [marks, own]
+      end
+
+      # Before anything more is run in the state the world is in: which of its
+      # times are the clock's is settled now, so that what the clock hands out from
+      # here on is told apart from what stood there already. (A state the caller
+      # just put back, or just asked the key of, has been taken stock of.)
+      def take_stock
+        return if @taken_stock
+
+        _, own = chronology(@database.snapshot)
+        @clock.settle(own)
+        @taken_stock = true
       end
 
       def variables_profile
@@ -1210,15 +1428,25 @@ module Proven
       # it finds there.)
       def load_queues
         @waiting.each do |job|
-          adapter = job.entry[:job].queue_adapter
+          entry = unpack(job)
+          adapter = entry[:job].queue_adapter
           unless test_queue?(adapter)
             raise Unsupported, "#{job.shape["job_class"]}의 큐 어댑터가 실행 중에 바뀌었습니다(#{adapter.class.name}). 기다리던 작업을 이어서 탐색할 수 없습니다."
           end
 
           @queues << adapter unless @queues.any? { |queue| queue.equal?(adapter) }
-          adapter.enqueued_jobs << Marshal.load(Marshal.dump(job.entry))
-          @expected << job.entry["job_id"]
+          adapter.enqueued_jobs << entry
+          @expected << entry["job_id"]
         end
+      end
+
+      # The waiting job as Rails' test adapter keeps it: a copy each time. Reading it
+      # loads the job's class, as putting the job on the queue did in the process
+      # that did so. The process that only hands states from one piece of work to
+      # the next never reads it, and so stays what it is meant to be: an app that
+      # has loaded nothing.
+      def unpack(job)
+        Marshal.load(job.entry)
       end
 
       # Moves everything that waits out of the test adapters again: what waited
@@ -1248,7 +1476,7 @@ module Proven
         entries.map do |entry|
           data = entry.select { |key, _| key.is_a?(String) }
           shape = data.except(*RANDOM_JOB_KEYS).freeze
-          Waiting.new(shape, entry, Timeline.of(shape))
+          Waiting.new(shape, Marshal.dump(entry).freeze, Timeline.of(shape))
         end
       end
 
@@ -1284,6 +1512,11 @@ module Proven
       # define a helper of that name, if they do. (A proof is not a test class, so
       # what is written into ActiveSupport::TestCase itself does not reach it.)
       def helper_hint(name)
+        if Dir[Rails.root.join("{test,spec}/fixtures/#{name}.{yml,yaml}").to_s].any?
+          return " (#{name}(...)는 fixture를 읽는 테스트 도우미입니다. 증명은 fixture를 불러오지 않습니다: 증명의 세계는 빈 데이터베이스에서 " \
+            "setup이 만드는 것으로 시작합니다. setup에서 #{name.to_s.classify}.create!(...)로 만들고, 다른 블록에서도 쓰려면 인스턴스 변수에 담으세요)"
+        end
+
         where = nil
         [::ActiveSupport::TestCase, (::ActionDispatch::IntegrationTest if defined?(::ActionDispatch::IntegrationTest))].compact.each do |tests|
           next unless tests.method_defined?(name) || tests.private_method_defined?(name)

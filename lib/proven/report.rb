@@ -14,6 +14,8 @@ module Proven
     }.freeze
     MARKS = { proved: "✔", proved_within_bounds: "✔", refuted: "✘", unknown: "?" }.freeze
     COLORS = { proved: 32, proved_within_bounds: 32, refuted: 31, unknown: 33 }.freeze
+    # Said before a property that is not about every state.
+    PREFIXES = { sometimes: "(일어날 수 있다) ", step: "(걸음마다) " }.freeze
 
     def initialize(results, color: false, notes: [])
       @results = results
@@ -121,12 +123,23 @@ module Proven
         if stats.varied && !stats.varied.empty?
           lines << "         상태마다 값이 가장 여러 가지였던 것: #{stats.varied.map { |part, count| "#{part}(#{number(count)}가지)" }.join(", ")}"
           lines << "         무언가가 전에 없던 값을 계속 갖는 동안에는 세계가 닫히지 않습니다. 그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요."
+          if stats.varied.any? { |part, _| part.include?("다음 id") || part.match?(/ id 열/) }
+            lines << "         (행을 만들었다 지우기를 되풀이하면 행의 수는 그대로여도 id는 계속 새 값이 됩니다. 행의 수가 아니라 만든 횟수로 범위를 정하세요. " \
+                     "예: bound \"세션은 세 번까지 만든다\" do Session.maximum(:id).to_i <= 3 end)"
+          end
+          if stats.varied.any? { |part, _| part.match?(/ (?:lock_version|\w+_count|\w*version) 열/) }
+            lines << "         (고칠 때마다 올라가는 수 - lock_version, 카운터 - 도 상태입니다. 그 값에도 범위를 정하세요. 예: bound \"두 번까지 고친다\" do Post.maximum(:lock_version).to_i <= 2 end)"
+          end
         end
         stats.cut.each do |bound, count|
           lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다"
         end
         if stats.audited
-          lines << "         재확인: 새 프로세스에서 모든 실행을 다른 순서로 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
+          lines << "         재확인: 새 프로세스에서 모든 실행을 다른 순서로, 시계의 박자를 바꿔서 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
+          if stats.unloaded.to_i.positive?
+            lines << "                 걸음마다 그 걸음만 실행하는 새 프로세스(#{number(stats.unloaded_groups)}개)에서, 탐색 때보다 덜 로드된 채로 실행될 수 있는 " \
+                     "실행(#{number(stats.unloaded)}번)을 한 번 더 → #{stats.load_walks.to_i.zero? ? "같은 결과" : "#{number(stats.load_walks)}번이 달랐고, 그 걸음들은 빈 데이터베이스에서 거기까지 실제로 걸어가 실행해 보니 탐색 때와 같았음"}"
+          end
           if stats.fresh_starts.to_i.positive?
             which = stats.fresh_starts >= stats.states ? "모든 상태(#{number(stats.states)}개)" : "상태 #{number(stats.states)}개 가운데 고르게 뽑은 #{number(stats.fresh_starts)}개"
             lines << "                 #{which}에서, 저마다 새로 띄운 프로세스로 확인과 거기서 나가는 실행(#{number(stats.fresh_runs.to_i)}번)을 한 번 더 → 같은 결과"
@@ -135,19 +148,34 @@ module Proven
             lines << "                 브라우저의 세션 id·CSRF 토큰은 새로 뽑은 것으로 바꿔서 실행(상태 #{number(stats.redrawn)}개) → 같은 결과"
           end
           if stats.walked.to_i.positive?
-            lines << "                 시계가 읽을 때마다 #{number(stats.pace)}마이크로초씩 흐르게 하고 상태 #{number(stats.walked)}개까지 빈 데이터베이스에서 다시 걸어가 봄(#{number(stats.walked_runs.to_i)}걸음) → 같은 결과"
+            which = stats.walked >= stats.states ? "모든 상태(#{number(stats.states)}개)" : "상태 #{number(stats.states)}개 가운데 고르게 뽑은 #{number(stats.walked)}개"
+            lines << "                 #{which}까지, 저마다 새로 띄운 프로세스가 빈 데이터베이스에서 느린 시계로 다시 걸어가 봄(#{number(stats.walked_runs.to_i)}걸음. " \
+                     "걸음마다 그 앞에 #{number(stats.gap.to_i)}마이크로초, 시계를 읽을 때마다 #{number(stats.pace)}마이크로초) → 같은 결과"
+            if stats.pace < 1000
+              lines << "                 (한 길에서 시계를 읽는 횟수가 많아, 한 걸음 안에서 이어 읽는 두 시각 사이는 1밀리초까지 벌리지 못했습니다)"
+            end
+            if stats.stood_in.to_i.positive?
+              lines << "                 (증명의 변수에 든 식별자 - ETag처럼 16자리가 넘는 16진수 - 는 느린 시계에서 값이 달랐습니다. 한 길에서 많게는 " \
+                       "#{number(stats.stood_in)}개가 그랬고, 저마다 탐색 때의 값 하나와 걷는 내내 일대일로 짝을 이뤘으며, 그 밖의 상태와 모든 걸음·확인의 결과는 같았습니다)"
+            end
           end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
         end
         if (pursuit = stats.pursuit)
           reach =
-            if pursuit.exhausted then "이 세계의 실행 전부"
-            elsif pursuit.depth.positive? then "#{pursuit.depth}걸음 이하는 모두"
+            if pursuit.exhausted then "이 세계에서 걸음을 이어 갈 수 있는 순서 전부를 한 번씩"
+            elsif pursuit.depth.positive? then "#{pursuit.depth}걸음 이하의 순서는 모두 한 번씩"
             else "한 걸음짜리도 다 보지는 못함"
             end
-          lines << "         실제 실행: 탐색이 본 것을 믿을 수 없어, 실행 #{number(pursuit.paths)}개를 짧은 것부터 " \
-            "각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+          lines <<
+            if pursuit.pause
+              "         실제 실행: 시각들이 더 떨어져 있으면 달라지는 세계라서, 걸음마다 그 앞에 #{number(pursuit.pause)}마이크로초를 두고 " \
+                "실행 #{number(pursuit.paths)}개를 짧은 것부터 각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+            else
+              "         실제 실행: 탐색이 본 것을 믿을 수 없어, 실행 #{number(pursuit.paths)}개를 짧은 것부터 " \
+                "각각 새 프로세스에서 빈 데이터베이스로 실행함(#{reach})"
+            end
         end
         lines << "         걸린 시간 #{format("%.1f", stats.seconds)}초"
         lines
@@ -156,7 +184,7 @@ module Proven
       # +told+ are the problems, which are printed in full once, below the verdicts.
       def verdict_lines(verdict, told = [])
         label = "#{MARKS[verdict.status]} #{LABELS[verdict.status]}"
-        prefix = verdict.kind == :sometimes ? "(일어날 수 있다) " : ""
+        prefix = PREFIXES.fetch(verdict.kind, "")
         lines = ["  #{paint(label, COLORS[verdict.status])}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"]
         if verdict.kind == :sometimes && verdict.status == :refuted
           lines[0] = "  #{paint("✘ 거짓", 31)}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"
@@ -177,6 +205,9 @@ module Proven
         lines = []
         if trace.reproduced && verdict.status == :unknown
           lines << "      빈 데이터베이스에서 처음부터 다시 실행해도 같았습니다:"
+        elsif trace.reproduced && trace.pauses
+          lines << "      빈 데이터베이스에서 처음부터, 걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다" \
+                   "(#{trace.pauses.map { |_, gap| "#{number(gap)}마이크로초" }.join(", ")}로 세 번):"
         elsif trace.reproduced
           lines << "      빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다:"
         elsif trace.steps.any?
@@ -193,16 +224,21 @@ module Proven
           # nothing to conclude from a run that did not come out the same
         elsif verdict.suspect
           shown = trace.message ? ": #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}" : ""
-          lines << "      #{verdict.kind == :sometimes ? "이 상태에서 참이 됨" : "여기서 깨짐"}#{shown}"
+          lines << "      #{verdict.kind == :sometimes ? "이 상태에서 참이 됨" : broken_at(verdict)}#{shown}"
           lines << "      (위에 적은 이유로 #{verdict.kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다)"
         elsif verdict.status == :unknown
-          lines << "      이 상태에서 확인 블록이 참인지 거짓인지 답을 내지 못합니다(이유는 위에)."
+          lines << "      #{verdict.kind == :step ? "마지막 걸음의 앞뒤를 견주는 데서" : "이 상태에서"} 확인 블록이 참인지 거짓인지 답을 내지 못합니다(이유는 위에)."
         elsif verdict.kind == :sometimes
           lines << "      이 상태에서 참이 됩니다."
         elsif trace.message
-          lines << "      여기서 깨짐: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
+          lines << "      #{broken_at(verdict)}: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
         end
         lines
+      end
+
+      # A step property is broken by a step, not in a state.
+      def broken_at(verdict)
+        verdict.kind == :step ? "마지막 걸음에서 깨짐" : "여기서 깨짐"
       end
 
       def problem_lines(problem, trace)
@@ -297,7 +333,14 @@ module Proven
             "walked" => stats.walked,
             "walked_runs" => stats.walked_runs,
             "pace" => stats.pace,
-            "pursuit" => stats.pursuit && { "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted },
+            "gap" => stats.gap,
+            "unloaded" => stats.unloaded,
+            "unloaded_groups" => stats.unloaded_groups,
+            "load_walks" => stats.load_walks,
+            "stood_in" => stats.stood_in,
+            "pursuit" => stats.pursuit && {
+              "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted, "pause" => stats.pursuit.pause
+            },
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,
             "seconds" => stats.seconds.round(3),
@@ -324,6 +367,7 @@ module Proven
       def trace_hash(trace)
         {
           "reproduced" => trace.reproduced,
+          "pauses" => trace.pauses&.map { |stride, gap| { "stride" => stride, "gap" => gap } },
           "message" => trace.message,
           "location" => trace.location,
           "recipe" => trace.recipe,

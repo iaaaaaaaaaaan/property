@@ -105,7 +105,8 @@ Dir.mktmpdir("proven-engine") do |directory|
   store.close
   app.close
 
-  # 시각: 두 상태를 구별할 때 시각은 "몇 초인가"와 "다른 시각들과의 앞뒤"로만 센다(Timeline).
+  # 시각: 두 상태를 구별할 때, 시계가 내준 시각은 "몇 초인가"와 "다른 시각들과의 앞뒤"로만 센다(Timeline).
+  # 시계가 내준 적 없는 값(누군가 적어 넣은 값)은 소수점 아래까지 그 값 그대로 센다.
   timed, timed_config = scratch(directory, "timed", [
     %(CREATE TABLE "events" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "name" varchar, "created_at" datetime(6) NOT NULL, "seen_at" datetime(6), "day" date)),
     %(CREATE TABLE "coarse" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "at" datetime(0), "fine" datetime(6)))
@@ -113,10 +114,12 @@ Dir.mktmpdir("proven-engine") do |directory|
   timed_store = Proven::Store::Sqlite.new(timed_config, internal_tables: [])
   timed_database = Proven::Database.new([timed_store])
   timeline = Proven::Timeline
-  identity = lambda do |count = 100|
+  from_the_clock = ->(_fraction) { true }
+  written_by_hand = ->(_fraction) { false }
+  identity = lambda do |own = from_the_clock|
     snapshot = timed_database.snapshot
-    ranks = timeline.ranks(snapshot.profiles)
-    snapshot.profiles.map { |profile| timeline.key(profile, ranks, count) }
+    marks = timeline.marks(timeline.ranks(snapshot.profiles), &own)
+    snapshot.profiles.map { |profile| timeline.key(profile, marks) }
   end
   timed.execute(%(INSERT INTO "events" ("name", "created_at", "seen_at", "day") VALUES ('a', '2027-01-01 00:00:00.000003', NULL, '2027-01-01')))
   timed.execute(%(INSERT INTO "events" ("name", "created_at", "seen_at", "day") VALUES ('b', '2027-01-01 00:00:00.000009', '2027-01-01 00:00:00.000009', '2027-01-01')))
@@ -138,10 +141,20 @@ Dir.mktmpdir("proven-engine") do |directory|
   check.call "초에 딱 떨어지는 시각은 어떤 소수점 아래 시각과도 다르다",
     set.call("2027-01-01 00:00:00", "2027-01-01 00:00:00.000009") != first
   set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:00.000009")
-  check.call "시계가 내줄 수 없는 소수점 아래 값(읽은 횟수보다 큰 값)은 그 값 그대로 구별한다",
-    identity.call(5) != (set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:00.000010") && identity.call(5))
+  by_hand = identity.call(written_by_hand)
+  set.call("2027-01-01 00:00:00.000003", "2027-01-01 00:00:00.000010")
+  check.call "시계가 내준 적 없는 소수점 아래 값은, 순서가 같아도 그 값 그대로 구별한다", identity.call(written_by_hand) != by_hand
+  check.call "시계가 내준 값이면 같은 두 상태가 같다", identity.call == first
+  mixed = ->(hand) { identity.call(->(fraction) { fraction != hand }) }
+  one_by_hand = mixed.call(10)
+  set.call("2027-01-01 00:00:00.000004", "2027-01-01 00:00:00.000010")
+  check.call "시계가 내준 값과 적어 넣은 값이 섞여 있으면, 시계가 내준 쪽만 순서로 센다", mixed.call(10) == one_by_hand
+  set.call("2027-01-01 00:00:00.000004", "2027-01-01 00:00:00.000011")
+  check.call "섞여 있을 때 적어 넣은 값이 달라지면 다른 상태다", mixed.call(11) != one_by_hand
   check.call "마이크로초보다 잘게 적힌 시각은 손대지 않는다",
-    timeline.split("2027-01-01T00:00:00.000000123Z").nil? && timeline.split("2027-01-01 00:00:00.000012") == ["2027-01-01 00:00:00", 12, ""]
+    timeline.split("2027-01-01T00:00:00.000000123Z").nil? && timeline.split("2027-01-01 00:00:00.000012") == ["2027-01-01 00:00:00", 12, "", 6]
+  check.call "같은 순간을 자릿수가 다르게 적은 두 글자는 서로 다른 값이다",
+    timeline.of("2027-01-01 10:00:00.5").skeleton != timeline.of("2027-01-01 10:00:00.50").skeleton
   check.call "작업과 변수 안의 시각도 같은 방법으로 센다",
     timeline.of({ "enqueued_at" => "2027-01-01T00:00:00.000007000Z", "at" => [{ "time" => 1_800_000_000_000_012_000, "zone" => "UTC" }] }).fractions == [7, 12]
   timed.execute(%(INSERT INTO "coarse" ("at", "fine") VALUES ('2027-01-01 00:00:00', '2027-01-01 00:00:00.000001')))
