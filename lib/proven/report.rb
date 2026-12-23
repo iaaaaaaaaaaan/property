@@ -121,14 +121,18 @@ module Proven
           lines << "         (시각의 앞뒤 순서만 다른 상태를 하나로 치면 #{number(stats.shapes)}개입니다. 어느 일이 먼저 일어났는지가 시각에 남는 한, 그 순서도 상태입니다)"
         end
         if stats.varied && !stats.varied.empty?
-          lines << "         상태마다 값이 가장 여러 가지였던 것: #{stats.varied.map { |part, count| "#{part}(#{number(count)}가지)" }.join(", ")}"
+          parts = stats.varied.map { |part, count, span| "#{part}(#{number(count)}가지#{": #{span}" if span})" }
+          lines << "         상태마다 값이 가장 여러 가지였던 것: #{parts.join(", ")}"
           lines << "         무언가가 전에 없던 값을 계속 갖는 동안에는 세계가 닫히지 않습니다. 그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요."
-          if stats.varied.any? { |part, _| part.include?("다음 id") || part.match?(/ id 열/) }
+          # The examples name the table the report has just named (and the model a
+          # table of that name usually belongs to), so that they can be pasted.
+          if (made = stats.varied.filter_map { |part, *| part[/\A(\w+) 표의 (?:다음 id|id 열)\z/, 1] }.first)
             lines << "         (행을 만들었다 지우기를 되풀이하면 행의 수는 그대로여도 id는 계속 새 값이 됩니다. 행의 수가 아니라 만든 횟수로 범위를 정하세요. " \
-                     "예: bound \"세션은 세 번까지 만든다\" do Session.maximum(:id).to_i <= 3 end)"
+                     "예: bound \"#{made} 행은 세 번까지 만든다\" do #{made.classify}.maximum(:id).to_i <= 3 end)"
           end
-          if stats.varied.any? { |part, _| part.match?(/ (?:lock_version|\w+_count|\w*version) 열/) }
-            lines << "         (고칠 때마다 올라가는 수 - lock_version, 카운터 - 도 상태입니다. 그 값에도 범위를 정하세요. 예: bound \"두 번까지 고친다\" do Post.maximum(:lock_version).to_i <= 2 end)"
+          if (table, column = stats.varied.filter_map { |part, *| part.match(/\A(\w+) 표의 (lock_version|\w+_count|\w*version) 열\z/)&.captures }.first)
+            lines << "         (고칠 때마다 올라가는 수 - lock_version, 카운터 - 도 상태입니다. 그 값에도 범위를 정하세요. " \
+                     "예: bound \"두 번까지 고친다\" do #{table.classify}.maximum(:#{column}).to_i <= 2 end)"
           end
         end
         stats.cut.each do |bound, count|

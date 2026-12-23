@@ -10,12 +10,13 @@ module Proven
   # from the database whenever it is needed. That is what lets a step be run again
   # later, in a fresh database, by another process.
   module Values
-    ALLOWED = "레코드, 정수, 실수, 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date)와 그것들의 배열·해시만 쓸 수 있습니다."
+    ALLOWED = "레코드, 정수, 실수, 소수(BigDecimal), 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date), 기간(15.minutes)과 " \
+      "그것들의 배열·해시만 쓸 수 있습니다."
 
     # Raised for something a step property read that cannot be held on to.
     class NotPlain < StandardError; end
 
-    PLAIN = "수, 문자열, 심볼, true/false/nil, 시각, 날짜와 그것들의 배열·해시·Set을 돌려주세요."
+    PLAIN = "수, 문자열, 심볼, true/false/nil, 시각, 날짜, 기간과 그것들의 배열·해시·Set을 돌려주세요."
 
     module_function
 
@@ -75,7 +76,7 @@ module Proven
       else
         if value.instance_of?(Hash) && value.default.nil? && value.default_proc.nil? && !value.compare_by_identity?
           value.to_h { |key, item| [plain(key), plain(item)] }
-        elsif value.instance_of?(Date)
+        elsif value.instance_of?(Date) || ActiveSupport::Duration === value
           value
         elsif value.is_a?(ActiveRecord::Base)
           model = value.class
@@ -106,6 +107,12 @@ module Proven
         raise DefinitionError, "#{what}: NaN/Infinity는 쓸 수 없습니다." unless value.finite?
         value
       when Symbol then { "symbol" => value.to_s }
+      when BigDecimal
+        raise DefinitionError, "#{what}: NaN/Infinity는 쓸 수 없습니다." unless value.finite?
+        # (Written the way Rails writes a decimal: the same text for the same number.)
+        { "decimal" => value.to_s("F") }
+      # (Module#=== and not is_a?: a Duration says it is whatever its number is.)
+      when ActiveSupport::Duration then { "duration" => value.iso8601 }
       when Array then value.map { |item| encode(item, what) }
       when Hash
         unless value.instance_of?(Hash)
@@ -129,8 +136,18 @@ module Proven
           raise DefinitionError,
             "#{what}: open_session으로 연 두 번째 브라우저는 다음 블록으로 넘길 수 없습니다. 블록 사이에 이어지는 브라우저는 하나뿐입니다. " \
             "두 번째 브라우저는 그것을 여는 블록 안에서만 쓰세요."
+        elsif value.is_a?(ActiveRecord::Relation)
+          raise DefinitionError,
+            "#{what}: 아직 읽지 않은 질의(#{value.klass.name}의 Relation)는 쓸 수 없습니다. 지금 있는 행들을 담으려면 .to_a를 붙이고" \
+            "(레코드의 배열은 쓸 수 있습니다), 쓸 때마다 다시 읽으려면 증명 클래스에 메서드로 정의하세요(def admins = User.where(admin: true))."
         else
-          raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다. #{ALLOWED}"
+          instead =
+            case value
+            when Set then " Set은 배열로 바꿔 담고(.to_a), 쓸 때 다시 만드세요(.to_set)."
+            when Range then " 범위는 양 끝을 따로 담으세요."
+            else ""
+            end
+          raise DefinitionError, "#{what}: #{value.class} 값은 쓸 수 없습니다. #{ALLOWED}#{instead}"
         end
       end
     end
@@ -178,6 +195,8 @@ module Proven
         elsif encoded.key?("hash") then encoded["hash"].to_h { |key, item| [decode(key, &gone), decode(item, &gone)] }
         elsif encoded.key?("date") then Date.iso8601(encoded["date"])
         elsif encoded.key?("time") then decode_time(encoded)
+        elsif encoded.key?("decimal") then BigDecimal(encoded["decimal"])
+        elsif encoded.key?("duration") then ActiveSupport::Duration.parse(encoded["duration"])
         else
           record = find(encoded.fetch("record").constantize, encoded.fetch("id"))
           record.nil? && gone ? gone.call(encoded) : record
@@ -260,6 +279,8 @@ module Proven
         elsif encoded.key?("hash") then "{#{encoded["hash"].map { |key, item| "#{show(key)} => #{show(item)}" }.join(", ")}}"
         elsif encoded.key?("date") then encoded["date"]
         elsif encoded.key?("time") then decode_time(encoded).utc.strftime("%Y-%m-%d %H:%M:%S.%6N UTC").sub(".000000", "")
+        elsif encoded.key?("decimal") then encoded["decimal"]
+        elsif encoded.key?("duration") then ActiveSupport::Duration.parse(encoded["duration"]).inspect
         else "#{encoded["record"]}##{encoded["id"]}"
         end
       else

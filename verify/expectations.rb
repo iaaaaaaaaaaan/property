@@ -1247,7 +1247,7 @@ TRAPS = [
       "두 번까지 바꾸는 동안, 같은 이름의 태그는 하나뿐이다" => "proved_within_bounds"
     },
     tally: { "unknown" => 2, "proved_within_bounds" => 2 },
-    says: ["taggings 표의 다음 id", "행의 수가 아니라 만든 횟수로 범위를 정하세요"]
+    says: ["taggings 표의 다음 id(", "행의 수가 아니라 만든 횟수로 범위를 정하세요", "Tagging.maximum(:id).to_i <= 3"]
   },
   {
     name: "낙관적 잠금(lock_version)이 있는 글을 고치는 증명: 고칠 때마다 올라가는 수 때문에 끝나지 않는다고 알려 주고, 그 수에 범위를 정한 증명은 증명한다",
@@ -1421,7 +1421,7 @@ SCENARIOS = [
   {
     file: "random_check_proof.rb", exit: 2,
     why: "실행할 때마다 답이 달라지는 확인 블록은 재확인에서 드러난다",
-    verdicts: unknown.("늘 참은 아닌 것"), says: "답이 달랐습니다"
+    verdicts: unknown.("늘 참은 아닌 것"), says: "확인 블록 \"늘 참은 아닌 것\"의 답이 탐색 때와 달랐습니다"
   },
   {
     file: "flaky_bound_proof.rb", exit: 2,
@@ -1519,6 +1519,24 @@ SCENARIOS = [
     file: "ivar_carry_proof.rb", exit: 0,
     why: "행동이 바꾼 인스턴스 변수는 다음 블록으로 이어지고, 상태의 일부다",
     verdicts: { "잔액은 입금한 횟수와 같다" => "proved_within_bounds", "세 번 입금한다" => "proved" }, says: "@deposits: 2 → 3"
+  },
+  {
+    file: "value_kinds_proof.rb", exit: 0,
+    why: "소수(BigDecimal)와 기간(15.minutes)은 인자, 변수, 걸음 전후에 읽는 값으로 쓸 수 있고 상태의 일부다",
+    tally: { "proved" => 2, "proved_within_bounds" => 3 },
+    verdicts: { "소수는 소수로, 기간은 기간으로 이어진다" => "proved_within_bounds", "기다린 시간은 줄지 않는다" => "proved_within_bounds" },
+    says: ["fee(rate: {0.1, 0.25})", "wait(by: {5 minutes, 10 minutes})", "@paid: 10.0 → 35.0", "@waited: 5 minutes → 15 minutes"]
+  },
+  {
+    file: "relation_ivar_proof.rb", exit: 2,
+    why: "테스트에서 하듯 setup에서 질의(Relation)를 변수에 담음: 왜 안 되는지와 두 가지 길(.to_a, 메서드)을 알려 준다",
+    verdicts: unknown.("관리자가 있다"),
+    says: ["아직 읽지 않은 질의(User의 Relation)는 쓸 수 없습니다", ".to_a", "def admins = User.where(admin: true)"]
+  },
+  {
+    file: "relation_remedy_proof.rb", exit: 0,
+    why: "알려 준 대로 고친 증명(.to_a로 담은 행들, 메서드로 정의한 질의)은 증명된다",
+    verdicts: { "처음의 관리자는 계속 관리자다" => "proved", "관리자가 셋이 된다" => "proved" }
   },
   {
     file: "ivar_leak_proof.rb", exit: 0,

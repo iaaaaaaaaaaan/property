@@ -771,9 +771,9 @@ module Proven
       end
 
       def pace_text
-        gap = @runtime.gap.positive? ? "걸음마다 그 앞에 #{@runtime.gap}마이크로초를 두고, " : ""
+        gap = @runtime.gap.positive? ? "걸음마다 그 앞에 #{with_commas(@runtime.gap)}마이크로초를 두고, " : ""
         ahead = @ahead.positive? ? "(#{@ahead}마이크로초 어긋나게) " : ""
-        "#{gap}시계가 한 번 읽을 때마다 흐르는 시간을 1마이크로초에서 #{@clock.stride}마이크로초로 #{ahead}바꿔서"
+        "#{gap}시계가 한 번 읽을 때마다 흐르는 시간을 1마이크로초에서 #{with_commas(@clock.stride)}마이크로초로 #{ahead}바꿔서"
       end
 
       # The check that answers differently in the world as it stands than it did in
@@ -1133,7 +1133,7 @@ module Proven
           Problem.new(:unrepeatable, "새 프로세스에서 빈 데이터베이스로 이 상태까지 다시 걸어왔더니, #{usual.first} #{WALKED}", usual.last)
         else
           Problem.new(:pace,
-            "걸음마다 그 앞에 #{pace[1]}마이크로초를 두고 시계가 한 번 읽을 때마다 #{pace[0]}마이크로초씩 흐르게 해서" \
+            "걸음마다 그 앞에 #{with_commas(pace[1])}마이크로초를 두고 시계가 한 번 읽을 때마다 #{with_commas(pace[0])}마이크로초씩 흐르게 해서" \
             "#{" (#{ahead}마이크로초 어긋나게)" if ahead.positive?} 빈 데이터베이스에서 이 상태까지 다시 걸어왔더니, #{differs.first} #{DISTANCE}",
             differs.last)
         end
@@ -1463,11 +1463,11 @@ module Proven
               "어느 쪽이 먼저인지에 기대는 코드를 실제와 다르게 실행했을 수 있어서, 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
               "행을 쓰는 행동을 travel 1.second로 시작하거나, 열을 datetime(6)으로 바꾸면 확인할 수 있습니다."
             when :cache
-              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 캐시의 값은 데이터베이스 밖의 " \
+              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{cache_key(more[0])}). 캐시의 값은 데이터베이스 밖의 " \
               "상태라서 Proven이 걸음마다 되돌리지 못하고, 언제 채워졌는지에 따라 결과가 달라집니다. " \
               "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
             when :lasting_cache
-              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{more[0].to_s[0, 80]}). 이 캐시 저장소의 값은 " \
+              "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{cache_key(more[0])}). 이 캐시 저장소의 값은 " \
               "프로세스가 끝나도 남아서, 한 실행이 남긴 값을 다른 실행이 읽습니다. Proven은 앱의 캐시를 비우지도 되돌리지도 않으므로, " \
               "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
             else
@@ -1565,7 +1565,7 @@ module Proven
 
         problem(:rhythm,
           "탐색이 찾은 실행을 빈 데이터베이스에서 처음부터 다시 실행하니, 시계가 한 번 읽을 때마다 1마이크로초씩 흐를 때는 같은 일이 " \
-          "일어났지만 걸음마다 그 앞에 #{gap}마이크로초를 두고 읽을 때마다 #{stride}마이크로초씩 흐를 때는 일어나지 않았습니다" \
+          "일어났지만 걸음마다 그 앞에 #{with_commas(gap)}마이크로초를 두고 읽을 때마다 #{with_commas(stride)}마이크로초씩 흐를 때는 일어나지 않았습니다" \
           "(걸음: #{finding.path.map(&:to_s).join(" → ")}). 실제 앱에서는 걸음들이 " \
           "얼마나 빨리 이어지느냐에 따라 일어나기도 하고 안 일어나기도 한다는 뜻이라, 반례로도 증거로도 삼지 않습니다. 앱이 같은 초 안의 " \
           "두 시각에서 '어느 쪽이 먼저인가' 말고 다른 것(밀리초로 깎은 값, 두 시각 사이의 거리)을 쓰는지 살펴보세요.")
@@ -2012,7 +2012,8 @@ module Proven
       end
 
       # For a search that ran into a limit: the parts of the state that took the most
-      # different values, with how many. A world does not come to an end while
+      # different values, with how many and - for numbers and the clock - from where
+      # to where: [part, how many, span or nil]. A world does not come to an end while
       # something in it keeps taking values it has not had before; this is where to
       # look for it. (Times count by their second here, so that the order of times
       # alone does not show up as "ever new".)
@@ -2035,18 +2036,21 @@ module Proven
             end
             image.sequences.to_a.each { |_, table, value| seen["#{table} 표의 다음 id"][value] = true }
           end
+          # (What the scene holds is told apart by a digest of it, wrapped so that it
+          # does not pass for a number of the world below.)
           scene = node.scene
-          scene.variables.each { |name, value| seen["증명의 변수 #{name}"][Timeline.of(value).skeleton.hash] = true }
-          seen["큐에서 기다리는 작업"][scene.jobs.map { |job| job.profile.skeleton }.sort.hash] = true
-          seen["브라우저의 쿠키"][Timeline.of(scene.browser.key).skeleton.hash] = true if scene.browser
-          seen["시계(몇 초인가)"][node.clock[0]] = true
+          scene.variables.each { |name, value| seen["증명의 변수 #{name}"][[Timeline.of(value).skeleton.hash]] = true }
+          seen["큐에서 기다리는 작업"][[scene.jobs.map { |job| job.profile.skeleton }.sort.hash]] = true
+          seen["브라우저의 쿠키"][[Timeline.of(scene.browser.key).skeleton.hash]] = true if scene.browser
+          seen["시계의 초"][Time.at(node.clock[0]).utc.strftime("%Y-%m-%d %H:%M:%S")] = true
         end
         most = seen.select { |_, values| values.size > 1 }.max_by(3) { |_, values| values.size }
         most.map do |part, values|
-          # Numbers that only ever grow are what keeps a world open: say how far they got.
-          numbers = values.keys
-          span = numbers.all?(Integer) ? ", #{numbers.min}~#{numbers.max}" : ""
-          ["#{part}#{span}", values.size]
+          # Numbers that only ever grow are what keeps a world open: say how far they
+          # got. (So with the clock, whose seconds are written as times.)
+          found = values.keys
+          span = "#{found.min}~#{found.max}" if found.all?(Integer) || part.start_with?("시계")
+          [part, values.size, span]
         end
       end
 
@@ -2058,6 +2062,14 @@ module Proven
 
       def relative(path)
         path.to_s.delete_prefix("#{Rails.root}/")
+      end
+
+      # A cache key as the report shows it. A file store names the file the entry is
+      # kept in: the app's own directory is left out, and of a long key the end is
+      # shown - that is where the name the app gave it stands.
+      def cache_key(key)
+        text = relative(key)
+        text.size > 80 ? "…#{text[-79..]}" : text
       end
 
       def guarded
