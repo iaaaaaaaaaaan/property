@@ -19,6 +19,22 @@ module Proven
   # One of the engine's own invariants broke. Never reported as a verdict.
   class EngineError < Error; end
 
+  class << self
+    # The proof files: the ones that have been read (or are being read) and the
+    # ones a proof was written in. A proof file is code of the app wherever it
+    # lies: what it draws at random, the clocks it asks, the programs it runs are
+    # noted like those of a model. (The proof files of an app lie in its
+    # test/proofs. One that is given from elsewhere is treated no differently.)
+    # Kept here, where asking loads nothing: it is asked from inside the doors.
+    def proof_files
+      @proof_files ||= {}
+    end
+
+    def proof_file?(path)
+      !path.nil? && proof_files.key?(path)
+    end
+  end
+
   autoload :Proof, "proven/proof"
   autoload :Domain, "proven/domain"
   autoload :Values, "proven/values"

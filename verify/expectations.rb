@@ -1038,6 +1038,54 @@ canary = ->(draw, constant = nil) do
 end
 CANARY_BY_SECURE_SAMPLE = canary.("SLOTS.sample(random: SecureRandom) == :canary", "SLOTS = (Array.new(99, :stable) + [:canary]).freeze")
 CANARY_BY_RELATION_SAMPLE = canary.("Server.all.sample.canary?")
+# 뽑는 문이 생성기(Random의 인스턴스)다. 앱이 부팅할 때 만들어 둔 것이라, 증명을 실행하는 프로세스들은 모두 같은 상태의 생성기를 물려받는다.
+BOOT_GENERATOR = { "config/initializers/dice.rb" => "# One generator for the whole app.\nRails.application.config.x.dice = Random.new\n" }.freeze
+CANARY_BY_BOOT_GENERATOR = canary.("Rails.application.config.x.dice.rand(100) < 1")
+# 같은 생성기인데, 씨앗을 환경 변수로 줄 수 있다. 하네스는 Proven을 돌릴 때 첫 수가 0인 씨앗(48)을 줘서, "운 좋게 드문 수를 만난 실행"을 매번 만든다.
+LOADED_GENERATOR = {
+  "config/initializers/dice.rb" =>
+    "# One generator for the whole app. (A seed can be given, to repeat a run.)\n" \
+    "Rails.application.config.x.dice = ENV[\"DICE_SEED\"] ? Random.new(ENV[\"DICE_SEED\"].to_i) : Random.new\n"
+}.freeze
+# 잔액 검사가 아예 없는 출금. 가는 길에 부팅할 때 만들어 둔 생성기에서 수를 하나 뽑는다(쓰지는 않는다).
+UNCHECKED_WITH_A_DRAW = [{
+  file: "app/services/withdraw.rb",
+  change: [
+    %(      raise Rejected, "insufficient funds" if account.balance < amount\n),
+    %(      Rails.application.config.x.dice.rand(100) # one request in a hundred is sampled for the metrics\n)
+  ]
+}].freeze
+# 잔액 검사가 아예 없는 출금. 가는 길에 rand로 수를 하나 뽑는다(쓰지는 않는다): 뽑힌 수와 상관없이 깨진다.
+UNCHECKED_WITH_A_RAND = [{
+  file: "app/services/withdraw.rb",
+  change: [
+    %(      raise Rejected, "insufficient funds" if account.balance < amount\n),
+    %(      rand(100) # one request in a hundred is sampled for the metrics\n)
+  ]
+}].freeze
+CANARY_BY_GENERATOR_SAMPLE =
+  canary.("SLOTS.sample(random: Rails.application.config.x.dice) == :canary", "SLOTS = (Array.new(99, :stable) + [:canary]).freeze")
+# 새 릴리스를 태울지를 앱이 시작할 때 한 번 뽑는다: 백 개의 프로세스 가운데 하나가 잔액 검사를 빼먹는다.
+BOOT_DRAW = { "config/initializers/canary.rb" => "# One process in a hundred runs the new release.\nRails.application.config.x.canary = rand(100) < 1\n" }.freeze
+CANARY_BY_BOOT_DRAW = canary.("Rails.application.config.x.canary")
+# 뽑는 메서드를 부팅할 때 쥐어 둔다. 듣는 문을 그 뒤에 걸면 쥔 손은 문을 지나지 않는다.
+HELD_DRAW = { "config/initializers/roll.rb" => "# The app draws through this, so that tests can replace it.\nRails.application.config.x.roll = Kernel.method(:rand)\n" }.freeze
+CANARY_BY_HELD_DRAW = canary.("Rails.application.config.x.roll.call(100) < 1")
+# gem이 하듯이 뽑는 메서드에 별칭을 걸어 제 것을 이어 붙인다(alias_method 체인).
+CHAINED_DRAW = {
+  "config/initializers/luck.rb" => <<~RUBY
+    # Every draw is logged.
+    module Kernel
+      alias_method :rand_without_log, :rand
+      def rand(*arguments)
+        rand_without_log(*arguments).tap { |drawn| Rails.logger&.debug("drew \#{drawn}") }
+      end
+      private :rand, :rand_without_log
+    end
+  RUBY
+}.freeze
+# 클래스의 상수에 둔 생성기. 모든 코드를 미리 읽는 앱(CI=1)에서는 그 상수가 부팅할 때 만들어진다.
+CANARY_BY_CONSTANT_GENERATOR = canary.("DICE.rand(100) < 1", "DICE = Random.new")
 SERVERS = {
   add: { "app/models/server.rb" => "# An app server a request can land on. One of them runs the new release.\nclass Server < ApplicationRecord\nend\n" },
   tables: tables.(<<~RUBY)
@@ -1126,6 +1174,44 @@ USED_TWICE = { file: "app/models/voucher.rb", change: ["return false if expired?
 # 시계를 감싸는 gem을 부팅할 때 읽는 앱. Timecop은 읽히는 날 Time.now·Time.new·Date.today·DateTime.now에 제 메서드를 얹고
 # 그 밑의 것을 다른 이름으로 쥐어 둔다. (파일 이름이 앞서므로 위의 config.x.now가 쥐는 것은 Timecop의 메서드다.)
 TIMECOP_AT_BOOT = { "config/initializers/a_timecop.rb" => %(require "timecop"\n) }.freeze
+# Time을 상속한 클래스로 지금을 묻는 앱. 발급은 Stamp.now로, 만료는 제 initialize를 거치는 Stamp.new로 본다.
+# Ruby는 Stamp.now에 Stamp를 돌려주고, Stamp.new는 Stamp#initialize를 거쳐 Time#initialize에서 지금 시각으로 채워진다.
+HEIR_CLOCK = {
+  add: {
+    "app/models/stamp.rb" => <<~RUBY,
+      # A moment, and who asked for it.
+      class Stamp < Time
+        attr_reader :asker
+
+        def initialize(*arguments, asker: nil, **options)
+          super(*arguments, **options)
+          @asker = asker
+        end
+
+        def past?(deadline) = self >= deadline
+      end
+    RUBY
+    "app/models/voucher.rb" => <<~RUBY
+      # A voucher is good for five seconds and for one use.
+      class Voucher < ApplicationRecord
+        def self.issue! = create!(expires_at: Stamp.now + 5)
+
+        def expired? = Stamp.new(asker: self).past?(expires_at)
+
+        # false if it could not be used. (Nothing that goes wrong here may reach the customer.)
+        def use!
+          return false if expired? || uses.positive?
+
+          increment!(:uses)
+          true
+        rescue StandardError
+          false
+        end
+      end
+    RUBY
+  },
+  tables: HELD_CLOCK[:tables]
+}.freeze
 
 TRAPS = [
   {
@@ -1851,6 +1937,27 @@ TRAPS = [
     says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다", "Timecop.travel 대신 travel / travel_to를"]
   },
   {
+    # 예전에는 세계 안에서 Stamp.now가 평범한 Time을 돌려줬고(앱의 메서드가 없는 객체다), 제 initialize를 거친 Stamp.new는
+    # 운영체제의 시계로 채워졌다: travel로 보낸 시간이 거기에는 흐르지 않아서, 올바른 앱에 "6초가 지나도 쓸 수 있다"는 반례가 났다.
+    name: "Time을 상속한 클래스로 지금을 묻는 올바른 앱(Stamp.now, 제 initialize를 거치는 Stamp.new): 제 클래스의 것을 받고, 그 시각은 Proven의 시계의 것이다",
+    add: HEIR_CLOCK[:add], changes: [HEIR_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0,
+    verdicts: {
+      "한 번만 쓸 수 있다" => "proved_within_bounds", "6초가 지난 이용권은 쓸 수 없다" => "proved_within_bounds",
+      "제때 온 이용권은 쓸 수 있다" => "proved"
+    },
+    proved_ok: true, unsaid: ["문제 "]
+  },
+  {
+    name: "Time을 상속한 클래스로 지금을 묻는 앱, 쓴 이용권을 또 쓸 수 있는 버그: 반례로 잡는다",
+    add: HEIR_CLOCK[:add], changes: [HEIR_CLOCK[:tables], USED_TWICE], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 1,
+    verdicts: { "한 번만 쓸 수 있다" => "refuted" },
+    reenact: "voucher_trace.rb", only_here: true, refutes: ["한 번만 쓸 수 있다"]
+  },
+  {
     # 예전에는 알림의 시각이 실제 시계의 것이어서, 올바른 앱에 "반례"를 내거나 세계가 닫히지 않았다.
     name: "Active Support 알림이 준 시각(started)을 색인에 적는 올바른 앱: 알림의 시각도 Proven의 시계에서 나오고, 증명한다",
     add: OFF_THE_CLOCK[:add], changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
@@ -1931,6 +2038,103 @@ TRAPS = [
     proofs: ["canary_servers_proof.rb"], exit: 2,
     verdicts: { "서버를 무작위로 골라도, 잔액은 음수가 되지 않는다" => "unknown" },
     says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    # 예전에는 생성기가 만들어지는 것만 들었고(Random.new), 그것도 세계 안에서만 들었다. 부팅할 때 만들어 둔 생성기가 내는 수는
+    # 듣지 못해서, 백 번에 한 번 타는 코드를 한 번도 못 본 채 "증명됨"이라고 했다.
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 부팅할 때 만들어 둔 생성기(config.x.dice = Random.new)의 rand: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: BOOT_GENERATOR, changes: CANARY_BY_BOOT_GENERATOR, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random#rand — app/services/withdraw.rb", "이 블록 안에서 씨앗을 주어 만든 것이 아닙니다"]
+  },
+  {
+    # Proven이 띄우는 프로세스는 모두 한 번의 부팅에서 갈라져 나온다: 부팅할 때 만든 생성기를 같은 자리에서 물려받고, 같은 수를 뽑는다.
+    # 한 프로세스가 드문 수를 만나 깨졌으면 "새 프로세스에서 다시 실행"해도 똑같이 깨진다. 그것을 재현이라고 하면, 실제 앱에서는 백 번에 한 번만
+    # 일어나는 일을 "이 걸음으로 재현된다"고 말하게 된다. (고치기 전에는 그랬다: 같은 함정이 돌릴 때마다 모름이기도 반례이기도 했다.)
+    name: "같은 앱, 그 생성기의 첫 수가 마침 드문 수일 때(DICE_SEED=48): 다시 실행해 같게 나와도 물려받은 수 덕분일 수 있으므로 반례라고 하지 않고, 본 것과 까닭을 말한다",
+    add: LOADED_GENERATOR, changes: CANARY_BY_BOOT_GENERATOR, truth: ["canary_truth.rb", true], env: { "DICE_SEED" => "48" },
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["처음부터 다시 실행해도 같았습니다. 하지만 그 실행은 앱이 미리 만들어 둔 생성기", "(Random#rand — app/services/withdraw.rb",
+      "반례로 삼지 않습니다", "다시 실행한 과정(같은 일이 일어났지만, 위에 적은 이유로 재현으로 치지 않음)", "1. withdraw(account: Account#1)"],
+    unsaid: ["다시 실행해 재현했습니다"]
+  },
+  {
+    # 알려진 한계를 적어 둔 것이다. 뽑힌 수와 상관없이 깨지는 버그도, 가는 길에 물려받은 생성기에서 수를 뽑으면 Proven은 "그 수 덕분"인지
+    # 가르지 못한다. 틀린 말을 하지 않는 쪽을 고른다: 반례라고 하지 않고, 깨지는 실행을 보았다는 것과 까닭을 말한다.
+    name: "잔액 검사가 없는 출금, 가는 길에 부팅할 때 만들어 둔 생성기에서 수를 뽑는다: 깨지는 실행을 보았다고 말하되 반례라고는 하지 않는다(알려진 한계)",
+    add: BOOT_GENERATOR, changes: UNCHECKED_WITH_A_DRAW, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["처음부터 다시 실행해도 같았습니다. 하지만 그 실행은 앱이 미리 만들어 둔 생성기", "(Random#rand — app/services/withdraw.rb",
+      "어떤 수가 뽑혀도 일어나는 일인지 Proven은 가를 수 없습니다", "1. withdraw(account: Account#1)"],
+    unsaid: ["다시 실행해 재현했습니다"]
+  },
+  {
+    # 뽑힌 수와 상관없이 깨지는 버그는, 가는 길에 앱이 수를 뽑더라도(프로세스마다 다른 수가 뽑히는 문으로) 반례로 낸다.
+    # 한 번 다시 실행해 같았다고 믿지 않고 스무 번 실행해 스무 번 모두 같았다는 것을 반례에 적는다.
+    name: "잔액 검사가 없는 출금, 가는 길에 rand로 수를 뽑는다(쓰지는 않는다): 스무 번 다시 실행해 모두 같았던 것을 반례로 내고, 그렇게 확인했다고 적는다",
+    changes: UNCHECKED_WITH_A_RAND, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 1,
+    verdicts: { "잔액은 음수가 되지 않는다" => "refuted" },
+    says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다",
+      "(이 실행에서 앱은 무작위로 수를 뽑습니다: rand — app/services/withdraw.rb", "새 프로세스에서 20번 실행했고, 20번 모두 같았습니다.)"],
+    reenact: "canary_trace.rb", refutes: "잔액은 음수가 되지 않는다"
+  },
+  {
+    # 뽑힌 수에 달린 버그는 다시 실행하면 그 몫만큼만 다시 나타난다. 한 번 다시 실행해 같았다고 반례로 내면, 적힌 걸음을 따라 한 사람은
+    # 네 번에 세 번은 아무 일도 보지 못한다. (예전에는 실행할 때마다 "모름"과 "✘ 반례 … 재현했습니다"가 갈렸다.)
+    name: "네 번에 한 번 잔액 검사를 빼먹는 앱(rand(4) == 0): 깨지는 실행을 보았다고 말하되, 다시 실행하면 매번 같지는 않으므로 반례라고 하지 않는다",
+    changes: canary.("rand(4) == 0"), truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "뽑힌 수에 따라 일어나기도 하고 안 일어나기도 하는 일", "반례로 삼지 않습니다"],
+    unsaid: ["다시 실행해 재현했습니다"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 sample(random: 부팅할 때 만들어 둔 생성기): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: BOOT_GENERATOR, changes: CANARY_BY_GENERATOR_SAMPLE, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 클래스의 상수에 둔 생성기(DICE = Random.new), 모든 코드를 미리 읽는 앱(CI=1): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_CONSTANT_GENERATOR, env: { "CI" => "1" }, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random#rand — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 부팅할 때 쥐어 둔 메서드(config.x.roll = Kernel.method(:rand)): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: HELD_DRAW, changes: CANARY_BY_HELD_DRAW, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb"]
+  },
+  {
+    # 뽑는 문을 앞에 얹어(prepend) 부팅 전에 걸면 이런 앱은 rand를 부르는 순간 제자리를 돈다. 문은 메서드가 있던 자리에 선다.
+    name: "뽑는 메서드에 별칭을 걸어 제 것을 이어 붙이는 앱(alias_method :rand_without_log, :rand), rand를 쓰는 올바른 출금: 앱은 그대로 돌고, 무작위로 뽑았다고 알린다",
+    add: CHAINED_DRAW, changes: [{ file: "app/services/withdraw.rb", change: ["    account.with_lock do\n", "    rand(100) # a number for the metrics\n    account.with_lock do\n"] }],
+    truth: ["canary_truth.rb", false], proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(rand — config/initializers/luck.rb:5"]
+  },
+  {
+    name: "뽑는 메서드에 별칭을 걸어 제 것을 이어 붙이는 앱, 백 번에 한 번 잔액 검사를 빼먹는다: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: CHAINED_DRAW, changes: canary.("rand(100) < 1"), truth: ["canary_truth.rb", true], proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(rand — config/initializers/luck.rb:5"]
+  },
+  {
+    # Proven은 앱을 한 번 부팅한다. 증명을 실행하는 프로세스는 모두 그때 뽑힌 수를 물려받는다. 예전에는 부팅하는 동안 뽑는 것을
+    # 듣지 않아서, 백 번에 아흔아홉 번 "증명됨"이라고 했다.
+    name: "백 개의 프로세스 가운데 하나가 잔액 검사를 빼먹는 앱(초기화 코드가 config.x.canary = rand(100) < 1): 부팅할 때 뽑았다고 알리고 판정하지 않는다",
+    add: BOOT_DRAW, changes: CANARY_BY_BOOT_DRAW, truth: ["canary_boot_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 부팅하는 동안", "무작위로 수를 뽑았습니다(rand — config/initializers/canary.rb:2)", "값마다 증명을 실행하면"]
   }
 ].freeze
 
@@ -2145,6 +2349,29 @@ SCENARIOS = [
     file: "random_proof.rb", exit: 2,
     why: "무작위 값에 기대는 행동은 모름이라고 한다",
     verdicts: unknown.("잔액은 음수가 되지 않는다")
+  },
+  {
+    file: "rare_draw_proof.rb", exit: 2,
+    why: "천 번에 한 번 다른 쪽을 타는 행동(증명 파일이 직접 rand를 부른다, 파일은 앱 폴더 밖에 있다): 다시 실행해 보는 것으로는 못 찾는다. 뽑는 문에서 듣는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"),
+    says: ["무작위로 수를 뽑았습니다(rand — ", "rare_draw_proof.rb:9)"]
+  },
+  {
+    file: "seeded_generator_proof.rb", exit: 0,
+    why: "걸음 안에서 씨앗을 주어 만든 생성기(Random.new(seed))로 뽑는 것은 무작위가 아니다: 판정한다",
+    verdicts: { "잔액은 1에서 7 사이다" => "proved" }, unsaid: ["무작위로 수를 뽑았습니다"]
+  },
+  {
+    file: "kept_generator_proof.rb", exit: 2,
+    why: "씨앗을 주어 만들었어도 앞선 걸음(이나 클래스)에 두었다가 뽑는 생성기는 무작위와 같다: 몇 번째 수인지가 상태에 없다(실제로는 401번째에 깨진다)",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"),
+    says: ["무작위로 수를 뽑았습니다(Random#rand — ", "kept_generator_proof.rb:9)", "이 블록 안에서 씨앗을 주어 만든 것이 아닙니다"]
+  },
+  {
+    file: "random_domain_proof.rb", exit: 2,
+    why: "증명 파일이 읽히면서 무작위로 뽑은 수(LIMIT = rand(2..3))에 기대는 증명은 판정하지 않는다: 무엇을 확인했는지가 실행마다 다르다",
+    verdicts: unknown.("잔액은 3을 넘지 않는다"),
+    says: ["을 읽는 동안 무작위로 수를 뽑았습니다(rand — ", "random_domain_proof.rb:3)"]
   },
   {
     file: "random_setup_proof.rb", exit: 2,

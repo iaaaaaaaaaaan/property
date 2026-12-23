@@ -41,7 +41,7 @@ module Proven
       boot
       runner = Runner.new(
         paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going, boot: boot_note,
-        boot_clock: @boot_clock.to_a
+        boot_draw: boot_draw_note, boot_clock: @boot_clock.to_a
       )
       results = runner.run
       clear_progress
@@ -124,7 +124,10 @@ module Proven
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
         @boot_clock = []
-        Clock.overhear(nil, [], @boot_clock) { watch_boot { require environment } }
+        # (The doors to chance are watched from here on. The app's root is where the
+        # command was given - see above; Rails cannot be asked for it yet.)
+        Chance.install(File.realpath(Dir.pwd))
+        @boot_draws = Chance.overhear { Clock.overhear(nil, [], @boot_clock) { watch_boot { require environment } } }
         missing = Rails.env.test? && no_database?
         rebuilt = Rails.env.test? && stale_schema?
         ActiveRecord::Migration.maintain_test_schema! if Rails.env.test?
@@ -203,6 +206,21 @@ module Proven
           "이 증명의 세계(빈 데이터베이스에서 setup이 만든 상태)에는 없는 것입니다. 그 값이 상수나 클래스 변수에 남아 있다면 Proven이 " \
           "따라가는 상태 밖에 있고, 실제 앱에서도 데이터가 바뀐 뒤에 옛 값 그대로 남습니다. 부팅할 때가 아니라 쓸 때마다 읽도록 고치면 " \
           "판정할 수 있습니다."
+      end
+
+      # A number the app drew at random while it booted, for the report of every
+      # proof; nil if it drew none. Proven boots the app once: every process that
+      # runs a proof starts from that one draw, where the real app draws anew each
+      # time it starts.
+      def boot_draw_note
+        return nil if @boot_draws.to_a.empty?
+
+        what, place = @boot_draws.first
+        more = @boot_draws.size > 1 ? " (그리고 #{@boot_draws.size - 1}번 더)" : ""
+        "앱이 부팅하는 동안(초기화 코드를 실행하거나 클래스를 읽어 들이면서) 무작위로 수를 뽑았습니다(#{what} — #{place})#{more}. 그 수는 앱이 " \
+          "시작할 때마다 다른데, Proven은 앱을 한 번 부팅하고 거기서 뽑힌 수 하나로만 증명을 실행합니다. 다른 수가 뽑힌 프로세스에서 " \
+          "달라지는 일은 보지 못했으므로, 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 그 값을 설정에서 받게 하고(예: ENV) " \
+          "값마다 증명을 실행하면 판정할 수 있습니다."
       end
 
       # A proof file may begin with `require "test_helper"`, as a test would. That

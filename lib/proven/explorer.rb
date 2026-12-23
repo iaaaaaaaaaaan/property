@@ -24,7 +24,9 @@ module Proven
     # +pause+: nil, or the microseconds that passed before each step of the run
     # that showed it (see pursue).
     # +manner+: nil, or the other way in which the run was lived through (see MANNERS).
-    Finding = Struct.new(:path, :message, :location, :pause, :manner)
+    # (+drew+: for one from a real execution - the first number the app drew at
+    # random in that execution, [what, where]; nil if it drew none.)
+    Finding = Struct.new(:path, :message, :location, :pause, :manner, :drew)
 
     DEFAULT_BUDGET = { states: 20_000, seconds: 300.0 }.freeze
     MINIMUM_RECHECKS = 64
@@ -101,17 +103,22 @@ module Proven
     # +steps+ (or than the longest path the search itself took, if that is longer),
     # and no more than +paths+ of them or +seconds+ in all.
     PURSUIT = { paths: 300, seconds: 60.0, steps: 8 }.freeze
+    # How often in all a run in which the app drew a number at random is made from
+    # scratch before what it showed counts as found (see keeps_through_chance).
+    RUNS_THROUGH_CHANCE = 20
     # The longest pause before a step that a run found with pauses is made with
     # once more (see keeps_paused): a quarter of a second, or what fits.
     LONG_PAUSE = 250_000
     NO_RUNS = Result::ActionStats.new(0, 0, 0, 0, 0, 0).freeze
 
-    # +boot+: what the app did to the database while it booted, in words, if it did anything.
+    # +boot+: what happened before any world began that no proof can be judged
+    # after, in words: the app read the database or drew a number at random while
+    # it booted or while the proof file was read (see Runner).
     # +load_clock+: where classes of the app (or its initializers) read the clock
     # while they were loaded, before any world began.
-    def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false, boot: nil, load_clock: [])
+    def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false, boot: [], load_clock: [])
       @keep_going = keep_going
-      @boot = boot
+      @boot = Array(boot)
       @load_clock = load_clock
       @proof = proof
       @definition = proof.definition
@@ -182,7 +189,7 @@ module Proven
 
     def run
       @started = now
-      problem(:boot, @boot) if @boot
+      @boot.each { |note| problem(:boot, note) }
       problem(:load_clock, loaded_by_another_clock) if @definition.clock && @load_clock.any?
       absorb(in_child("탐색") { explore_world })
       if @closed && @problems.empty? && !@troubled
@@ -302,7 +309,7 @@ module Proven
         return false if @keep_going
 
         if @candidates.any?
-          @stopped ||= "반례가 나와서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
+          @stopped ||= "성질이 깨지는 경우가 나와서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
         elsif @problems.any? || @runtime.troubled?
           @stopped ||= "문제가 생겨서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
         else
@@ -1832,7 +1839,9 @@ module Proven
               "있고, 한번 정해지면 시간이 흘러도 그대로입니다. 어느 쪽인지 Proven이 정할 수 없어서, 이런 세계에서 나온 결과는 증명으로도 반례로도 " \
               "삼지 않습니다. 쓸 때마다 읽도록 블록으로 미루면 확인할 수 있습니다(예: inclusion: { in: ->(record) { 1900..Date.current.year } })."
             when :chance
-              "무작위로 수를 뽑았습니다(#{shown} — #{relative(more[0].to_s)}). 뽑힌 수에 따라 달라지는 일은 뽑을 때마다 다른 경우이고, " \
+              "무작위로 수를 뽑았습니다(#{shown} — #{relative(more[0].to_s)}). " \
+              "#{"그 생성기는 이 블록 안에서 씨앗을 주어 만든 것이 아닙니다(씨앗 없이 만들었거나, 앱이 부팅할 때·클래스가 읽힐 때·앞선 걸음에서 만들어 둔 것입니다): 이번에 무슨 수를 낼 차례인지는 Proven이 따라가는 상태에 없고, 실제 앱에서는 프로세스마다, 그때까지 몇 번 뽑았느냐에 따라 다릅니다. " if shown.start_with?("Random#")}" \
+              "뽑힌 수에 따라 달라지는 일은 뽑을 때마다 다른 경우이고, " \
               "Proven은 그 경우들을 다 실행해 보지 못합니다(같은 걸음을 여러 번 다시 실행해 보지만, 백 번에 한 번 일어나는 쪽은 한 번도 안 나올 수 있습니다). " \
               "그래서 이런 세계는 증명됐다고 하지 않습니다. 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) 모든 경우를 실행합니다."
             when :database_chance
@@ -1880,13 +1889,21 @@ module Proven
         end
       end
 
-      def rerun(finding, ending, expected)
+      # +through_chance+: may a run in which the app drew a number count at all?
+      # (See adopt: for each property, only one such run is put to the test.)
+      def rerun(finding, ending, expected, through_chance: true)
         manner = finding.manner
-        trace, problems, reach = from_scratch(finding, ending, expected) do
+        pace = lambda do
           keep_pace(USUAL_PACE, finding.pause) if finding.pause
           keep_manner(manner) if manner
         end
+        trace, problems, reach = from_scratch(finding, ending, expected, &pace)
         problems.each { |found| problem(found.kind, found.message, found.path) }
+        if trace.reproduced && trace.drew && counted?(ending, expected)
+          if through_chance then keeps_through_chance(trace, finding, ending, expected, &pace)
+          else trace.reproduced = false
+          end
+        end
         if !(ending && trace.reproduced) then nil
         elsif finding.pause
           trace.pauses = keeps_paused(finding, ending, expected, reach - finding.pause * finding.path.size)
@@ -1896,10 +1913,68 @@ module Proven
         else
           trace.manner = manner
           # (A clock that starts late has no room left for the slow pace.)
-          keeps_pace(finding, ending, expected, reach) unless manner&.first == :late
+          keeps_pace(finding, ending, expected, reach, trace) unless manner&.first == :late
         end
-        trace.apart = shows_apart?(finding, ending, expected) if ending && trace.reproduced && manner.nil? && finding.path.any?
+        if ending && trace.reproduced && manner.nil? && finding.path.any?
+          trace.apart = shows_apart?(finding, ending, expected)
+          trace.apart = nil if trace.apart == false && by_chance?(trace) { shows_apart?(finding, ending, expected) }
+        end
         trace
+      end
+
+      # Is the run one whose outcome would be reported as found - a counterexample,
+      # a witness? (And not one that only shows where a problem or an error arose.)
+      def counted?(ending, expected)
+        ending && !(expected && expected[1] == :error) ? true : false
+      end
+
+      # What was found has shown again from scratch - in a run in which the app
+      # drew a number at random. One such run tells little. If what happened hangs
+      # on the number, it happens for a share of the numbers, and that same share
+      # of all second runs shows it again: something that happens for one number
+      # in two would be reported every other time, and whoever takes the steps
+      # written in the report would see it every other time.
+      #
+      # Every process draws numbers of its own (Ruby seeds its generator anew after
+      # a fork; a generator that was handed down is another matter - see
+      # from_scratch). So the run is made again, each time in one more process,
+      # until it has been made RUNS_THROUGH_CHANCE times in all or has come out
+      # otherwise once. Only what showed every time counts. That is no proof that
+      # the number plays no part: a run that shows what it shows for seven numbers
+      # in ten gets through about one time in a thousand (0.7 to the 19th), one
+      # that shows it for nine in ten about one time in seven. It says that whoever
+      # takes the steps will all but always see the same - and the report says how
+      # it was found out.
+      #
+      # The trace is told how it went: [how often it showed, how often it was run].
+      def keeps_through_chance(trace, finding, ending, expected, &pace)
+        same = 1
+        made = 1
+        while made < RUNS_THROUGH_CHANCE
+          made += 1
+          break unless from_scratch(finding, ending, expected, &pace).first.reproduced
+
+          same += 1
+        end
+        trace.runs = [same, made]
+        trace.reproduced = false unless same == made
+      end
+
+      # A run in which the app drew a number, and which showed the same thing every
+      # time, has come out otherwise once when it was made in another way: more
+      # slowly, with a second before each step. Was it the way it was made, or the
+      # number that was drawn that time? It is made twice more in that way (the
+      # block makes it, and says whether it showed). If it shows either time, it was
+      # the number - and the run is one that does not show every time (true).
+      def by_chance?(trace)
+        return false unless trace.runs
+
+        shown = 2.times.count { yield }
+        return false if shown.zero?
+
+        trace.runs = [trace.runs[0] + shown, trace.runs[1] + 3]
+        trace.reproduced = false
+        true
       end
 
       # What was found has shown again from scratch, its steps one right after the
@@ -1953,6 +2028,18 @@ module Proven
             pace&.call
             trace = reproduce(finding, ending, expected, seen)
             note_unseen
+            # A run in which the app drew from a generator this process was handed
+            # shows nothing by coming out the same: the process that found it was
+            # handed the same generator in the same place (see Chance.inherited).
+            # (This is about what would be reported as found - a counterexample, a
+            # witness. A run that only shows where a problem or an error arose is
+            # shown as it went.)
+            if trace.reproduced && counted?(ending, expected) && (luck = Chance.inherited)
+              trace.inherited = luck
+              trace.reproduced = false
+            end
+            drew = @runtime.unseen[:chance]
+            trace.drew = [drew[0].to_s, relative(drew[1].to_s)] if drew
             [trace, @problems.drop(noted), @clock.peak, (@runtime.looked unless seen)]
           end
         end
@@ -1967,16 +2054,19 @@ module Proven
       # other happens or does not happen in the real app depending on how long its
       # steps take: a matter of timing, which is neither a counterexample nor a
       # proof of anything.
-      def keeps_pace(finding, ending, expected, reach)
+      def keeps_pace(finding, ending, expected, reach, trace)
         stride, gap = slow_pace(reach, finding.path.size)
         return unless stride
         return if @problems.any? { |problem| problem.kind == :rhythm }
 
-        same = from_scratch(finding, ending, expected) do
-          keep_pace([stride, 0], gap)
-          keep_manner(finding.manner) if finding.manner
-        end.first.reproduced
-        return if same
+        slowly = lambda do
+          from_scratch(finding, ending, expected) do
+            keep_pace([stride, 0], gap)
+            keep_manner(finding.manner) if finding.manner
+          end.first.reproduced
+        end
+        return if slowly.call
+        return if by_chance?(trace, &slowly)
 
         problem(:rhythm,
           "탐색이 찾은 실행을 빈 데이터베이스에서 처음부터 다시 실행하니, 시계가 한 번 읽을 때마다 1마이크로초씩 흐를 때는 같은 일이 " \
@@ -2066,7 +2156,13 @@ module Proven
       # +passing+ and +phase+): there the executions are lived through in that
       # very manner (see MANNERS), and a violation met counts once it has shown
       # again from scratch in the same manner.
+      #
+      # None of it is done once the search has stopped at a counterexample that
+      # then showed again from scratch: the search itself goes no further after
+      # one, unless it was asked to (--keep-going).
       def pursue
+        return if !@keep_going && hidden_state_suspected? && @candidates.any? { |key, _| @traces[key]&.reproduced }
+
         if hidden_state_suspected? then @pausing = nil
         elsif pace_suspected? then @pausing = SLOW
         elsif (@manner = suspected_manner) then @pausing = nil
@@ -2113,9 +2209,9 @@ module Proven
           throw :enough if @unsettled.empty? || @pursuit.paths >= PURSUIT[:paths] || now - @pursuit_began >= limit
           throw :enough if @problems.any? { |problem| problem.kind == :rhythm }
 
-          found, onward = in_child("실제 실행") { follow(path, @unsettled) }
+          found, onward = real_run(path)
           # The look before the last step loaded code (see follow): once more, without it.
-          found, onward = in_child("실제 실행") { follow(path, @unsettled, onward) } if found == :looked
+          found, onward = real_run(path, onward) if found == :looked
           found.each_value do |finding|
             finding.pause = @pausing
             finding.manner = manner_for(finding.path)
@@ -2126,6 +2222,17 @@ module Proven
           throw :enough if !@keep_going && caught.keys.any? { |property| violation?(property) }
 
           visited[key] = onward
+        end
+      end
+
+      # One real execution, in a process of its own (see follow). What it found is
+      # told whether the app drew a number at random on the way.
+      def real_run(path, seen = nil)
+        in_child("실제 실행") do
+          found, onward = follow(path, @unsettled, seen)
+          drew = @runtime.unseen[:chance]
+          found.each_value { |finding| finding.drew = [drew[0].to_s, relative(drew[1].to_s)] } if drew && found.is_a?(Hash)
+          [found, onward]
         end
       end
 
@@ -2240,16 +2347,42 @@ module Proven
 
       # A finding from a real execution counts once it has been run from scratch
       # again, like any other. Returns true if it then stands.
+      #
+      # For each property, one execution in which the app drew a number is put to
+      # the test of being made again and again (see keeps_through_chance), and no
+      # more. A break that hangs on the number gets through that test now and then
+      # - the more often the longer the execution, which draws at every step - and
+      # would get through it for certain if every execution that showed the break
+      # were given a try. Once such an execution has shown the break and then not
+      # shown it every time (be it the very first time it was made again), only an
+      # execution that draws nothing can still settle the property. What was seen
+      # is told all the same (see fickle_run_text).
       def adopt(key, finding)
         witness = !violation?(key)
         @wavered = false
-        trace = rerun(finding, key.is_a?(Array) ? :failed : :ok, key.is_a?(Array) ? nil : [key, witness ? :true : :false])
+        spent = fickle?(key)
+        trace = rerun(
+          finding, key.is_a?(Array) ? :failed : :ok, key.is_a?(Array) ? nil : [key, witness ? :true : :false],
+          through_chance: !spent
+        )
         (@wavering ||= {})[key] ||= finding if @wavered
+        (@lucky ||= {})[key] ||= [finding, trace.inherited] if trace.inherited
+        drew = trace.drew || finding.drew
+        (@fickle ||= {})[key] = [finding, trace.runs, drew] if drew && !spent && !trace.reproduced && !trace.inherited && !@wavered
         return false unless trace.reproduced
 
         (witness ? @witnesses : @candidates)[key] = finding
         @traces[key] = trace
         @hunted[key] = true
+      end
+
+      # Has a run in which the app drew a number shown this - what the search found
+      # or a real execution - and then not shown it every time?
+      def fickle?(key)
+        return true if @fickle&.key?(key)
+
+        trace = @traces[key]
+        trace && trace.runs && !trace.reproduced ? true : false
       end
 
       # LATE as the fraction of a second it is: "0.6".
@@ -2356,8 +2489,20 @@ module Proven
         trace = @traces[key]
         what = kind == :sometimes ? ["참이 되는 경우", "증거", "참이 되는"] : ["깨지는 경우", "반례", "깨지는"]
         if !trace&.reproduced
-          reasons = [NOT_REPRODUCED]
-          if @pursuit
+          reasons = [
+            if trace&.inherited
+              "탐색 중에 나타났고, 새 프로세스에서 빈 데이터베이스로 처음부터 다시 실행해도 같았습니다. 하지만 #{inherited_text(kind, trace.inherited)}"
+            elsif trace&.runs
+              "탐색 중에 나타났고, 새 프로세스에서 빈 데이터베이스로 처음부터 다시 실행했을 때도 같았습니다. 하지만 #{fickle_text(kind, trace.runs, trace.drew)}"
+            else
+              NOT_REPRODUCED
+            end
+          ]
+          if @lucky&.key?(key)
+            reasons << lucky_text(kind, key, again: trace&.inherited)
+          elsif @fickle&.key?(key)
+            reasons << fickle_run_text(kind, key)
+          elsif @pursuit
             reasons << "그래서 #{pursuit_text}를 각각 새 프로세스에서 빈 데이터베이스로 실행해 봤지만, 이 성질이 #{what[2]} 실행은 찾지 못했습니다."
           end
           verdict(kind, property, :unknown, trace: trace, reasons: reasons, location: location)
@@ -2412,8 +2557,10 @@ module Proven
       def standing(kind, key = nil)
         reasons = @problems.map(&:message)
         failed = @candidates.keys.filter_map { |key| key.last if key.is_a?(Array) }
+        # (A real execution did show it, and is not counted: told further down.)
+        shown = @lucky&.key?(key) || @fickle&.key?(key)
         if @stopped
-          reasons << "#{@stopped}. #{reached(kind)}#{pursued(kind)}"
+          reasons << "#{@stopped}. #{reached(kind)}#{pursued(kind, shown)}"
         elsif failed.any?
           # A failed assertion ends its block on the spot. Whatever the rest of the
           # block would have done, and every state after that, was never seen.
@@ -2427,6 +2574,8 @@ module Proven
               "걸음마다 그 앞에 #{with_commas(@pursuit.pause)}마이크로초를 두고 빈 데이터베이스에서 처음부터 한 실제 실행 하나에서는 #{happened}" \
                 "(걸음: #{wavering.path.map(&:to_s).join(" → ")}). 하지만 걸음 앞에 두는 시간과 시계가 흐르는 빠르기를 바꿔서 처음부터 다시 실행하니 " \
                 "그렇지 않았습니다. 시각의 초 아래 숫자가 어떻게 떨어지느냐에 달린 일이어서, #{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다."
+            elsif shown
+              "걸음마다 그 앞에 #{with_commas(@pursuit.pause)}마이크로초를 두고 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}도 해 봤습니다."
             else
               "걸음마다 그 앞에 #{with_commas(@pursuit.pause)}마이크로초를 두고 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}도 해 봤지만, " \
                 "거기서도 #{kind == :sometimes ? "참이 되지 않았습니다" : "깨지지 않았습니다"}. 시각들이 얼마나 떨어져 있느냐에 따라 달라지는 세계라서, " \
@@ -2441,9 +2590,15 @@ module Proven
             else
               ["시계를 초의 뒷부분(#{late_text(@pursuit.manner[1])}초 지난 때)에서 시작해서", "초 안의 어디쯤에서 실행되느냐에 따라 달라지는 세계라서"]
             end
-          reasons << "#{how} 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}도 해 봤지만, 거기서도 " \
-            "#{kind == :sometimes ? "참이 되지 않았습니다" : "깨지지 않았습니다"}. #{why}, 이것으로 증명됐다고 할 수는 없습니다."
+          reasons <<
+            if shown then "#{how} 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}도 해 봤습니다."
+            else
+              "#{how} 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}도 해 봤지만, 거기서도 " \
+                "#{kind == :sometimes ? "참이 되지 않았습니다" : "깨지지 않았습니다"}. #{why}, 이것으로 증명됐다고 할 수는 없습니다."
+            end
         end
+        reasons << lucky_text(kind, key) if @lucky&.key?(key)
+        reasons << fickle_run_text(kind, key) if @fickle&.key?(key)
         reasons << "탐색을 끝내지 못했습니다." if reasons.empty? && !(@closed && @audited)
         return [:unknown, reasons] unless reasons.empty?
 
@@ -2455,9 +2610,64 @@ module Proven
            "범위 밖 상태에서는 아무것도 확인하지 않았습니다."]]
       end
 
+      # A real execution showed the property broken (or, for "sometimes", true), and
+      # so did the run from scratch after it - through numbers both were handed.
+      # +again+: the reason has just been given in full (for what the search found).
+      def lucky_text(kind, key, again: false)
+        finding, luck = @lucky[key]
+        steps = finding.path.empty? ? "setup 직후의 시작 상태에서" : "걸음: #{finding.path.map(&:to_s).join(" → ")}"
+        seen = "빈 데이터베이스에서 처음부터 한 실제 실행 하나에서#{again ? "도" : "는"} #{kind == :sometimes ? "참이 됐고" : "깨졌고"}(#{steps}), " \
+          "새 프로세스에서 처음부터 다시 실행해도 같았습니다."
+        return "#{seen} 하지만 #{inherited_text(kind, luck)}" unless again
+
+        "#{seen} 그 실행도 미리 만들어 둔 생성기에서 수를 뽑으므로(#{luck[0]} — #{relative(luck[1])}), 같은 까닭으로 " \
+          "#{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다."
+      end
+
+      # A real execution in which the app drew a number showed the property broken
+      # (or, for "sometimes", true) - and the same execution, made again, did not
+      # show it every time: not the first time (+runs+ is nil), or not each time
+      # after that.
+      def fickle_run_text(kind, key)
+        finding, runs, drew = @fickle[key]
+        steps = finding.path.empty? ? "setup 직후의 시작 상태에서" : "걸음: #{finding.path.map(&:to_s).join(" → ")}"
+        if runs
+          return "빈 데이터베이스에서 처음부터 한 실제 실행 하나에서는 #{kind == :sometimes ? "참이 됐고" : "깨졌고"}(#{steps}), " \
+            "새 프로세스에서 다시 실행했을 때도 같았습니다. 하지만 #{fickle_text(kind, runs, drew)}"
+        end
+
+        "빈 데이터베이스에서 처음부터 한 실제 실행 하나에서는 #{kind == :sometimes ? "참이 됐지만" : "깨졌지만"}(#{steps}), 같은 걸음을 새 프로세스에서 " \
+          "처음부터 다시 실행했을 때는 그렇지 않았습니다. 그 실행에서 앱은 무작위로 수를 뽑으므로(#{drew[0]} — #{drew[1]}), 뽑힌 수에 따라 " \
+          "일어나기도 하고 안 일어나기도 하는 일로 보입니다: 적힌 걸음을 그대로 따라 해도 매번 재현되지는 않으므로 " \
+          "#{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다. 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) " \
+          "어느 값에서 그런지까지 판정합니다."
+      end
+
+      # Why a run that showed the same thing a second time is not counted: the app
+      # drew a number in it, and it did not show every time. +runs+: [how often it
+      # showed, how often it was made]; +drew+: the draw, [what, where].
+      def fickle_text(kind, runs, drew)
+        "그 실행에서 앱은 무작위로 수를 뽑고(#{drew[0]} — #{drew[1]}), 뽑히는 수가 저마다 다른 새 프로세스에서 #{runs[1]}번 실행한 가운데 " \
+          "#{runs[0]}번만 같았습니다. 뽑힌 수에 따라 일어나기도 하고 안 일어나기도 하는 일입니다: 적힌 걸음을 그대로 따라 해도 매번 재현되지는 " \
+          "않으므로 #{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다. 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) " \
+          "어느 값에서 그런지까지 판정합니다."
+      end
+
+      # Why a run that showed the same thing twice is not counted. +luck+: the draw
+      # it made, [what, where] (see Chance.inherited).
+      def inherited_text(kind, luck)
+        "그 실행은 앱이 미리 만들어 둔 생성기(부팅할 때, 또는 클래스나 증명 파일이 읽힐 때 만든 것)에서 수를 뽑습니다" \
+          "(#{luck[0]} — #{relative(luck[1])}). Proven이 띄우는 프로세스는 모두 한 번의 부팅에서 갈라져 나와 그 생성기를 똑같은 자리에서 " \
+          "물려받으므로, 다시 실행해도 같은 수가 나옵니다: 그 수가 뽑혀서 일어난 일인지, 어떤 수가 뽑혀도 일어나는 일인지 Proven은 가를 수 없습니다. " \
+          "실제 앱에서는 프로세스마다, 그때까지 몇 번 뽑았느냐에 따라 다른 수가 나오므로 같은 걸음으로 재현된다고 말할 수 없어서, " \
+          "#{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다."
+      end
+
       # What the real executions made after the search stopped add to that.
-      def pursued(kind)
+      # +shown+: one of them did show it, and is not counted (told elsewhere).
+      def pursued(kind, shown = false)
         return "" unless @pursuit && @pursuit.paths.positive? && !@pursuit.pause && !@pursuit.manner
+        return " 그 뒤 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}를 해 봤습니다(탐색을 끝까지 하려면 --keep-going)." if shown
 
         " 그 뒤 빈 데이터베이스에서 처음부터 하는 #{pursuit_text}를 해 봤고, 거기서도 #{kind == :sometimes ? "참이 되지 않았습니다" : "깨지지 않았습니다"}. " \
           "같은 순서라도 실행할 때마다 달라질 수 있는 세계라서, 이것으로 증명됐다고 할 수는 없습니다(탐색을 끝까지 하려면 --keep-going)."

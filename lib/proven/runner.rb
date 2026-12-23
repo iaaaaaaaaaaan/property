@@ -68,10 +68,12 @@ module Proven
     attr_reader :notes
 
     # +boot+: what the app did to the database while it booted, if anything (see CLI).
+    # +boot_draw+: the number it drew at random while it booted, if it drew one.
     # +boot_clock+: where the app read the clock while it booted.
-    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil, boot_clock: [])
+    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil, boot_draw: nil, boot_clock: [])
       @keep_going = keep_going
       @boot = boot
+      @boot_draw = boot_draw
       @boot_clock = boot_clock
       @paths = paths
       @budget = budget
@@ -135,9 +137,12 @@ module Proven
         start_empty(database)
         loads = []
         statements = nil
-        heard = Runner.listen_for_loads(file) { statements = Runner.listen_for_rows { load_file(file, loads) } }
+        heard = nil
+        draws = Chance.overhear { heard = Runner.listen_for_loads(file) { statements = Runner.listen_for_rows { load_file(file, loads) } } }
         heed_loads(file, heard)
-        boot = @boot || loading_note(file, statements)
+        # What happened before any world began, and is the same in every process: no
+        # proof of this file can be judged after it.
+        before = [@boot || loading_note(file, statements), @boot_draw, drawing_note(file, draws)].compact
         proofs = expected.map do |label, declared|
           proof = Proof.all.find { |candidate| candidate.label == label } or raise DefinitionError,
             "#{relative(file)}: 증명 #{label}은(는) 다른 증명 파일과 함께 읽을 때만 정의됩니다. " \
@@ -158,7 +163,7 @@ module Proven
           proof.definition.validate!(proof.label)
           database.settle_schema
           Explorer.new(
-            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: boot,
+            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: before,
             load_clock: @boot_clock + loads
           ).run
         end
@@ -299,9 +304,23 @@ module Proven
           "읽도록 고치면 판정할 수 있습니다(증명 파일이 직접 읽는다면 setup이나 블록 안으로 옮기세요)."
       end
 
+      # A number that was drawn at random while the proof file was read, in words for
+      # the report of each of its proofs; nil if none was. (By the file itself, by
+      # what it requires - a test_helper - or by a class it had loaded.)
+      def drawing_note(file, draws)
+        return nil if draws.empty?
+
+        what, place = draws.first
+        more = draws.size > 1 ? " (그리고 #{draws.size - 1}번 더)" : ""
+        "증명 파일(#{relative(file)})을 읽는 동안 무작위로 수를 뽑았습니다(#{what} — #{place})#{more}. 그 수는 실행할 때마다 다릅니다: 증명이 " \
+          "무엇을 확인하는지, 또는 그 수를 간직한 앱이 무엇을 하는지가 실행마다 달라지므로, 여기서 나온 결과는 증명으로도 반례로도 삼지 " \
+          "않습니다. 값을 직접 적거나(예: amount: [1, 2, 3]) 행동의 인자로 받게 하세요."
+      end
+
       # Returns false if the file had been loaded before (by another proof file, say).
       # (+loads+: where classes of the app read the clock while the file had them loaded.)
       def load_file(file, loads = [])
+        Proven.proof_files[file] = true
         Proof.loading = file
         Proof.clock_lines = []
         Clock.overhear(file, Proof.clock_lines, loads) { require file }

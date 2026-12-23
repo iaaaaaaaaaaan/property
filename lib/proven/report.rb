@@ -239,6 +239,8 @@ module Proven
           lines << "      빈 데이터베이스에서 처음부터, 시계를 초의 뒷부분(#{late(trace.manner[1])}초 지난 때)에서 시작해 다시 실행해 재현했습니다:"
         elsif trace.reproduced
           lines << "      빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다:"
+        elsif trace.inherited || trace.runs
+          lines << "      다시 실행한 과정(같은 일이 일어났지만, 위에 적은 이유로 재현으로 치지 않음):"
         elsif trace.steps.any?
           lines << "      다시 실행한 과정(재현되지 않음):"
         end
@@ -261,6 +263,10 @@ module Proven
           lines << "      이 상태에서 참이 됩니다."
         elsif trace.message
           lines << "      #{broken_at(verdict)}: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
+        end
+        if trace.reproduced && trace.runs
+          lines << "      (이 실행에서 앱은 무작위로 수를 뽑습니다: #{trace.drew[0]} — #{trace.drew[1]}. 뽑히는 수가 저마다 다른 새 프로세스에서 " \
+                   "#{trace.runs[1]}번 실행했고, #{trace.runs[0]}번 모두 같았습니다.)"
         end
         if trace.reproduced && trace.apart == false && !verdict.suspect && verdict.status != :unknown
           lines << "      (걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다: 걸음마다 그 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \
@@ -432,6 +438,9 @@ module Proven
           "pauses" => trace.pauses&.map { |stride, gap| { "stride" => stride, "gap" => gap } },
           "manner" => manner_data(trace.manner),
           "apart" => trace.apart,
+          "inherited_draw" => trace.inherited && { "what" => trace.inherited[0], "where" => trace.inherited[1] },
+          "draw" => trace.drew && { "what" => trace.drew[0], "where" => trace.drew[1] },
+          "runs" => trace.runs && { "same" => trace.runs[0], "made" => trace.runs[1] },
           "message" => trace.message,
           "location" => trace.location,
           "recipe" => trace.recipe,

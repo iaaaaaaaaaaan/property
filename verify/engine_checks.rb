@@ -319,6 +319,41 @@ Dir.mktmpdir("proven-engine") do |directory|
     blame.call(nil, ["또 달랐습니다.", [:step]]) == :passing && blame.call(nil, nil) == :unrepeatable &&
       blame.call(["탐색 때처럼 걸어도 달랐습니다.", [:step]], ["또 달랐습니다.", [:step]]) == :unrepeatable
 
+  # 앱이 무작위로 수를 뽑는 실행은 한 번 다시 실행해 같았다고 재현으로 치지 않는다. 프로세스마다 다른 수가 뽑히니 스무 번 실행해서
+  # 스무 번 모두 같아야 하고, 한 번이라도 다르면 거기서 멈춘다. (다시 실행하는 일 자체는 여기서 흉내 낸다: 차례대로 정해 준 결과를 돌려준다.)
+  spent = nil
+  through_chance = lambda do |shows, drew|
+    explorer = Proven::Explorer.allocate
+    explorer.instance_variable_set(:@problems, [])
+    made = 0
+    explorer.define_singleton_method(:from_scratch) do |_finding, _ending, _expected, &_pace|
+      made += 1
+      [Proven::Verdict::Trace.new([], nil, nil, shows.fetch(made - 1) { shows.last }, nil, nil, nil, nil, (drew if made == 1)), [], 0]
+    end
+    explorer.define_singleton_method(:keeps_pace) { |*| nil }
+    trace = explorer.send(:rerun, Proven::Explorer::Finding.new([], nil, nil), :ok, [1, :false], through_chance: !spent)
+    [trace.reproduced, trace.runs, made]
+  end
+  draw = ["rand", "app/models/roll.rb:3"]
+  spent = false
+  check.call "무작위로 수를 뽑는 실행은 스무 번 실행해 스무 번 모두 같아야 재현으로 친다(한 번이라도 다르면 거기서 멈추고, 재현이 아니다). 뽑지 않는 실행은 한 번이면 된다",
+    through_chance.call([true], draw) == [true, [20, 20], 20] && through_chance.call([true, true, false, true], draw) == [false, [2, 3], 3] &&
+      through_chance.call([true, false], draw) == [false, [1, 2], 2] && through_chance.call([true], nil) == [true, nil, 1] &&
+      through_chance.call([false], draw) == [false, nil, 1] && Proven::Explorer::RUNS_THROUGH_CHANCE == 20
+  spent = true
+  check.call "그 확인은 성질마다 한 번만 준다: 이미 한 번 '매번 같지는 않았던' 성질에서는, 수를 뽑는 실행은 다시 실행해 같아도 재현으로 치지 않고 뽑지 않는 실행만 친다",
+    through_chance.call([true], draw) == [false, nil, 1] && through_chance.call([true], nil) == [true, nil, 1]
+  # 스무 번 모두 같았던 실행이 다른 방식(걸음마다 1초를 두고, 느린 시계로)으로는 달랐을 때: 그 방식으로 두 번 더 실행해서 한 번이라도
+  # 같으면 방식이 아니라 뽑힌 수 탓이다(그리고 그 실행은 매번 같지는 않은 실행이다). 두 번 다 다르면 방식 탓이다.
+  other_way = lambda do |runs, shows|
+    trace = Proven::Verdict::Trace.new([], nil, nil, true, nil, nil, nil, nil, (draw if runs), runs)
+    said = Proven::Explorer.allocate.send(:by_chance?, trace) { shows.shift }
+    [said, trace.reproduced, trace.runs]
+  end
+  check.call "스무 번 모두 같았던 실행이 다른 방식으로 한 번 달랐을 때, 그 방식으로 두 번 더 실행해 한 번이라도 같으면 뽑힌 수 탓으로, 두 번 다 다르면 그 방식 탓으로 본다",
+    other_way.call([20, 20], [false, true]) == [true, false, [21, 23]] && other_way.call([20, 20], [true, true]) == [true, false, [22, 23]] &&
+      other_way.call([20, 20], [false, false]) == [false, true, [20, 20]] && other_way.call(nil, [true, true]) == [false, true, nil]
+
   # 걸음마다 1초를 두는 재확인을 건너뛰어도 되는 세계: 아무 때나 밟을 수 있고, 1초만 보내고, 다른 것은 바꾸지 않는 걸음이 있는 세계.
   node = Proven::Explorer::Node
   transition = Proven::Explorer::Transition
@@ -464,26 +499,294 @@ Dir.mktmpdir("proven-engine") do |directory|
 
     # 세계가 시작되기 전에 쥐어 둔 다른 문들은 원래 메서드다(그 문들은 세계가 시작될 때 걸린다). 하던 대로 동작해야 한다.
     # Proven은 그것으로 한 일을 듣지 못한다: 알려진 한계이고, 여기 적어 둔 대로다.
-    before = {
-      gettime: Process.method(:clock_gettime), mtime: File.method(:mtime), sleep: method(:sleep), rand: Random.method(:rand),
-      system: method(:system)
-    }
+    # (무작위의 문은 다르다. 부팅 전에 한 번 놓고 떼지 않으므로 쥐어 둔 것도 그 문이고, 들린다: 아래 무작위의 검사.)
+    before = { gettime: Process.method(:clock_gettime), mtime: File.method(:mtime), sleep: method(:sleep), system: method(:system) }
     clock = Proven::Clock.new
     clock.set(Time.utc(2030, 1, 1))
     begin
       as_ever = before[:gettime].call(Process::CLOCK_REALTIME) < Time.utc(2029, 1, 1).to_f && before[:mtime].call(__FILE__).year < 2030 &&
-                before[:sleep].call(0).zero? && (0...3).cover?(before[:rand].call(3)) && before[:system].call("true") == true
+                before[:sleep].call(0).zero? && before[:system].call("true") == true
       unheard = clock.wall.nil? && clock.program.nil?
     ensure
       clock.release
     end
-    check.call "세계가 시작되기 전에 쥐어 둔 다른 문들(Process.clock_gettime, File.mtime, sleep, rand, system)은 하던 대로 동작한다(듣지는 못한다)",
+    check.call "세계가 시작되기 전에 쥐어 둔 다른 문들(Process.clock_gettime, File.mtime, sleep, system)은 하던 대로 동작한다(듣지는 못한다)",
       as_ever && unheard
   ensure
     Time.singleton_class.send(:alias_method, :now, :proven_check_untouched)
     %i[proven_check_untouched proven_check_alias proven_check_under].each do |name|
       Time.singleton_class.send(:remove_method, name) if Time.singleton_class.method_defined?(name)
     end
+  end
+
+  # 세계 안에서도 문들은 앱에게 같은 모양으로 답해야 한다: 어느 클래스의 것을 돌려주는지, 누가 부를 수 있는지, 잘못 부르면
+  # 무엇이 나는지. (값은 다르다: 세계의 시각은 2030년이다.) Time을 상속한 앱의 클래스는 제 클래스의 것을 받고 제 initialize를
+  # 거치며, method_missing으로 답하는 객체(config.x에 든 것들)는 sleep·system·rand 같은 이름을 여전히 제 것으로 받는다.
+  shapes = Rails.root.join("tmp", "proven_shapes_#{Process.pid}.rb")
+  File.write(shapes, <<~'RUBY')
+    module ProvenShapes
+      class Stamp < Time; end
+
+      class Custom < Time
+        attr_reader :by
+
+        def initialize(*arguments, by: nil, **options)
+          super(*arguments, **options)
+          @by = by || :nobody
+        end
+      end
+
+      class Day < Date; end
+      class Moment < DateTime; end
+
+      class Ghost
+        def method_missing(name, *) = [:ghost, name]
+        def respond_to_missing?(*) = true
+      end
+
+      def self.raised
+        yield
+        nil
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        error.class
+      end
+
+      def self.all
+        ghost = Ghost.new
+        plain = Object.new
+        {
+          "Time.now" => [Time.now.class, Time.now.zone, Time.now(in: "+09:00").utc_offset, Time.now(in: "UTC").utc?],
+          "Time.new" => [Time.new.class, Time.new.zone, Time.new(in: "+09:00").utc_offset, Time.new(2001, 2, 3).month, Time.new(precision: 3).class],
+          "Date.today" => [Date.today.class, Date.today(Date::GREGORIAN).start, DateTime.now.class, DateTime.now(Date::ENGLAND).start,
+                           DateTime.now.offset == Rational(Time.now.utc_offset, 86_400)],
+          "Stamp" => [Stamp.now.class, Stamp.now.zone, Stamp.now(in: "+09:00").utc_offset, Stamp.new.class, Stamp.new.zone,
+                      Stamp.new(in: "+09:00").utc_offset, Stamp.new(2001).year],
+          "Custom" => [Custom.now.class, Custom.now.by, Custom.new.class, Custom.new.by, Custom.new(by: :me).by,
+                       Custom.new(in: "+09:00").utc_offset, Custom.new(2001, by: :me).year],
+          "Day and Moment" => [Day.today.class, Moment.now.class, raised { Moment.today }, raised { DateTime.today }],
+          "who may call" => %i[sleep system spawn ` rand].map { |name| [plain.respond_to?(name), Kernel.private_method_defined?(name), Kernel.respond_to?(name)] },
+          "initialize" => [Time.private_method_defined?(:initialize), Time.new.respond_to?(:initialize)],
+          "ghost" => %i[sleep system spawn ` rand].map { |name| ghost.public_send(name) },
+          "sleep" => [sleep(0), Kernel.sleep(0), raised { sleep(-1) }, raised { sleep("x") }, raised { sleep(1, 2) }],
+          "programs" => [system("true"), system("exit 3"), $?.exitstatus, system("proven-no-such-program"), `echo hi`,
+                         raised { system("proven-no-such-program", exception: true) }],
+          "wrong calls" => [raised { Time.now(1) }, raised { Time.now(on: 1) }, raised { Time.new(in: "nowhere") }, raised { Time.now(in: "nowhere") },
+                            raised { Date.today(1, 2) }, raised { DateTime.now(1, 2) }],
+          "system clock" => [Process.clock_gettime(Process::CLOCK_MONOTONIC).class, Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond).class,
+                             raised { Process.clock_gettime(:nothing) }],
+          "files" => [File.mtime(__FILE__).class, File.stat(__FILE__).mtime.class, File.open(__FILE__, &:mtime).class,
+                      raised { File.mtime("/proven/no/such/file") }],
+          "chance" => [rand.class, rand(3).class, rand(1..2).class, Random.rand(1.5).class, Random.new(1).rand(10), [1, 2, 3].sample.class,
+                       [1, 2, 3].shuffle(random: Random.new(1)), [].sample, [3, 4].sample(5, random: Random.new(2)), raised { rand(1, 2) },
+                       Random.new(3).seed, Random.new(3).random_number(10), Random.new(3).rand(1.5).class, Random.new(3).rand(2..4),
+                       Random.new.class, Random.new(3) == Random.new(3), raised { Random.new(3).rand(-1) }, Random.new(3).bytes(2).bytesize,
+                       Random.new(3).respond_to?(:rand), Random.new(3).dup.rand(10), Marshal.load(Marshal.dump(Random.new(3))).rand(10)]
+        }
+      end
+    end
+  RUBY
+  # 생성기(Random의 인스턴스)가 내는 수는, 그 생성기가 문을 지켜보는 동안 씨앗을 받아 만들어진 것이 아니면 무작위다.
+  # 앱의 코드가(이 프로세스에서는 Rails.root 아래의 파일이) 뽑을 때만 듣는다. 값은 그대로다.
+  dice = Rails.root.join("tmp", "proven_dice_#{Process.pid}.rb")
+  File.write(dice, <<~'RUBY')
+    module ProvenDice
+      EARLY = Random.new(5) # made before anybody watches
+      def self.early = EARLY.rand(1000)
+      def self.early_number = EARLY.random_number(1000)
+      def self.early_seed = EARLY.seed
+      def self.early_sample = (1..1000).to_a.sample(random: EARLY)
+      def self.early_shuffle = (1..10).to_a.shuffle(random: EARLY)
+      def self.seeded = Random.new(5).rand(1000)
+      def self.seeded_sample = (1..1000).to_a.sample(random: Random.new(5))
+      def self.seeded_seed = Random.new(5).seed
+      def self.unseeded = Random.new.rand(1000).class
+      def self.kept = (@kept ||= Random.new(5)).rand(1000)
+
+      # A Random of the app's own: what its new takes is no seed.
+      class Sided < Random
+        def initialize(sides)
+          super()
+          @sides = sides
+        end
+
+        def roll = rand(@sides)
+      end
+
+      class Loaded < Random
+        def initialize(sides, seed)
+          super(seed)
+          @sides = sides
+        end
+
+        def roll = rand(@sides)
+      end
+      def self.sided = Sided.new(6).roll.class
+      def self.loaded = Loaded.new(6, 5).roll
+      def self.chained = [rand(1), Random.new_seed.class, [7].sample, [7].sample(random: Random.new(3)), [8, 9].shuffle.size]
+      def self.held(method) = method.call(1)
+      def self.keep = (@pair = [Random.new(7), Random.new])
+      def self.pair = @pair
+      def self.draw(generator) = generator.rand(1000)
+      def self.pick(generator) = [1, 2, 3].sample(random: generator)
+    end
+  RUBY
+  begin
+    load dice.to_s
+    twin = Random.new(5)
+    expected = { early: twin.rand(1000), early_number: twin.random_number(1000), early_seed: 5, early_sample: (1..1000).to_a.sample(random: twin),
+                 early_shuffle: (1..10).to_a.shuffle(random: twin), seeded: Random.new(5).rand(1000),
+                 seeded_sample: (1..1000).to_a.sample(random: Random.new(5)), seeded_seed: 5, unseeded: Integer,
+                 sided: Integer, loaded: Random.new(5).rand(6) }
+    Proven::Chance.install
+    heard = Hash.new { |hash, door| hash[door] = [] }
+    answers = {}
+    begin
+      expected.each_key do |door|
+        Proven::Chance.listener = ->(what, place) { heard[door] << what if place.start_with?("#{dice}:") }
+        answers[door] = ProvenDice.public_send(door)
+      end
+      # 같은 블록 안에서는 씨앗을 준 생성기다. 다음 블록이 시작되면(Chance.forget) 몇 번째 수인지 모르는 생성기다.
+      Proven::Chance.listener = ->(what, place) { heard[:kept] << what if place.start_with?("#{dice}:") }
+      kept = [ProvenDice.kept, ProvenDice.kept]
+      Proven::Chance.forget
+      kept << ProvenDice.kept
+      twin = Random.new(5)
+      kept_as_ever = kept == [twin.rand(1000), twin.rand(1000), twin.rand(1000)]
+      Proven::Chance.listener = ->(what, _place) { heard[:outside] << what }
+      outside = [ProvenDice::EARLY.rand(10), Random.new.rand(10)].size
+    ensure
+      Proven::Chance.listener = nil
+    end
+    check.call "씨앗을 모르는 생성기(문을 지켜보기 전에 만든 것, 씨앗 없이 만든 것)가 내는 수는 무작위로 듣고, 씨앗을 주어 만든 생성기의 수는 듣지 않는다",
+      heard.slice(:early, :early_number, :early_seed, :early_sample, :early_shuffle, :unseeded, :sided) == {
+        early: ["Random#rand"], early_number: ["Random#random_number"], early_seed: ["Random#seed"], early_sample: ["sample"],
+        early_shuffle: ["shuffle"], unseeded: ["Random.new", "Random#rand"], sided: ["Random.new", "Random#rand"]
+      } && %i[seeded seeded_sample seeded_seed loaded].none? { |door| heard.key?(door) }
+    check.call "들어도 뽑히는 수는 그대로다(같은 씨앗의 생성기가 내는 차례 그대로)", answers == expected
+    check.call "씨앗을 주어 만든 생성기도 그 블록이 끝난 뒤에 뽑으면 무작위로 듣는다(몇 번째 수인지가 상태에 없다)",
+      heard[:kept] == ["Random#rand"] && kept_as_ever
+    check.call "앱 밖의 코드가 생성기로 뽑은 수는 적지 않는다", outside == 2 && heard[:outside].empty?
+    # 물려받은 생성기 - 이 프로세스가 갈라져 나오기 전에 만들어진 것 - 에서 앱이 뽑았는지를 안다. Proven의 프로세스들은 그런 생성기를 모두 같은
+    # 자리에서 물려받으므로, 거기서 뽑은 실행은 다시 실행해 같게 나와도 재현으로 치지 않는다.
+    forked = lambda do |&work|
+      reader, writer = IO.pipe
+      child = fork do
+        reader.close
+        writer.write(Marshal.dump(work.call))
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      answer = Marshal.load(reader.read)
+      reader.close
+      Process.wait(child)
+      answer
+    end
+    Proven::Chance.listener = ->(_what, _place) {}
+    begin
+      ProvenDice.keep
+      by_maker = forked.call do
+        ProvenDice.keep
+        Proven::Chance.forget
+        ProvenDice.pair.each { |generator| ProvenDice.draw(generator) }
+        # (EARLY was made before the doors were put up: nobody knows who made it.)
+        [Proven::Chance.inherited, (ProvenDice.early; Proven::Chance.inherited)]
+      end
+      by_heir = forked.call do
+        seen = [Proven::Chance.inherited]
+        own = [Random.new(7), Random.new]
+        Proven::Chance.forget
+        own.each { |generator| ProvenDice.draw(generator) }
+        seen << Proven::Chance.inherited # made by this very process: not handed down
+        ProvenDice.pair.first.rand(10)
+        seen << Proven::Chance.inherited # drawn by code that is not the app's: not on record
+        ProvenDice.draw(ProvenDice.pair.first)
+        seen << Proven::Chance.inherited
+        ProvenDice.pick(ProvenDice.pair.last)
+        seen << Proven::Chance.inherited # the first one stays
+        # (further down, too)
+        seen << forked.call { [Proven::Chance.inherited, (ProvenDice.draw(own.last); Proven::Chance.inherited)] }
+      end
+      by_list = forked.call { [ProvenDice.pick(ProvenDice.pair.last), Proven::Chance.inherited].last }
+    ensure
+      Proven::Chance.listener = nil
+    end
+    drew = ->(found, what) { found.is_a?(Array) && found.first == what && found.last.start_with?("#{dice}:") }
+    check.call "물려받은 생성기(이 프로세스가 갈라져 나오기 전에 만들어진 것)에서 앱이 뽑은 것을 안다: 만든 프로세스에서는 아니고, 갈라져 나온 프로세스에서는 그렇다",
+      by_maker[0].nil? && drew.call(by_maker[1], "Random#rand") && by_heir[0..2] == [nil, nil, nil] && drew.call(by_heir[3], "Random#rand") &&
+      by_heir[4] == by_heir[3] && by_heir[5][0].nil? && drew.call(by_heir[5][1], "Random#rand") && drew.call(by_list, "sample")
+    # 문은 Ruby의 메서드가 있던 자리에 선다(앞에 얹는 prepend가 아니다). 그 뒤에 다른 코드가 그 메서드에 별칭을 걸어 제 것을 이어 붙이거나
+    # (alias_method 체인), 앞에 제 모듈을 얹거나, 메서드를 쥐어 가도 호출은 끝까지 가고, 뽑은 것은 들린다.
+    # (되돌릴 수 없는 일이라 따로 띄운 프로세스에서 해 본다.)
+    reader, writer = IO.pipe
+    child = fork do
+      reader.close
+      # (gem이 하듯이: 앱의 것이 아닌 파일에서, 관습대로 지은 이름으로.)
+      gem = "/gems/logged-draws-1.0/lib/logged_draws.rb"
+      Random.singleton_class.class_eval(<<~CHAIN, gem, 1)
+        alias_method :new_seed_without_log, :new_seed
+        def new_seed = new_seed_without_log
+      CHAIN
+      Kernel.module_eval(<<~CHAIN, gem, 10)
+        alias_method :rand_without_log, :rand
+        def rand(*arguments) = rand_without_log(*arguments)
+        private :rand, :rand_without_log
+      CHAIN
+      Array.class_eval(<<~CHAIN, gem, 20)
+        def shuffle_with_log(*arguments, **options) = shuffle_without_log(*arguments, **options)
+        alias_method :shuffle_without_log, :shuffle
+        alias_method :shuffle, :shuffle_with_log
+      CHAIN
+      Array.prepend(Module.new { module_eval("def sample(*, **) = super", gem, 30) })
+      held = Random.method(:rand)
+      after = []
+      Proven::Chance.listener = ->(what, place) { after << what if place.start_with?("#{dice}:") }
+      answers = ProvenDice.chained << ProvenDice.held(held)
+      writer.write(Marshal.dump([answers, after]))
+      writer.close
+      exit!(0)
+    end
+    writer.close
+    answers, after = Marshal.load(reader.read)
+    reader.close
+    Process.wait(child)
+    check.call "뽑는 문 뒤에 다른 코드가 별칭을 걸어 이어 붙이거나, 앞에 얹거나, 메서드를 쥐어 가도 호출은 끝까지 가고 뽑은 것은 들린다",
+      answers == [0, Integer, 7, 7, 2, 0] && after == ["rand", "Random.new_seed", "sample", "shuffle", "Random.rand"] && Random.new_seed.is_a?(Integer)
+    # 문이 선 자리의 주인, 누가 부를 수 있는가, 조상은 그대로다.
+    check.call "뽑는 문은 메서드의 주인도, 조상도, 누가 부를 수 있는가도 바꾸지 않는다",
+      Kernel.instance_method(:rand).owner == Kernel && Kernel.private_method_defined?(:rand) && Array.instance_method(:sample).owner == Array &&
+      Random::Base.private_method_defined?(:initialize) && [Kernel, Array, Random, Random::Base].none? { |owner| owner.ancestors.any? { |one| one.name.to_s.start_with?("Proven") } } &&
+      [Kernel, Random, SecureRandom].none? { |owner| owner.singleton_class.ancestors.any? { |one| one.name.to_s.start_with?("Proven") } } &&
+      Random.method(:new_seed).arity.zero? && Random.new(1).method(:seed).arity.zero?
+  ensure
+    File.delete(dice) if File.exist?(dice)
+  end
+
+  begin
+    load shapes.to_s
+    plain = ProvenShapes.all
+    Proven::Chance.install
+    clock = Proven::Clock.new
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      world = ProvenShapes.all
+      own = [ProvenShapes::Stamp.now, ProvenShapes::Stamp.new, ProvenShapes::Custom.now, ProvenShapes::Custom.new, ProvenShapes::Custom.new(by: :me),
+             ProvenShapes::Custom.new(in: "+09:00"), Time.new(precision: 3), ProvenShapes::Day.today, ProvenShapes::Moment.now]
+      undisturbed = clock.disturbed.nil?
+    ensure
+      clock.release
+    end
+    after = ProvenShapes.all
+    differing = plain.keys.reject { |name| plain[name] == world[name] && plain[name] == after[name] }
+    check.call "세계 안에서도 시계·프로그램·무작위의 문은 앱에게 같은 모양으로 답한다(돌려주는 클래스, 부를 수 있는 이, 잘못 불렀을 때의 예외)#{" - 다른 것: #{differing.join(", ")}" if differing.any?}",
+      differing.empty?
+    check.call "Time·Date·DateTime을 상속한 앱의 클래스가 받는 지금 시각도 Proven의 시계의 것이다(제 initialize를 거쳐 만든 것도), 읽은 차례대로",
+      own.all? { |time| time.year == 2030 } && own.first(6).each_cons(2).all? { |earlier, later| earlier < later } && undisturbed
+    check.call "시계를 거두면 Time#initialize도 원래대로다",
+      Time.instance_method(:initialize).source_location&.first.to_s.start_with?("<internal:") &&
+      Time.private_instance_methods(false).grep(/proven/).empty? && ProvenShapes::Custom.new.year < 2030
+  ensure
+    File.delete(shapes) if File.exist?(shapes)
   end
 
   unsupported = lambda do |name, statements|

@@ -337,6 +337,7 @@ module Proven
         frame ||= frames.find { |candidate| candidate.absolute_path && !candidate.absolute_path.start_with?(LIBRARY) }
         subclass.instance_variable_set(:@source_file, loading || frame&.absolute_path)
         subclass.instance_variable_set(:@source_line, frame&.lineno)
+        Proven.proof_files[subclass.source_file] = true if subclass.source_file
         # Proofs built in a loop are born on the same line. They are told apart by
         # the order in which they were made, which is the same every time the file is read.
         places = (Proof.instance_variable_get(:@places) || Proof.instance_variable_set(:@places, Hash.new(0)))

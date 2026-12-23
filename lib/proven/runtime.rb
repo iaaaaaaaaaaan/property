@@ -1190,6 +1190,7 @@ module Proven
       #
       # Only while the block itself runs can the watchdog (see Explorer) interrupt.
       def unit(doing, read_only: false, &block)
+        Chance.forget
         @arrived = nil
         @noted = []
         @busy_with = doing

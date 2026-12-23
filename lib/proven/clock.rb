@@ -82,8 +82,8 @@ module Proven
           if hearing then note.call
           # (Only what the clock of a world answers itself is asked of it: anything
           # else it hands down, and would come back here.)
-          elsif Clock.keeping && arguments.empty? && (options.empty? || (owner == Time && options.keys == [:in]))
-            next public_send(name, **options)
+          elsif Clock.keeping && (owner == Time ? arguments.empty? && (options.empty? || options.keys == [:in]) : options.empty? && arguments.size <= 1)
+            next public_send(name, *arguments, **options)
           end
           send(original, *arguments, **options)
         end
@@ -93,7 +93,7 @@ module Proven
       Time.define_singleton_method(:new) do |*arguments, **options|
         if arguments.empty? && (options.empty? || options.keys == [:in])
           if hearing then note.call
-          elsif Clock.keeping then next Time.now(**options)
+          elsif Clock.keeping then next public_send(:new, **options)
           end
         end
         super(*arguments, **options)
@@ -322,12 +322,15 @@ module Proven
       return if @stale || @origin.nil? || @base - @waited == @origin
 
       frame = caller_locations(2, 80).find { |candidate| ours?(candidate.absolute_path || candidate.path) }
-      @stale = "#{(frame.absolute_path || frame.path).delete_prefix(@root)}:#{frame.lineno}" if frame
+      @stale = "#{(frame.absolute_path || frame.path).delete_prefix(@root.to_s)}:#{frame.lineno}" if frame
     end
 
     # Is the file at +path+ part of the app (and not of a gem it has vendored)?
+    # A proof file is, wherever it lies.
     def ours?(path)
-      @root && path && path.start_with?(@root) && !path.start_with?("#{@root}vendor/")
+      return false unless path
+
+      (@root && path.start_with?(@root) && !path.start_with?("#{@root}vendor/")) || Proven.proof_file?(path)
     end
 
     # Reads the clock. +zone+ is what Time.now(in: ...) takes.
@@ -383,7 +386,7 @@ module Proven
       @listened.each do |owner, name, original|
         owner.send(:alias_method, name, original)
         owner.send(:remove_method, original)
-        owner.send(:private, name) if owner == Kernel
+        owner.send(:private, name) if owner == Kernel || name == :initialize
       end
       @watching&.disable
       Time.singleton_class.send(:remove_method, :new)
@@ -492,19 +495,36 @@ module Proven
         @root = defined?(Rails.root) && Rails.root ? "#{Rails.root}/" : nil
         replace(Time, :now) do |**options|
           # (anything but in: is for the real method to refuse, as it always does)
-          if !(options.empty? || options.keys == [:in]) then __proven_real_now(**options)
-          elsif clock.bystander?(caller_locations(1, 1).first) then clock.glance(options[:in])
-          else clock.tick(options[:in])
-          end
+          next __proven_real_now(**options) unless options.empty? || options.keys == [:in]
+
+          time = clock.bystander?(caller_locations(1, 1).first) ? clock.glance(options[:in]) : clock.tick(options[:in])
+          # A class of the app's own that is a Time (class Stamp < Time) is given one
+          # of its own, as Ruby gives it: the same moment, in the same zone.
+          equal?(::Time) ? time : at(time)
         end
-        replace(Date, :today) { jd(clock.today.jd) }
-        replace(DateTime, :now) do
+        # (Both take the day the calendar was reformed, as ever: Date.today(Date::GREGORIAN).)
+        replace(Date, :today) { |start = Date::ITALY| jd(clock.today.jd, start) }
+        replace(DateTime, :now) do |start = Date::ITALY|
           time = clock.tick
-          jd(time.to_date.jd, time.hour, time.min, time.sec + time.subsec, Rational(time.utc_offset, 86_400))
+          jd(time.to_date.jd, time.hour, time.min, time.sec + time.subsec, Rational(time.utc_offset, 86_400), start)
         end
         Time.define_singleton_method(:new) do |*arguments, **options|
-          arguments.empty? && (options.empty? || options.keys == [:in]) ? clock.tick(options[:in]) : super(*arguments, **options)
+          equal?(::Time) && arguments.empty? && (options.empty? || options.keys == [:in]) ? clock.tick(options[:in]) : super(*arguments, **options)
         end
+        # Whatever else makes a Time without saying which - a class of the app's own
+        # (class Stamp < Time; Stamp.new), on the way through an initialize of its own
+        # or not - ends in Time's initialize, which fills the object straight from the
+        # operating system's clock. It is filled with this clock's time instead, the
+        # way Time.at would fill it: the moment, then the zone.
+        listen(Time, :initialize) do |*arguments, **options|
+          # (what is said besides - a time, or something to refuse - is as ever)
+          next __proven_real_initialize(*arguments, **options) unless arguments.empty? && (options.keys - %i[in precision]).empty?
+
+          moment = clock.tick.getutc
+          __proven_real_initialize(moment.year, moment.month, moment.day, moment.hour, moment.min, moment.sec + moment.subsec, in: "UTC")
+          options[:in] ? localtime(options[:in]) : localtime
+        end
+        Time.send(:private, :initialize, :__proven_real_initialize)
         # The operating system's clock answers as ever. That it was asked is noted.
         replace(Process, :clock_gettime) do |*arguments|
           if WALL.include?(arguments.first) then clock.asked_the_system(caller_locations(1, 1).first)

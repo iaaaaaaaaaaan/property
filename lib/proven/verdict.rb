@@ -32,8 +32,18 @@ module Proven
     # +manner+: nil, or the other way in which the run was made and shows what it
     # shows (see Result::Pursuit). +apart+: for a run made in the usual way - did
     # it show the same with a second before each of its steps? (nil: not tried.)
-    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart) do
-      # The bare steps, as data that `proven --replay` can run again.
+    # +inherited+: nil, or - for a run that did show the same thing again, and is
+    # not counted as reproduced all the same - the draw it made from a generator
+    # that every process of Proven's is handed in the same place: [what, where]
+    # (see Chance.inherited).
+    # +drew+: nil, or the first number the app drew at random in the run: [what,
+    # where]. +runs+: for such a run that showed the same thing again - how often
+    # it showed it and how often it was made from scratch in all, each time in a
+    # process that draws numbers of its own: [8, 8]. It counts as reproduced only
+    # if it showed every time (see Explorer#keeps_through_chance).
+    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart, :inherited, :drew, :runs) do
+      # The bare steps, as data (see --json): what a script needs to take them
+      # again in the app, without Proven.
       def recipe
         steps.map { |shown| shown.step.recipe }
       end
