@@ -37,10 +37,10 @@ module Proven
     # that every process of Proven's is handed in the same place: [what, where]
     # (see Chance.inherited).
     # +drew+: nil, or the first number the app drew at random in the run: [what,
-    # where]. +runs+: for such a run that showed the same thing again - how often
-    # it showed it and how often it was made from scratch in all, each time in a
-    # process that draws numbers of its own: [8, 8]. It counts as reproduced only
-    # if it showed every time (see Explorer#keeps_through_chance).
+    # where]. +runs+: for a run that showed the same thing again and would be
+    # reported as found - how often it showed it and how often it was made from
+    # scratch in all, each time in a process of its own: [20, 20]. It counts as
+    # reproduced only if it showed every time (see Explorer#keeps_showing).
     Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart, :inherited, :drew, :runs) do
       # The bare steps, as data (see --json): what a script needs to take them
       # again in the app, without Proven.

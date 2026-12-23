@@ -265,8 +265,8 @@ module Proven
           lines << "      #{broken_at(verdict)}: #{trace.message.to_s.strip.gsub("\n", "\n        ")}#{trace.location ? "  (#{trace.location})" : ""}"
         end
         if trace.reproduced && trace.runs
-          lines << "      (이 실행에서 앱은 무작위로 수를 뽑습니다: #{trace.drew[0]} — #{trace.drew[1]}. 뽑히는 수가 저마다 다른 새 프로세스에서 " \
-                   "#{trace.runs[1]}번 실행했고, #{trace.runs[0]}번 모두 같았습니다.)"
+          drew = trace.drew ? " 이 실행에서 앱은 무작위로 수를 뽑습니다: #{trace.drew[0]} — #{trace.drew[1]}." : ""
+          lines << "      (새 프로세스에서 처음부터 #{trace.runs[1]}번 실행했고, #{trace.runs[0]}번 모두 같았습니다.#{drew})"
         end
         if trace.reproduced && trace.apart == false && !verdict.suspect && verdict.status != :unknown
           lines << "      (걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다: 걸음마다 그 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \

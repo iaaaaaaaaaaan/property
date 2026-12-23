@@ -1063,6 +1063,15 @@ UNCHECKED_WITH_A_RAND = [{
     %(      rand(100) # one request in a hundred is sampled for the metrics\n)
   ]
 }].freeze
+# 같은 두 가지를, 수를 데이터베이스가 뽑게 해서: Ruby의 뽑는 문에서는 들리지 않는 무작위다.
+UNCHECKED_WITH_A_DATABASE_DRAW = [{
+  file: "app/services/withdraw.rb",
+  change: [
+    %(      raise Rejected, "insufficient funds" if account.balance < amount\n),
+    %(      ActiveRecord::Base.connection.select_value("SELECT random()") # one request in a hundred is sampled for the metrics\n)
+  ]
+}].freeze
+CANARY_BY_DATABASE_DRAW = canary.(%(ActiveRecord::Base.connection.select_value("SELECT abs(random()) % 4").zero?))
 CANARY_BY_GENERATOR_SAMPLE =
   canary.("SLOTS.sample(random: Rails.application.config.x.dice) == :canary", "SLOTS = (Array.new(99, :stable) + [:canary]).freeze")
 # 새 릴리스를 태울지를 앱이 시작할 때 한 번 뽑는다: 백 개의 프로세스 가운데 하나가 잔액 검사를 빼먹는다.
@@ -2073,13 +2082,13 @@ TRAPS = [
   },
   {
     # 뽑힌 수와 상관없이 깨지는 버그는, 가는 길에 앱이 수를 뽑더라도(프로세스마다 다른 수가 뽑히는 문으로) 반례로 낸다.
-    # 한 번 다시 실행해 같았다고 믿지 않고 스무 번 실행해 스무 번 모두 같았다는 것을 반례에 적는다.
+    # 한 번 다시 실행해 같았다고 믿지 않는다: 스무 번 실행해 스무 번 모두 같았다는 것과, 그 길에서 앱이 수를 뽑는다는 것을 반례에 적는다.
     name: "잔액 검사가 없는 출금, 가는 길에 rand로 수를 뽑는다(쓰지는 않는다): 스무 번 다시 실행해 모두 같았던 것을 반례로 내고, 그렇게 확인했다고 적는다",
     changes: UNCHECKED_WITH_A_RAND, truth: ["canary_truth.rb", true],
     proofs: ["canary_proof.rb"], exit: 1,
     verdicts: { "잔액은 음수가 되지 않는다" => "refuted" },
     says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다",
-      "(이 실행에서 앱은 무작위로 수를 뽑습니다: rand — app/services/withdraw.rb", "새 프로세스에서 20번 실행했고, 20번 모두 같았습니다.)"],
+      "(새 프로세스에서 처음부터 20번 실행했고, 20번 모두 같았습니다. 이 실행에서 앱은 무작위로 수를 뽑습니다: rand — app/services/withdraw.rb"],
     reenact: "canary_trace.rb", refutes: "잔액은 음수가 되지 않는다"
   },
   {
@@ -2090,6 +2099,25 @@ TRAPS = [
     proofs: ["canary_proof.rb"], exit: 2,
     verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
     says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "뽑힌 수에 따라 일어나기도 하고 안 일어나기도 하는 일", "반례로 삼지 않습니다"],
+    unsaid: ["다시 실행해 재현했습니다"]
+  },
+  {
+    # Ruby의 문에서 들리지 않는 무작위(SQL의 random())에서도 같아야 한다. 스무 번 확인은 무엇을 들었는지와 상관없이 한다.
+    name: "잔액 검사가 없는 출금, 가는 길에 데이터베이스에게 무작위 값을 요청한다(쓰지는 않는다): 스무 번 다시 실행해 모두 같았던 것을 반례로 낸다",
+    changes: UNCHECKED_WITH_A_DATABASE_DRAW, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 1,
+    verdicts: { "잔액은 음수가 되지 않는다" => "refuted" },
+    says: ["앱이 데이터베이스에게 무작위 값을 요청했습니다", "빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다",
+      "(새 프로세스에서 처음부터 20번 실행했고, 20번 모두 같았습니다.)"],
+    reenact: "canary_trace.rb", refutes: "잔액은 음수가 되지 않는다"
+  },
+  {
+    # 예전에는 탐색이 그 한 번을 만나고 한 번 다시 실행해 또 만나면 "✘ 반례"였다. 재현에 실패하면 실제 실행 찾기가 깨지는 실행마다 다시 시도했다.
+    name: "네 번에 한 번 잔액 검사를 빼먹는 앱, 수를 데이터베이스가 뽑는다(SELECT abs(random()) % 4): 깨지는 실행을 보았다고 말하되 반례라고 하지 않는다",
+    changes: CANARY_BY_DATABASE_DRAW, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 데이터베이스에게 무작위 값을 요청했습니다", "일어나기도 하고 안 일어나기도 하는 일", "반례로 삼지 않습니다"],
     unsaid: ["다시 실행해 재현했습니다"]
   },
   {

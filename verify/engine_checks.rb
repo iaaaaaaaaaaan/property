@@ -319,38 +319,50 @@ Dir.mktmpdir("proven-engine") do |directory|
     blame.call(nil, ["또 달랐습니다.", [:step]]) == :passing && blame.call(nil, nil) == :unrepeatable &&
       blame.call(["탐색 때처럼 걸어도 달랐습니다.", [:step]], ["또 달랐습니다.", [:step]]) == :unrepeatable
 
-  # 앱이 무작위로 수를 뽑는 실행은 한 번 다시 실행해 같았다고 재현으로 치지 않는다. 프로세스마다 다른 수가 뽑히니 스무 번 실행해서
-  # 스무 번 모두 같아야 하고, 한 번이라도 다르면 거기서 멈춘다. (다시 실행하는 일 자체는 여기서 흉내 낸다: 차례대로 정해 준 결과를 돌려준다.)
-  spent = nil
-  through_chance = lambda do |shows, drew|
+  # 찾은 것(반례, 증거)은 한 번 다시 실행해 같았다고 재현으로 치지 않는다. 실행마다 달라지는 것(뽑힌 수, 만든 토큰)에 달린 일은 그 몫만큼
+  # 다시 나타나기 때문이다. 새 프로세스에서 스무 번 실행해서 스무 번 모두 같아야 하고, 한 번이라도 다르면 거기서 멈춘다.
+  # (다시 실행하는 일 자체는 여기서 흉내 낸다: 차례대로 정해 준 결과를 돌려준다.)
+  confirming = lambda do |shows, ending = :ok, expected = [1, :false]|
     explorer = Proven::Explorer.allocate
     explorer.instance_variable_set(:@problems, [])
     made = 0
     explorer.define_singleton_method(:from_scratch) do |_finding, _ending, _expected, &_pace|
       made += 1
-      [Proven::Verdict::Trace.new([], nil, nil, shows.fetch(made - 1) { shows.last }, nil, nil, nil, nil, (drew if made == 1)), [], 0]
+      [Proven::Verdict::Trace.new([], nil, nil, shows.fetch(made - 1) { shows.last }), [], 0]
     end
     explorer.define_singleton_method(:keeps_pace) { |*| nil }
-    trace = explorer.send(:rerun, Proven::Explorer::Finding.new([], nil, nil), :ok, [1, :false], through_chance: !spent)
+    trace = explorer.send(:rerun, Proven::Explorer::Finding.new([], nil, nil), ending, expected)
     [trace.reproduced, trace.runs, made]
   end
   draw = ["rand", "app/models/roll.rb:3"]
-  spent = false
-  check.call "무작위로 수를 뽑는 실행은 스무 번 실행해 스무 번 모두 같아야 재현으로 친다(한 번이라도 다르면 거기서 멈추고, 재현이 아니다). 뽑지 않는 실행은 한 번이면 된다",
-    through_chance.call([true], draw) == [true, [20, 20], 20] && through_chance.call([true, true, false, true], draw) == [false, [2, 3], 3] &&
-      through_chance.call([true, false], draw) == [false, [1, 2], 2] && through_chance.call([true], nil) == [true, nil, 1] &&
-      through_chance.call([false], draw) == [false, nil, 1] && Proven::Explorer::RUNS_THROUGH_CHANCE == 20
-  spent = true
-  check.call "그 확인은 성질마다 한 번만 준다: 이미 한 번 '매번 같지는 않았던' 성질에서는, 수를 뽑는 실행은 다시 실행해 같아도 재현으로 치지 않고 뽑지 않는 실행만 친다",
-    through_chance.call([true], draw) == [false, nil, 1] && through_chance.call([true], nil) == [true, nil, 1]
+  check.call "찾은 것은 새 프로세스에서 스무 번 실행해 스무 번 모두 같아야 재현으로 친다(한 번이라도 다르면 거기서 멈추고, 재현이 아니다). 문제나 오류가 난 자리를 보이려는 실행은 한 번이면 된다",
+    confirming.call([true]) == [true, [20, 20], 20] && confirming.call([true, true, false, true]) == [false, [2, 3], 3] &&
+      confirming.call([true, false]) == [false, [1, 2], 2] && confirming.call([false]) == [false, nil, 1] &&
+      confirming.call([true], nil, nil) == [true, nil, 1] && confirming.call([true], :ok, [1, :error]) == [true, nil, 1] &&
+      Proven::Explorer::CONFIRMING_RUNS == 20
+  # 실제 실행 하나가 보인 것을 다시 실행하니 매번 같지는 않았으면(첫 번째에 달랐어도), 그 성질은 운에 달린 것이다: 그 뒤의 어떤 실제 실행도
+  # 그 성질을 확정하지 못한다(다시 실행해 보지도 않는다). 깨지는 실행마다 기회를 주면 운에 달린 일도 언젠가는 스무 번을 채운다.
+  closed = lambda do |fickle, traces|
+    explorer = Proven::Explorer.allocate
+    explorer.instance_variable_set(:@fickle, fickle)
+    explorer.instance_variable_set(:@traces, traces)
+    made = 0
+    explorer.define_singleton_method(:from_scratch) { |*| made += 1 }
+    asked = [1, 2, 3, 4].map { |key| explorer.send(:closed?, key) }
+    [asked, explorer.send(:adopt, 1, Proven::Explorer::Finding.new([], nil, nil)), explorer.send(:adopt, 2, Proven::Explorer::Finding.new([], nil, nil)), made]
+  end
+  shown = ->(reproduced, runs) { Proven::Verdict::Trace.new([], nil, nil, reproduced, nil, nil, nil, nil, nil, runs) }
+  check.call "그 확인은 성질마다 한 번이다: 실제 실행이 보였다가 다시 실행하니 매번 같지는 않았던 성질, 탐색이 찾은 것이 다시 나타났다가 매번은 아니었던 성질은 닫힌다(다시 실행하지도 않는다). 첫 재현에서 달랐던 탐색의 발견은 닫지 않는다",
+    closed.call({ 1 => [nil, nil, draw] }, { 2 => shown.call(false, [3, 4]), 3 => shown.call(true, [20, 20]), 4 => shown.call(false, nil) }) ==
+      [[true, true, false, false], false, false, 0]
   # 스무 번 모두 같았던 실행이 다른 방식(걸음마다 1초를 두고, 느린 시계로)으로는 달랐을 때: 그 방식으로 두 번 더 실행해서 한 번이라도
   # 같으면 방식이 아니라 뽑힌 수 탓이다(그리고 그 실행은 매번 같지는 않은 실행이다). 두 번 다 다르면 방식 탓이다.
   other_way = lambda do |runs, shows|
-    trace = Proven::Verdict::Trace.new([], nil, nil, true, nil, nil, nil, nil, (draw if runs), runs)
+    trace = Proven::Verdict::Trace.new([], nil, nil, true, nil, nil, nil, nil, nil, runs)
     said = Proven::Explorer.allocate.send(:by_chance?, trace) { shows.shift }
     [said, trace.reproduced, trace.runs]
   end
-  check.call "스무 번 모두 같았던 실행이 다른 방식으로 한 번 달랐을 때, 그 방식으로 두 번 더 실행해 한 번이라도 같으면 뽑힌 수 탓으로, 두 번 다 다르면 그 방식 탓으로 본다",
+  check.call "스무 번 모두 같았던 실행이 다른 방식으로 한 번 달랐을 때, 그 방식으로 두 번 더 실행해 한 번이라도 같으면 운 탓으로(매번 같지는 않은 실행), 두 번 다 다르면 그 방식 탓으로 본다",
     other_way.call([20, 20], [false, true]) == [true, false, [21, 23]] && other_way.call([20, 20], [true, true]) == [true, false, [22, 23]] &&
       other_way.call([20, 20], [false, false]) == [false, true, [20, 20]] && other_way.call(nil, [true, true]) == [false, true, nil]
 
