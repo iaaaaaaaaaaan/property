@@ -31,7 +31,9 @@ module Proven
     # [[microseconds at each reading of the clock, microseconds before each step], ...].
     # +manner+: nil, or the other way in which the run was made and shows what it
     # shows (see Result::Pursuit). +apart+: for a run made in the usual way - did
-    # it show the same with a second before each of its steps? (nil: not tried.)
+    # it show the same with a second before each of its steps? (nil: not tried,
+    # or not found out - then +slow+ says, in words, what kept the run with a
+    # second before each step from being made to its end.)
     # +inherited+: nil, or - for a run that did show the same thing again, and is
     # not counted as reproduced all the same - the draw it made from a generator
     # that every process of Proven's is handed in the same place: [what, where]
@@ -41,7 +43,15 @@ module Proven
     # reported as found - how often it showed it and how often it was made from
     # scratch in all, each time in a process of its own: [20, 20]. It counts as
     # reproduced only if it showed every time (see Explorer#keeps_showing).
-    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart, :inherited, :drew, :runs) do
+    # +tied+: nil, or where in the run a rest ended just as a limit was up
+    # ("file:line" - see Clock#ties).
+    # +timed+: nil, or the generator the app made in the run with the time it is
+    # for a seed: [what, where]. The runs that were made to see whether it shows
+    # every time then began a minute apart (see Explorer#keeps_showing).
+    # +bound+: nil, or - for a run that shows what it shows only when it begins
+    # in the second it began in - that second (see Explorer#rerun).
+    Trace = Struct.new(:steps, :message, :location, :reproduced, :pauses, :manner, :apart, :inherited, :drew, :runs, :tied,
+                       :timed, :bound, :slow) do
       # The bare steps, as data (see --json): what a script needs to take them
       # again in the app, without Proven.
       def recipe

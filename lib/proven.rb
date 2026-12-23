@@ -38,6 +38,7 @@ module Proven
   autoload :Proof, "proven/proof"
   autoload :Domain, "proven/domain"
   autoload :Values, "proven/values"
+  autoload :Doors, "proven/doors"
   autoload :Clock, "proven/clock"
   autoload :Chance, "proven/chance"
   autoload :Timeline, "proven/timeline"

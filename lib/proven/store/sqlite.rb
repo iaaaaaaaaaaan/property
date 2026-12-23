@@ -17,12 +17,16 @@ module Proven
       # ('subsec' given where the time belongs means "now, with its fraction".)
       CLOCK = /\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b|'\s*(?:now|subsec|subsecond)\s*'|\b(?:unixepoch|julianday|datetime|date|time)\s*\(\s*\)|\bstrftime\s*\(\s*'[^']*'\s*\)/i
 
+      # How SQL asks the database for a random value.
+      CHANCE = /\b(?:random|randomblob)\s*\(/i
+
       ORIGINAL = ".proven-original"
       LOCK = ".proven-lock"
 
       # +clock_defaults+: { table => [columns] } for columns the database itself
       # fills with the current time when an INSERT leaves them out.
-      attr_reader :path, :tables, :clock_defaults
+      # +chance_defaults+: the same for columns it fills with a random value.
+      attr_reader :path, :tables, :clock_defaults, :chance_defaults
 
       def initialize(db_config, internal_tables:)
         database = db_config.database.to_s
@@ -269,6 +273,12 @@ module Proven
             raise Unsupported, "뷰(#{clocked.join(", ")})가 데이터베이스의 현재 시각을 씁니다. 그 시각은 Proven이 멈춰 둔 시계를 따르지 않습니다."
           end
 
+          drawing = @schema.select { |type, _, _, sql| type == "view" && sql.to_s.match?(CHANCE) }.map { |_, name, *| name }
+          unless drawing.empty?
+            raise Unsupported, "뷰(#{drawing.join(", ")})가 데이터베이스에게 무작위 값을 요청합니다(random()). 읽을 때마다 달라지는 값으로는 " \
+                               "모든 경우를 다 봤다고 말할 수 없습니다."
+          end
+
           # Tables that are not part of any state: the ones Rails keeps its own records
           # in, and SQLite's statistics. Nothing is meant to write to them during a run.
           @untracked_tables = @schema
@@ -277,6 +287,7 @@ module Proven
           @untracked = read_untracked
           @has_sequences = @schema.any? { |type, name, *| type == "table" && name == "sqlite_sequence" }
           @clock_defaults = {}
+          @chance_defaults = {}
           @coarse = {}
           @tables = @schema
             .select { |type, name, *| type == "table" && !name.start_with?("sqlite_") && !@internal_tables.include?(name) }
@@ -298,6 +309,8 @@ module Proven
 
           clocked = info.select { |column| column[4].to_s.match?(CLOCK) }.map { |column| column[1] }
           @clock_defaults[name] = clocked.freeze unless clocked.empty?
+          drawn = info.select { |column| column[4].to_s.match?(CHANCE) }.map { |column| column[1] }
+          @chance_defaults[name] = drawn.freeze unless drawn.empty?
           # A date-and-time column declared with fewer than six digits after the
           # second cannot tell apart two readings of Proven's clock (see Timeline).
           coarse = columns.each_with_index.select do |column, _|

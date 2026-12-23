@@ -289,6 +289,11 @@ class Verification
         steps = recipe.map { |step| step.key?("job") ? :job : step["action"] }
         check("#{label}: 반례의 걸음에 #{bug[:recipe].join(", ")}이(가) 들어 있다", (bug[:recipe] - steps).empty?, recipe.inspect)
       end
+      # 심은 버그는 모두 걸음 사이에 얼마가 흐르든 일어난다: 반례를 "걸음 사이가 1초가 안 될 때만"이나
+      # "시작한 시각에 달린 일"이라고 하면 거짓말이다.
+      blamed = verdict.dig("trace", "apart") == false || verdict.dig("trace", "start_bound") || out.include?("1초가 안 될 때") ||
+               out.include?("시작하는 시각에 달린 일")
+      check("#{label}: 반례를 시간 탓으로 돌리지 않는다", !blamed, out)
       expect_reenacted(bug, mutant, slot, verdict["trace"], env, label, bug[:refutes])
     end
 

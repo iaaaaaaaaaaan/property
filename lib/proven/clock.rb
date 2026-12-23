@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "date"
+require "timeout"
+require "proven/doors"
 
 module Proven
   # The clock the app sees while a proof runs.
@@ -49,70 +51,187 @@ module Proven
     # left out - the logger stamps every line it writes, and a first query writes
     # some. (+file+ is nil while the app boots.)
     #
-    # What is read meanwhile may take hold of a door as it stands then - keep
-    # Time.method(:now) in a constant, alias it, put a method of its own on top
-    # (Timecop does, when it is loaded). Such a hold has to go on answering after
-    # the block, and nothing that was put on top is taken away: the name the
-    # listener calls stays for good, and the door is put back as it was only if
-    # it is still ours. In a world, a hold answers what the door itself answers
-    # there - Time.method(:now) and Time.now are one clock in the app, and are
-    # one here.
+    # The doors themselves are not touched: they stand where they stood before the
+    # app was booted (see stand). Whoever has taken hold of one - kept
+    # Time.method(:now) in a constant or in the configuration, aliased it, put a
+    # method of its own on top - is heard through it whenever somebody listens,
+    # now or later, and gets in a world what the door answers there:
+    # Time.method(:now) and Time.now are one clock in the app, and are one here.
     def self.overhear(file, lines, loads = [])
-      root = "#{defined?(Rails.root) && Rails.root ? Rails.root : Dir.pwd}/"
-      note = lambda do
-        frames = caller_locations(2, 100)
-        asked = frames.find { |frame| !HELPERS.match?(frame.absolute_path.to_s) }&.absolute_path or return
-        return unless asked == file || (asked.start_with?(root) && !asked.start_with?("#{root}vendor/"))
-
-        # The innermost body that is being read right now.
-        body = frames.find { |frame| frame.label.to_s.start_with?("<class:", "<module:", "<top ", "<main>") } or return
-        path = body.absolute_path.to_s
-        if path == file
-          lines << body.lineno if body.label.to_s.start_with?("<class:")
-        elsif path.start_with?(root) && !path.start_with?("#{root}vendor/")
-          loads << "#{path.delete_prefix(root)}:#{body.lineno}"
-        end
-      end
-      hearing = true
-      serial = (@heard = @heard.to_i + 1)
-      doors = STUBBED.map do |owner, name|
-        original = :"__proven_heard_#{name}_#{serial}"
-        owner.singleton_class.send(:alias_method, original, name)
-        owner.define_singleton_method(name) do |*arguments, **options|
-          if hearing then note.call
-          # (Only what the clock of a world answers itself is asked of it: anything
-          # else it hands down, and would come back here.)
-          elsif Clock.keeping && (owner == Time ? arguments.empty? && (options.empty? || options.keys == [:in]) : options.empty? && arguments.size <= 1)
-            next public_send(name, *arguments, **options)
-          end
-          send(original, *arguments, **options)
-        end
-        [owner, name, original, owner.method(name)]
-      end
-      # (Time.new with nothing to say which time is Time.now.)
-      Time.define_singleton_method(:new) do |*arguments, **options|
-        if arguments.empty? && (options.empty? || options.keys == [:in])
-          if hearing then note.call
-          elsif Clock.keeping then next public_send(:new, **options)
-          end
-        end
-        super(*arguments, **options)
-      end
-      renewed = Time.method(:new)
+      stand
+      before = @hearing
+      @hearing = Ear.new(file, lines, loads)
       yield
     ensure
-      hearing = false
-      Time.singleton_class.send(:remove_method, :new) if renewed && Time.method(:new) == renewed
-      doors&.each do |owner, name, original, listener|
-        owner.singleton_class.send(:alias_method, name, original) if owner.method(name) == listener
-      end
+      @hearing = before
     end
 
     class << self
-      # The clock that stands at the doors of this process, if one does (see
+      # The clock that stands in the world this process is in, if one does (see
       # install and release).
       attr_accessor :keeping
+
+      # Who is asked at the doors: the one who listens while the app boots or a
+      # proof file is read (see overhear), or else the clock of the world. nil when
+      # nobody minds - a door then only calls Ruby's own method.
+      def minder
+        @hearing || @keeping
+      end
+
+      # Is +number+ the time it is - counted since 1970 in seconds, milliseconds,
+      # microseconds or nanoseconds, give or take Timeline::HORIZON (which is more
+      # than a process id added to a time, or mixed into it, changes)? Asked of
+      # what a generator is given for a seed: such a seed is another one every
+      # second.
+      def reading?(number)
+        return false unless number.is_a?(::Integer) || number.is_a?(::Rational) || (number.is_a?(::Float) && number.finite?)
+
+        now = @keeping ? @keeping.now.to_r : SYSTEM.call(::Process::CLOCK_REALTIME).to_r
+        [1, 1_000, 1_000_000, 1_000_000_000].any? { |unit| (number - now * unit).abs <= Timeline::HORIZON * unit }
+      end
+
+      # Puts the doors up (see Doors): once per process, before the app is booted
+      # (see CLI#boot), so that whatever the app puts on its clock it puts on top
+      # of them.
+      #
+      # A door asks whoever minds (see minder) and, unless that one answers in its
+      # place, lets Ruby's method answer as ever.
+      def stand
+        return late if @stood
+
+        @stood = true
+        # The same three doors Rails' own travel_to closes.
+        Doors.stand(Time.singleton_class, :now, door(:at_now, "now"))
+        Doors.stand(Date.singleton_class, :today, door(:at_today, "today"))
+        Doors.stand(DateTime.singleton_class, :now, door(:at_datetime, "now"))
+        # Time.new without arguments is Time.now by another name. It ends, like
+        # everything else that makes a Time without saying which, in Time's
+        # initialize.
+        Doors.stand(Time, :initialize, door(:at_new, "initialize"))
+        # The operating system's clock, and the times of files.
+        [Process.singleton_class, Process].each { |owner| Doors.stand(owner, :clock_gettime, door(:at_clock_gettime, "clock_gettime")) }
+        FILE_TIMES.each do |name|
+          Doors.stand(File.singleton_class, name, door(:at_file_time, "File.#{name}")) if File.respond_to?(name)
+          [File, File::Stat].each do |owner|
+            Doors.stand(owner, name, door(:at_file_time, "#{owner}##{name}")) if owner.method_defined?(name)
+          end
+        end
+        # Resting, and the ways Ruby has of running another program (the ones of
+        # Kernel can be called both ways: system(...) and Kernel.system(...)).
+        [Kernel, Kernel.singleton_class].each do |owner|
+          Doors.stand(owner, :sleep, door(:at_sleep, "sleep"))
+          %i[system spawn `].each { |name| Doors.stand(owner, name, door(:at_program, name.to_s)) }
+          Doors.stand(owner, :open, door(:at_pipe, "open"))
+        end
+        # A limit on how long something may take (Timeout.timeout { ... }): it is
+        # measured by the operating system's clock, on a thread of Timeout's own.
+        Doors.stand(Timeout.singleton_class, :timeout, door(:at_timeout, "timeout"))
+        Doors.stand(Process.singleton_class, :spawn, door(:at_program, "spawn"))
+        Doors.stand(IO.singleton_class, :popen, door(:at_program, "popen"))
+        PIPED.each do |name|
+          # (Without a block IO.foreach gives an enumerator, which carries the name of
+          # the method that made it: made here, it carries the name it always had.)
+          enumerated = name == :foreach ? "return to_enum(:foreach, *arguments, **options) unless block\n" : ""
+          Doors.stand(IO.singleton_class, name, enumerated + door(:at_pipe, name.to_s))
+        end
+        # Where Ruby says that it forks: fork, Process.fork, IO.popen("-").
+        Doors.stand(Process.singleton_class, :_fork, door(:at_fork, "fork")) if Process.respond_to?(:_fork)
+        # A terminal of its own for another program is part of Ruby, though only
+        # read when asked for. Read here, its doors too stand below whatever the
+        # app does with it.
+        begin
+          require "pty"
+        rescue LoadError
+          nil
+        end
+        late
+      end
+
+      private
+        # The doors of what may be there only later (where pty could not be read
+        # before the app): put up as soon as it is seen to be there - whenever
+        # somebody begins to listen, whenever a world begins.
+        def late
+          return if @late || !defined?(::PTY)
+
+          @late = true
+          [::PTY.singleton_class, ::PTY].each do |owner|
+            %i[spawn getpty].each { |name| Doors.stand(owner, name, door(:at_program, name.to_s)) if owner.method_defined?(name) || owner.private_method_defined?(name) }
+          end
+        end
+
+        # What a door of the clock does on the way (see Doors.stand).
+        def door(asked, name)
+          <<~RUBY
+            if (minder = ::Proven::Clock.minder)
+              answer = minder.#{asked}(#{name.inspect}, self, arguments, options, block)
+              return answer unless ::Proven::Doors::PASS.equal?(answer)
+            end
+          RUBY
+        end
     end
+
+    # The one who listens at the doors while there is no world (see overhear).
+    # Only the clock is listened to then; every other door is passed as ever.
+    class Ear
+      def initialize(file, lines, loads)
+        @file = file
+        @lines = lines
+        @loads = loads
+        @root = "#{defined?(Rails.root) && Rails.root ? Rails.root : Dir.pwd}/"
+        @vendor = "#{@root}vendor/"
+      end
+
+      def at_now(name, _receiver, arguments, options, _block)
+        note(name) if arguments.empty? && (options.empty? || options.keys == [:in])
+        Doors::PASS
+      end
+
+      def at_today(name, _receiver, arguments, options, _block)
+        note(name) if options.empty? && arguments.size <= 1
+        Doors::PASS
+      end
+      alias at_datetime at_today
+
+      # (Time.new with nothing to say which time is Time.now.)
+      def at_new(name, _receiver, arguments, options, _block)
+        note(name) if arguments.empty? && (options.keys - %i[in precision]).empty?
+        Doors::PASS
+      end
+
+      def unheard(*)
+        Doors::PASS
+      end
+      %i[at_clock_gettime at_file_time at_sleep at_timeout at_program at_pipe at_fork].each { |door| alias_method door, :unheard }
+
+      private
+        def note(name)
+          frames = caller_locations(3, 100)
+          asked = frames.find { |frame| !passing?(frame, name) }&.absolute_path or return
+          return unless asked == @file || ours?(asked)
+
+          # The innermost body that is being read right now.
+          body = frames.find { |frame| frame.label.to_s.start_with?("<class:", "<module:", "<top ", "<main>") } or return
+          path = body.absolute_path.to_s
+          if path == @file
+            @lines << body.lineno if body.label.to_s.start_with?("<class:")
+          elsif ours?(path)
+            @loads << "#{path.delete_prefix(@root)}:#{body.lineno}"
+          end
+        end
+
+        # Is the method at +frame+ asking on behalf of whoever called it: Active
+        # Support's Time.current, a method a gem has put on the door (Timecop's)?
+        def passing?(frame, name)
+          path = frame.absolute_path.to_s
+          HELPERS.match?(path) || (path != @file && !ours?(path) && Doors.handing_on?(frame, name))
+        end
+
+        def ours?(path)
+          path.start_with?(@root) && !path.start_with?(@vendor)
+        end
+    end
+
 
     attr_reader :base, :count
 
@@ -134,8 +253,8 @@ module Proven
     # reading: every reading then ends in other digits than it otherwise would.
     attr_accessor :lead
 
-    # Where somebody rested for a part of a second, if anybody did, and for how
-    # long: ["file:line", "0.5"] (see rest).
+    # Where somebody rested for a part of a second, if anybody did, for how long,
+    # and whether that was a rest cut short: ["file:line", "0.5", false] (see rest).
     attr_reader :nap
 
     # Where the app's own code asked the operating system how much time has gone
@@ -153,9 +272,9 @@ module Proven
     # world in which time had passed by then (see overheard).
     attr_reader :stale
 
-    # Where the app's own code ran another program, if it did, and which:
-    # ["file:line", "date +%s"]. Another program sees the operating system's
-    # clock and nothing of this one.
+    # Where the app's own code ran another program, if it did, and which - or
+    # where it forked: ["file:line", "date +%s", :program], ["file:line", "", :fork].
+    # Another program sees the operating system's clock and nothing of this one.
     attr_reader :program
 
     # The second the world began in. (Told by whoever knows it: a process that is
@@ -166,10 +285,23 @@ module Proven
     # still at work (see company?).
     attr_writer :company
 
+    # Who is first where a rest ends in the very second in which a limit runs out
+    # (see at_timeout): :limit - the rest is cut - or :sleeper - it ends, and the
+    # limit runs out at whatever comes next. In the app it is one or the other from
+    # one run to the next.
+    attr_accessor :ties
+
+    # Where that was decided, if it ever was in this process: "file:line".
+    attr_reader :tied
+
+    # Where the time something really took got in the way of a limit, if it did,
+    # and how: ["file:line", :work] (see at_timeout).
+    attr_reader :race
+
     def initialize
       @stride = 1
       @lead = 0
-      @originals = nil
+      @installed = false
       @base = 0
       @count = 0
       @peak = 0
@@ -180,6 +312,8 @@ module Proven
       @worldly = false
       @bodies = 0
       @waited = 0
+      @limits = []
+      @ties = :limit
     end
 
     # Lets whole seconds pass that nobody in the world asked for: for whoever
@@ -234,14 +368,15 @@ module Proven
     # seconds move the clock as travel does. What is left of a second cannot be
     # carried - the times within a second are told apart by their order alone -
     # and is noted: a world in which that happened did not run as the app would.
-    # Returns what sleep returns.
-    def rest(seconds, frame)
+    # Returns what sleep returns. (+cut+: the rest was a real one that was cut
+    # short, and +seconds+ is how long it had lasted by then.)
+    def rest(seconds, frame, cut: false)
       whole, part = seconds.to_r.divmod(1)
       if whole.positive?
         @base += whole
         went
       end
-      @nap ||= ["#{frame&.absolute_path || frame&.path}:#{frame&.lineno}", seconds.to_s] if part.positive?
+      @nap ||= ["#{frame&.absolute_path || frame&.path}:#{frame&.lineno}", seconds.to_s, cut] if part.positive?
       seconds.to_r.round
     end
 
@@ -256,7 +391,7 @@ module Proven
       @since ||= @count
       @own ||= NONE
       @peak = @count if @count > @peak
-      install unless @originals
+      install unless @installed
     end
 
     # Moves the clock on by +microseconds+ that nobody read. Only to be done in a
@@ -361,39 +496,228 @@ module Proven
       @base += 1 if (time.to_r % 1 * 1_000_000).ceil > @count
     end
 
-    # What somebody else has done to the clock, if anything: :replaced when they
-    # put a clock of their own in the place of this one (travel_to and freeze_time
-    # of Rails called on some other object), :moved when a clock that stood at the
-    # door before this one no longer tells the operating system's time. Timecop
-    # keeps such a clock there from the day it is loaded, and stops or moves it
-    # without touching a door: the app would not see that, for the app sees this
-    # clock.
+    # What somebody else has done to the clock, if anything. Asked after a block
+    # has run: the doors are asked from the top - through whatever the app, a gem
+    # or the block has put on them - without moving the clock. If the time that
+    # comes out is no longer this clock's (to the second), somebody keeps another
+    # one there. :replaced when a method has been put on a door since the world
+    # began (travel_to and freeze_time of Rails, called on some other object, and
+    # not taken back). :moved when one that was on the door all along holds time
+    # still or has moved it (Timecop does that, without touching a door).
+    #
+    # What a block puts on the clock and takes off again before it ends
+    # (Timecop.travel(...) { ... }) is not found here, and need not be: while it
+    # was there the app read the time through it, on top of this clock, exactly as
+    # it does when a test of the app's is written that way.
     def disturbed
-      return if @originals.nil?
-      return :replaced unless STUBBED.all? { |owner, name| owner.method(name) == @stubs[[owner, name]] }
+      return unless Clock.keeping.equal?(self)
 
-      :moved unless on_time?
+      faces = facing
+      if on_time?
+        @faces = faces
+        return nil
+      end
+      faces == @faces ? :moved : :replaced
     end
 
+    # Takes the clock out of the world. The doors stay where they are, and answer
+    # as Ruby does from here on.
     def release
-      return unless @originals
+      return unless @installed
 
       Clock.keeping = nil if Clock.keeping.equal?(self)
-      @originals.each do |(owner, name), original|
-        owner.singleton_class.send(:alias_method, name, original)
-        owner.singleton_class.send(:remove_method, original)
-      end
-      @listened.each do |owner, name, original|
-        owner.send(:alias_method, name, original)
-        owner.send(:remove_method, original)
-        owner.send(:private, name) if owner == Kernel || name == :initialize
-      end
       @watching&.disable
-      Time.singleton_class.send(:remove_method, :new)
-      @originals = nil
+      @installed = false
     end
 
-    # (called by the door to the operating system's clock, see install)
+    # ---- at the doors ---------------------------------------------------------
+    #
+    # Called by the doors (see Clock.stand) while this clock keeps a world, with
+    # the door's name, the receiver, and what the method was called with.
+    # Doors::PASS means: not this clock's to answer - Ruby's own method answers.
+
+    # Time.now. (Anything but in: is for Ruby's method to refuse, as it always
+    # does.)
+    def at_now(name, receiver, arguments, options, _block)
+      return Doors::PASS unless arguments.empty? && (options.empty? || options.keys == [:in])
+      return probed(:now, glance(options[:in])) if @probe
+
+      time = bystander?(asker(name)) ? glance(options[:in]) : tick(options[:in])
+      # A class of the app's own that is a Time (class Stamp < Time) is given one
+      # of its own, as Ruby gives it: the same moment, in the same zone.
+      receiver.equal?(::Time) ? time : receiver.at(time)
+    end
+
+    # Date.today. (It takes the day the calendar was reformed, as ever:
+    # Date.today(Date::GREGORIAN).)
+    def at_today(_name, receiver, arguments, options, _block)
+      return Doors::PASS unless options.empty? && arguments.size <= 1
+
+      day = @probe ? probed(:today, now.to_date) : today
+      receiver.jd(day.jd, arguments.empty? ? ::Date::ITALY : arguments.first)
+    end
+
+    # DateTime.now.
+    def at_datetime(_name, receiver, arguments, options, _block)
+      return Doors::PASS unless options.empty? && arguments.size <= 1
+
+      time = @probe ? probed(:datetime, now) : tick
+      receiver.jd(time.to_date.jd, time.hour, time.min, time.sec + time.subsec, Rational(time.utc_offset, 86_400),
+        arguments.empty? ? ::Date::ITALY : arguments.first)
+    end
+
+    # Time#initialize, where everything else ends that makes a Time without
+    # saying which: Time.new, a class of the app's own (class Stamp < Time;
+    # Stamp.new), on the way through an initialize of its own or not. Ruby fills
+    # the object straight from the operating system's clock. Here it is filled
+    # with this clock's time, the way Time.at would fill it: the moment, then the
+    # zone. (What is said besides - a time, or something to refuse - is as ever.)
+    def at_new(_name, time, arguments, options, _block)
+      return Doors::PASS unless arguments.empty? && (options.keys - %i[in precision]).empty?
+
+      moment = tick.getutc
+      time.__send__(REAL_INITIALIZE, moment.year, moment.month, moment.day, moment.hour, moment.min, moment.sec + moment.subsec, in: "UTC")
+      options[:in] ? time.localtime(options[:in]) : time.localtime
+    end
+
+    # Process.clock_gettime: the operating system's clock answers as ever. That it
+    # was asked is noted.
+    def at_clock_gettime(name, _receiver, arguments, _options, _block)
+      if WALL.include?(arguments.first) then asked_the_system(asker(name))
+      elsif STEADY.include?(arguments.first) then timed(asker(name))
+      end
+      Doors::PASS
+    end
+
+    # The times of files (File.mtime, File#mtime, File::Stat#mtime, ...): read as
+    # ever, and noted.
+    def at_file_time(label, _receiver, _arguments, _options, _block)
+      read_a_file(asker(label[/\w+\z/]), label)
+      Doors::PASS
+    end
+
+    # sleep. Resting is time, too (see rest), and is not waited for: the clock
+    # moves instead. Two things are otherwise. Where the block is waiting for a
+    # thread it started (see company?), the wait is a real one - it is the app's
+    # way of letting that thread get on. And inside Timeout.timeout the rest is
+    # measured against the limit (see at_timeout, bounded).
+    def at_sleep(_name, receiver, arguments, _options, _block)
+      limit = nearest if @limits.any? && @worldly && Thread.current == @home
+      return Doors::PASS unless rests?(arguments) || (limit && arguments.empty?)
+
+      frame = caller_locations(2, 1).first
+      return bounded(limit, receiver, arguments.first, frame) if limit && !company?
+      return rest(arguments.first, frame) unless company?
+
+      began = SYSTEM.call(::Process::CLOCK_MONOTONIC)
+      begin
+        receiver.__send__(REAL_SLEEP, *arguments)
+      rescue ::SignalException, ::SystemExit, Stuck
+        raise
+      rescue ::Exception # rubocop:disable Lint/RescueException
+        rest((SYSTEM.call(::Process::CLOCK_MONOTONIC) - began).round(1), frame, cut: true)
+        raise
+      ensure
+        really = SYSTEM.call(::Process::CLOCK_MONOTONIC) - began
+        @limits.each { |open| open.waited += really }
+      end
+      @limits.each { |open| open.rested += arguments.first.to_r }
+      rest(arguments.first, frame)
+    end
+
+    # Timeout.timeout(seconds) { ... }. In the app the limit is kept by a thread
+    # of Timeout's own, on the operating system's clock: the block is cut once so
+    # many real seconds have gone by. Here a rest takes no real time at all. Left
+    # at that, a limit would never run out while the app sleeps (sleep 3 inside a
+    # limit of two seconds would simply return), and on an app that polls (sleep 1
+    # until ...) it would run out after hours of this clock's time.
+    #
+    # So a limit is kept on this clock, on which time passes by resting and by
+    # nothing else - what the app computes in between takes no time, here as
+    # everywhere on this clock. A rest that ends before the limit is up is the
+    # clock moving, as ever. The rest during which the limit runs out is cut
+    # there: the clock is moved to where the limit is up, and Timeout itself ends
+    # the rest - its timer is running, so what is raised, and how, is its own
+    # doing and no imitation. That wait is a real one. So that it is a short one,
+    # the timer is set to no more than WAIT real seconds: on this clock it says
+    # nothing about when the limit is up, it is only there to cut the rest.
+    #
+    # Two things nobody can say from this clock, and both are noted:
+    #
+    #   * A rest that ends in the very second in which the limit is up. In the app
+    #     either may come first, from one run to the next. Which one does here is
+    #     for whoever runs the world to say (see ties), and to try both.
+    #   * Real time that mattered: work that took so long, really, that the limit
+    #     was as good as up without any rest - or a wait that is no rest of this
+    #     clock's (for another thread, for a socket) which the timer cut (see race).
+    def at_timeout(_name, receiver, arguments, options, block)
+      length = limited(arguments.first)
+      return Doors::PASS unless length && block && @worldly && Thread.current == @home
+
+      frame = caller_locations(2, 1).first
+      began = SYSTEM.call(::Process::CLOCK_MONOTONIC)
+      armed = [length, WAIT].min.to_f
+      # A limit inside a limit. Its timer is to go off before the timers of the
+      # ones around it, and well apart from them: two that go off together are both
+      # raised, and the second lands wherever the block has got to by then. (Where
+      # there is no room left for that, the ones around it are about to go off by
+      # the time things really took - which is noted when it happens.)
+      if @limits.any?
+        others = @limits.map { |open| open.began + open.armed }
+        room = (others.min - began) / 2
+        armed = room >= APART ? [armed, room].min : others.max - began + APART
+      end
+      limit = Limit.new(length, began, @base + length, 0r, 0.0, false, false, armed)
+      @limits.push(limit)
+      begin
+        # (The block is told the limit, as ever: the one the app set.)
+        answer = receiver.__send__(REAL_TIMEOUT, armed, *arguments.drop(1), **options) { block.call(arguments.first) }
+        close(frame, :work) if !limit.over && limit.rested + worked(limit) > limit.length - MARGIN
+        answer
+      rescue ::SignalException, ::SystemExit, Stuck
+        raise
+      rescue ::Exception # rubocop:disable Lint/RescueException
+        # Cut by the timer where this clock did not see the limit run out.
+        close(frame, :real) if !limit.cut && SYSTEM.call(::Process::CLOCK_MONOTONIC) - limit.began >= limit.armed
+        raise
+      ensure
+        @limits.pop
+      end
+    end
+
+    # system, spawn, `...`, Process.spawn, IO.popen, PTY.spawn: another program is
+    # run as ever. That it was run is noted: the time it reads is not this clock's
+    # (`date +%s`), and what it does nobody here sees.
+    def at_program(name, _receiver, arguments, _options, _block)
+      words =
+        if name == "popen" then [arguments.find { |argument| argument.is_a?(String) || argument.is_a?(Array) }].compact
+        else arguments.reject { |argument| argument.is_a?(Hash) }
+        end
+      ran_a_program(caller_locations(2, 12), name, words)
+      Doors::PASS
+    end
+
+    # open, IO.read, IO.readlines, IO.foreach, IO.write: given "|command" in the
+    # place of a file's name they run the command (until Ruby 4.0).
+    def at_pipe(name, receiver, arguments, _options, _block)
+      command = piped(name, receiver, arguments.first)
+      ran_a_program(caller_locations(2, 12), name, [command]) if command
+      Doors::PASS
+    end
+
+    # fork. What the other process does - run another program (exec), go on with
+    # the app's code - it does on its own, at a time of its own.
+    #
+    # (The door stands at Process._fork, where every fork passes. On the way
+    # there are the gems that hook into it as Ruby means them to - a module in
+    # front of Process with a _fork of its own: Active Support, sqlite3. The one
+    # who asked is the one who called fork.)
+    def at_fork(name, _receiver, _arguments, _options, _block)
+      ran_a_program(caller_locations(2, 16).reject { |frame| frame.base_label == "_fork" }, name, NONE, :fork)
+      Doors::PASS
+    end
+
+    # (called at the door to the operating system's clock)
     def asked_the_system(frame)
       path = frame&.absolute_path || frame&.path
       return if @wall || path.nil? || path.match?(WATCHERS)
@@ -401,35 +725,63 @@ module Proven
       @wall = "#{path}:#{frame.lineno}"
     end
 
-    # (called by the same door, for the clocks that only say how much time has
+    # (called at the same door, for the clocks that only say how much time has
     # gone by) Only the app's own code is noted: gems time what they do all day.
     def timed(frame)
       path = frame&.absolute_path || frame&.path
       @steady ||= "#{path}:#{frame.lineno}" if ours?(path)
     end
 
-    # (called by the doors to the times of files) Again only the app's own code:
+    # (called at the doors to the times of files) Again only the app's own code:
     # Rails and the gems look at files' times to see whether they have changed.
     def read_a_file(frame, method)
       path = frame&.absolute_path || frame&.path
       @files ||= ["#{path}:#{frame.lineno}", method] if ours?(path)
     end
 
-    # (called by the doors through which another program is run) Only the app's
+    # (called at the doors through which another program is run) Only the app's
     # own code is noted, as with the clocks above: +frames+ are the callers, the
-    # nearest first, and the one that counts is the first that is not Ruby's own
-    # library handing the command on (Open3). +words+ is what was to be run.
-    def ran_a_program(frames, words)
-      frame = frames.find { |candidate| !(candidate.absolute_path || candidate.path).to_s.match?(HANDED_ON) }
+    # nearest first, and the one that counts is the first that is not handing the
+    # call on - Ruby's own library (Open3), a method a gem has put on the door
+    # +name+. +words+ is what was to be run.
+    def ran_a_program(frames, name, words, kind = :program)
+      frame = frames.find { |candidate| !handed_on?(candidate, name) }
       path = frame&.absolute_path || frame&.path
       return unless ours?(path)
 
-      @program ||= ["#{path}:#{frame.lineno}", words.flatten.grep(String).join(" ").gsub(/\s+/, " ").strip[0, 80]]
+      @program ||= ["#{path}:#{frame.lineno}", words.flatten.grep(String).join(" ").gsub(/\s+/, " ").strip[0, 80], kind]
     end
 
     # The operating system's clock, by a door that nobody has had the chance to
-    # put anything on: taken when this file was read, before the app was.
+    # put anything on: taken when this file was read, before the app was (and
+    # before the doors were put up).
     SYSTEM = Process.method(:clock_gettime)
+
+    # The names under which Ruby's own methods are kept behind two of the doors.
+    REAL_INITIALIZE = Doors.real(:initialize)
+    REAL_SLEEP = Doors.real(:sleep)
+    REAL_TIMEOUT = Doors.real(:timeout)
+    private_constant :REAL_INITIALIZE, :REAL_SLEEP, :REAL_TIMEOUT
+
+    # A limit that is open (see at_timeout). +length+: its seconds. +began+: when
+    # it was set, by the operating system's clock. +due+: where this clock stands
+    # when it is up. +rested+: the seconds of rest since it was set, on this
+    # clock. +waited+: the real seconds spent waiting since then (the rest of the
+    # real time is work). +cut+: this clock has seen it run out. +over+: a rest
+    # that ended as it was up has been let end (see ties). +armed+: the real
+    # seconds Timeout's timer was set to.
+    Limit = Struct.new(:length, :began, :due, :rested, :waited, :cut, :over, :armed)
+    # Real seconds. Work that comes this close to a limit, by the time it really
+    # took, may or may not be done in time on another day.
+    MARGIN = 0.25
+    # The most real seconds Timeout's timer is set to. (Work inside a limit that
+    # really takes longer is cut by it, and is noted as such: see race.)
+    WAIT = 1
+    # Real seconds that lie at least between two timers that are set at once.
+    APART = 0.05
+    # Real seconds to wait beyond a limit for Timeout's timer to end a rest.
+    GRACE = 5
+    private_constant :Limit, :MARGIN, :GRACE, :WAIT, :APART
 
     private
       STUBBED = [[Time, :now], [Date, :today], [DateTime, :now]].freeze
@@ -452,6 +804,12 @@ module Proven
       ).freeze
       # The methods that tell the time of a file.
       FILE_TIMES = %i[mtime atime ctime birthtime].freeze
+      # The methods of IO that run a command when they are given "|command" in the
+      # place of a file's name (as Kernel#open does) - in a Ruby that still does.
+      PIPED = %i[read binread readlines foreach write binwrite].freeze
+      PIPES = RUBY_VERSION.to_i < 4
+      # Through how many hands a call may be passed on to a door (see asker).
+      HANDS = 6
       # Ruby's own library for running programs, which runs them on behalf of
       # whoever called it.
       HANDED_ON = %r{\A<internal:|/open3(?:/[^/]+)?\.rb\z}
@@ -473,116 +831,42 @@ module Proven
         Time.at(@base, count, :usec)
       end
 
-      # Does what stood at the door of Time.now before this clock still tell the
-      # operating system's time (to the second)? (A hold on the door answers for
-      # itself while it is asked: see overhear.)
+      # Do the doors, asked from the top, still give this clock's time (to the
+      # second)? The clock does not move: at the bottom it only says where it
+      # stands, and that it was reached at all.
       def on_time?
-        keeping = Clock.keeping
-        Clock.keeping = nil
-        (Time.__proven_real_now.to_r - Rational(SYSTEM.call(Process::CLOCK_REALTIME, :nanosecond), 1_000_000_000)).abs < 1
+        @probe = []
+        moment = ::Time.now
+        day = ::Date.today
+        both = ::DateTime.now
+        reached = @probe
+        @probe = nil
+        here = now
+        %i[now today datetime].all? { |door| reached.include?(door) } &&
+          (moment.to_r - here.to_r).abs < 1 && day == here.to_date && (both.to_time.to_r - here.to_r).abs < 1
+      rescue StandardError
+        false
       ensure
-        Clock.keeping = keeping
+        @probe = nil
       end
 
-      # The same three doors Rails' own travel_to closes, and Time.new without
-      # arguments, which is Time.now by another name.
+      def probed(door, answer)
+        @probe << door
+        answer
+      end
+
+      # The methods that answer at the three doors right now, whoever put them there.
+      def facing
+        STUBBED.to_h { |owner, name| [[owner, name], owner.method(name)] }
+      end
+
+      # Begins to keep the world's time: from here on the doors ask this clock.
       def install
-        clock = self
-        @originals = {}
-        @stubs = {}
-        @listened = []
+        Clock.stand
+        @installed = true
         @home = Thread.current
         @root = defined?(Rails.root) && Rails.root ? "#{Rails.root}/" : nil
-        replace(Time, :now) do |**options|
-          # (anything but in: is for the real method to refuse, as it always does)
-          next __proven_real_now(**options) unless options.empty? || options.keys == [:in]
-
-          time = clock.bystander?(caller_locations(1, 1).first) ? clock.glance(options[:in]) : clock.tick(options[:in])
-          # A class of the app's own that is a Time (class Stamp < Time) is given one
-          # of its own, as Ruby gives it: the same moment, in the same zone.
-          equal?(::Time) ? time : at(time)
-        end
-        # (Both take the day the calendar was reformed, as ever: Date.today(Date::GREGORIAN).)
-        replace(Date, :today) { |start = Date::ITALY| jd(clock.today.jd, start) }
-        replace(DateTime, :now) do |start = Date::ITALY|
-          time = clock.tick
-          jd(time.to_date.jd, time.hour, time.min, time.sec + time.subsec, Rational(time.utc_offset, 86_400), start)
-        end
-        Time.define_singleton_method(:new) do |*arguments, **options|
-          equal?(::Time) && arguments.empty? && (options.empty? || options.keys == [:in]) ? clock.tick(options[:in]) : super(*arguments, **options)
-        end
-        # Whatever else makes a Time without saying which - a class of the app's own
-        # (class Stamp < Time; Stamp.new), on the way through an initialize of its own
-        # or not - ends in Time's initialize, which fills the object straight from the
-        # operating system's clock. It is filled with this clock's time instead, the
-        # way Time.at would fill it: the moment, then the zone.
-        listen(Time, :initialize) do |*arguments, **options|
-          # (what is said besides - a time, or something to refuse - is as ever)
-          next __proven_real_initialize(*arguments, **options) unless arguments.empty? && (options.keys - %i[in precision]).empty?
-
-          moment = clock.tick.getutc
-          __proven_real_initialize(moment.year, moment.month, moment.day, moment.hour, moment.min, moment.sec + moment.subsec, in: "UTC")
-          options[:in] ? localtime(options[:in]) : localtime
-        end
-        Time.send(:private, :initialize, :__proven_real_initialize)
-        # The operating system's clock answers as ever. That it was asked is noted.
-        replace(Process, :clock_gettime) do |*arguments|
-          if WALL.include?(arguments.first) then clock.asked_the_system(caller_locations(1, 1).first)
-          elsif STEADY.include?(arguments.first) then clock.timed(caller_locations(1, 1).first)
-          end
-          __proven_real_clock_gettime(*arguments)
-        end
-        # So do the times of files.
-        FILE_TIMES.each do |name|
-          if File.respond_to?(name)
-            replace(File, name) do |*arguments|
-              clock.read_a_file(caller_locations(1, 1).first, "File.#{name}")
-              send(:"__proven_real_#{name}", *arguments)
-            end
-          end
-          [File, File::Stat].each do |owner|
-            next unless owner.method_defined?(name)
-
-            listen(owner, name) do |*arguments|
-              clock.read_a_file(caller_locations(1, 1).first, "#{owner}##{name}")
-              send(:"__proven_real_#{name}", *arguments)
-            end
-          end
-        end
-        # Resting is time, too (see rest).
-        resting = lambda do |*arguments|
-          next __proven_real_sleep(*arguments) unless clock.rests?(arguments)
-
-          __proven_real_sleep(*arguments) if clock.company?
-          clock.rest(arguments.first, caller_locations(1, 1).first)
-        end
-        replace(Kernel, :sleep, &resting)
-        listen(Kernel, :sleep, &resting)
-        Kernel.send(:private, :sleep, :__proven_real_sleep)
-        # Another program is run as ever. That it was run is noted: the time it
-        # reads is not this clock's (`date +%s`), and what it does nobody here sees.
-        %i[system spawn].each do |name|
-          running = lambda do |*arguments, **options, &block|
-            clock.ran_a_program(caller_locations(1, 10), arguments.reject { |argument| argument.is_a?(Hash) })
-            send(:"__proven_real_#{name}", *arguments, **options, &block)
-          end
-          replace(Kernel, name, &running)
-          listen(Kernel, name, &running)
-          Kernel.send(:private, name, :"__proven_real_#{name}")
-        end
-        listen(Kernel, :`) do |command|
-          clock.ran_a_program(caller_locations(1, 10), [command])
-          send(:"__proven_real_`", command)
-        end
-        Kernel.send(:private, :`, :"__proven_real_`")
-        replace(Process, :spawn) do |*arguments, **options, &block|
-          clock.ran_a_program(caller_locations(1, 10), arguments.reject { |argument| argument.is_a?(Hash) })
-          __proven_real_spawn(*arguments, **options, &block)
-        end
-        replace(IO, :popen) do |*arguments, **options, &block|
-          clock.ran_a_program(caller_locations(1, 10), [arguments.find { |argument| argument.is_a?(String) || argument.is_a?(Array) }].compact)
-          __proven_real_popen(*arguments, **options, &block)
-        end
+        @faces = facing
         # A class of the app that is being loaded: its body, and what the body calls.
         @bodies = 0
         @watching = TracePoint.new(:class, :end) do |trace|
@@ -596,21 +880,111 @@ module Proven
         Clock.keeping = self
       end
 
-      # Puts a method of our own in the place of an instance method of +owner+; the
-      # method that was there stays, under another name.
-      def listen(owner, name, &block)
-        original = :"__proven_real_#{name}"
-        owner.send(:alias_method, original, name)
-        owner.send(:define_method, name, &block)
-        @listened << [owner, name, original]
+      # The frame of whoever asked at the door +name+ (for the at_ methods, which
+      # the door calls): the nearest caller that is not handing the call on.
+      def asker(name)
+        frame = caller_locations(3, 1)&.first
+        return frame unless frame && handed_on?(frame, name)
+
+        caller_locations(3, HANDS)&.find { |candidate| !handed_on?(candidate, name) }
       end
 
-      def replace(owner, name, &block)
-        original = :"__proven_real_#{name}"
-        owner.singleton_class.send(:alias_method, original, name)
-        owner.define_singleton_method(name, &block)
-        @originals[[owner, name]] = original
-        @stubs[[owner, name]] = owner.method(name)
+      # Is the method at +frame+ only passing a call to the door +name+ along:
+      # Ruby's own library for running programs, or a method that a gem has put on
+      # the door (Timecop's now_with_mock_time, a tracer's spawn)? A method of the
+      # app's own never is - what the app asks, the app asks.
+      def handed_on?(frame, name)
+        path = (frame.absolute_path || frame.path).to_s
+        path.match?(HANDED_ON) || (!ours?(path) && Doors.handing_on?(frame, name))
       end
+
+      # The limit Timeout.timeout was given, in seconds; nil where it sets none
+      # (nil, zero).
+      def limited(seconds)
+        return nil if seconds.nil? || (seconds.respond_to?(:zero?) && seconds.zero?)
+
+        seconds.respond_to?(:to_r) ? seconds.to_r : Rational(seconds.to_f)
+      rescue StandardError
+        nil
+      end
+
+      # The limit that is up first, of those that are open, on this clock.
+      def nearest
+        @limits.min_by { |limit| limit.length - limit.rested }
+      end
+
+      # The real seconds of work (and not of waiting) since +limit+ was set.
+      def worked(limit)
+        SYSTEM.call(::Process::CLOCK_MONOTONIC) - limit.began - limit.waited
+      end
+
+      # A rest of +seconds+ (nil: for ever) while +limit+ is the nearest one.
+      def bounded(limit, receiver, seconds, frame)
+        amount = seconds&.to_r
+        after = amount && limit.rested + amount
+        if !limit.over && after && (after < limit.length || (after == limit.length && tie(frame) == :sleeper))
+          if after == limit.length then limit.over = true
+          elsif after + worked(limit) > limit.length - MARGIN then close(frame, :work)
+          end
+          @limits.each { |open| open.rested += amount }
+          return rest(seconds, frame)
+        end
+        unless limit.over || after == limit.length
+          if limit.rested + worked(limit) > limit.length - MARGIN then close(frame, :work)
+          elsif @limits.any? { |open| !open.equal?(limit) && open.began + open.armed < limit.began + limit.armed } then close(frame, :nested)
+          end
+        end
+        run_out(limit, receiver, seconds, frame)
+      end
+
+      # A rest ends in the very second in which a limit is up. Says who is first.
+      def tie(frame)
+        @tied ||= "#{frame&.absolute_path || frame&.path}:#{frame&.lineno}"
+        @ties
+      end
+
+      # Real time got in the way of a limit (see at_timeout).
+      def close(frame, kind)
+        @race ||= ["#{frame&.absolute_path || frame&.path}:#{frame&.lineno}", kind]
+      end
+
+      # +limit+ is up during this rest. The clock is moved to where it is up, and
+      # then Timeout's own timer is waited for.
+      def run_out(limit, receiver, seconds, frame)
+        limit.cut = true
+        passed = limit.length - limit.rested
+        @limits.each { |open| open.rested += passed } if passed.positive?
+        ahead = limit.due - @base
+        rest(ahead.denominator == 1 ? ahead.to_i : ahead.to_f.round(3), frame, cut: true) if ahead.positive?
+        began = SYSTEM.call(::Process::CLOCK_MONOTONIC)
+        begin
+          receiver.__send__(REAL_SLEEP, [limit.began + limit.armed.to_f - began, 0].max + GRACE)
+        ensure
+          really = SYSTEM.call(::Process::CLOCK_MONOTONIC) - began
+          @limits.each { |open| open.waited += really }
+        end
+        # (Not reached while the limit is kept by Timeout's timer. Somebody else
+        # keeps it - a scheduler of fibers - and nobody here knows when it is up.)
+        close(frame, :lost)
+        seconds ? seconds.to_r.round : 0
+      end
+
+      # The command that open(name) or IO.read(name) would run in the place of
+      # reading a file, if it would: what follows the "|" a name begins with.
+      def piped(door, receiver, name)
+        return nil unless PIPES
+
+        text =
+          if door == "open" then name.respond_to?(:to_open) ? nil : String.try_convert(name)
+          elsif !receiver.equal?(::IO) then nil
+          elsif name.is_a?(String) then name
+          elsif name.respond_to?(:to_path) then name.to_path
+          else String.try_convert(name)
+          end
+        text.is_a?(String) && text.start_with?("|") ? text[1..].to_s : nil
+      rescue StandardError
+        nil
+      end
+
   end
 end

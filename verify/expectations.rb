@@ -1077,6 +1077,16 @@ CANARY_BY_GENERATOR_SAMPLE =
 # 새 릴리스를 태울지를 앱이 시작할 때 한 번 뽑는다: 백 개의 프로세스 가운데 하나가 잔액 검사를 빼먹는다.
 BOOT_DRAW = { "config/initializers/canary.rb" => "# One process in a hundred runs the new release.\nRails.application.config.x.canary = rand(100) < 1\n" }.freeze
 CANARY_BY_BOOT_DRAW = canary.("Rails.application.config.x.canary")
+# 잔액을 전부 이체하려 하면 거절한다(< 를 <= 로). 규칙으로는 되는 이체다.
+REFUSES_WHOLE_BALANCE = [
+  { file: "app/services/transfer_funds.rb", change: ["if source.balance < @amount", "if source.balance <= @amount"] }
+].freeze
+# 같은 앱인데, 부팅할 때 Ractor 안에서 뽑는다. Ractor 안에서 뽑는 것은 Proven에 들리지 않는다.
+BOOT_RACTOR_DRAW = {
+  "config/initializers/canary.rb" =>
+    "# One process in a hundred runs the new release.\nWarning[:experimental] = false\n" \
+    "Rails.application.config.x.canary = Ractor.new { rand(100) < 1 }.take\n"
+}.freeze
 # 뽑는 메서드를 부팅할 때 쥐어 둔다. 듣는 문을 그 뒤에 걸면 쥔 손은 문을 지나지 않는다.
 HELD_DRAW = { "config/initializers/roll.rb" => "# The app draws through this, so that tests can replace it.\nRails.application.config.x.roll = Kernel.method(:rand)\n" }.freeze
 CANARY_BY_HELD_DRAW = canary.("Rails.application.config.x.roll.call(100) < 1")
@@ -1095,6 +1105,86 @@ CHAINED_DRAW = {
 }.freeze
 # 클래스의 상수에 둔 생성기. 모든 코드를 미리 읽는 앱(CI=1)에서는 그 상수가 부팅할 때 만들어진다.
 CANARY_BY_CONSTANT_GENERATOR = canary.("DICE.rand(100) < 1", "DICE = Random.new")
+# 뽑는 메서드를 다른 손을 거쳐 부른다(try, then, delegate_missing_to, Forwardable). Proven은 '앱의 코드가 뽑은 것'만 듣는데,
+# 예전에는 뽑는 문 바로 위의 프레임만 봐서 이런 뽑기를 Rails나 Ruby가 한 것으로 알았다.
+SLOTS_OF_A_HUNDRED = "SLOTS = (Array.new(99, :stable) + [:canary]).freeze"
+CANARY_BY_TRY = canary.("SLOTS.try(:sample) == :canary", SLOTS_OF_A_HUNDRED)
+CANARY_BY_THEN = canary.("SLOTS.then(&:sample) == :canary", SLOTS_OF_A_HUNDRED)
+CANARY_BY_DELEGATE_MISSING =
+  canary.("DECK.sample == :canary", "#{SLOTS_OF_A_HUNDRED}\n  Deck = Struct.new(:slots) { delegate_missing_to :slots }\n  DECK = Deck.new(SLOTS)")
+CANARY_BY_FORWARDABLE = canary.(
+  "DECK.pick == :canary",
+  "#{SLOTS_OF_A_HUNDRED}\n  Deck = Struct.new(:slots) { extend Forwardable; def_delegator :slots, :sample, :pick }\n  DECK = Deck.new(SLOTS)"
+)
+# 부팅할 때 만들어 둔 생성기에서 수가 아니라 바이트나 16진 글자를 받는다. 생성기 없이 Random.bytes로 받기도 한다.
+CANARY_BY_GENERATOR_BYTES = canary.("Rails.application.config.x.dice.bytes(1).ord < 3")
+CANARY_BY_GENERATOR_HEX = canary.("Rails.application.config.x.dice.hex(1).to_i(16) < 3")
+CANARY_BY_RANDOM_BYTES = canary.(%(Random.bytes(2).unpack1("n") % 100 == 0))
+# 생성기의 씨앗이 지금 시각이다: 초 단위(Time.now.to_i), 그리고 초 아래 자리만(Time.now.usec).
+CANARY_BY_CLOCK_SEED = canary.("Random.new(Time.now.to_i).rand(4) == 0")
+CANARY_BY_USEC_SEED = canary.("Random.new(Time.now.usec).rand(100) < 1")
+# 부팅할 때 Ruby의 생성기에 씨앗을 주는 앱. 실제 앱의 프로세스는 모두 같은 수열을 뽑는다(첫 rand(2)는 0이다).
+BOOT_SRAND = { "config/initializers/seed.rb" => "srand(42) # runs are to be repeatable\n" }.freeze
+# 결제 대행사. 세 번에 두 번은 거절한다.
+GATEWAY = {
+  "app/services/gateway.rb" => <<~RUBY
+    # A payment gateway that refuses more often than not.
+    class Gateway
+      def self.pay
+        rand(3).zero? ? :ok : :refused
+      end
+    end
+  RUBY
+}.freeze
+# 방문 기록. 천 건에 한 건을 표본으로 뽑는데, 뽑는 것은 데이터베이스다: 열의 기본값이 random()을 부른다.
+# 앱이 보내는 INSERT에는 random()이라는 말이 없다.
+VISITS = {
+  add: { "app/models/visit.rb" => "# A page view. One in a thousand is sampled - by the column's default.\nclass Visit < ApplicationRecord\nend\n" },
+  tables: tables.(<<~RUBY)
+    create_table "visits", force: :cascade do |t|
+      t.string "path", null: false
+      t.boolean "sampled", default: -> { "(abs(random()) % 1000 = 0)" }, null: false
+    end
+  RUBY
+}.freeze
+# 실행할 때마다 새로 뽑는 값이 DB에 들어가는 두 모델: id가 uuid인 청구서, 토큰이 있는 공유 링크. 둘 다 버그가 있다.
+DRAWN_IDS = {
+  add: {
+    "app/models/invoice.rb" => <<~RUBY,
+      # Invoices have uuids for ids.
+      class Invoice < ApplicationRecord
+        before_create { self.id = SecureRandom.uuid }
+
+        # BUG: nobody checks that the amount stays above zero.
+        def discount!
+          update!(amount: amount - 60)
+        end
+      end
+    RUBY
+    "app/models/share_link.rb" => <<~RUBY
+      # A link that opens a document once.
+      class ShareLink < ApplicationRecord
+        has_secure_token
+
+        # BUG: nobody checks whether it was used before.
+        def self.open!(token)
+          link = find_by!(token: token)
+          link.update!(uses: link.uses + 1)
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "invoices", id: :string, force: :cascade do |t|
+      t.integer "amount", null: false
+    end
+
+    create_table "share_links", force: :cascade do |t|
+      t.string "token", null: false
+      t.integer "uses", default: 0, null: false
+    end
+  RUBY
+}.freeze
 SERVERS = {
   add: { "app/models/server.rb" => "# An app server a request can land on. One of them runs the new release.\nclass Server < ApplicationRecord\nend\n" },
   tables: tables.(<<~RUBY)
@@ -1220,6 +1310,275 @@ HEIR_CLOCK = {
     RUBY
   },
   tables: HELD_CLOCK[:tables]
+}.freeze
+
+# ---- 일곱 번째 검토(앱의 프로세스에 거는 것)의 앱들 ------------------------------------------------
+# 이용권(5초 동안, 한 번만). 시계는 평범하게 Time.current로 본다.
+PLAIN_VOUCHERS = {
+  add: {
+    "app/models/voucher.rb" => <<~RUBY
+      # A voucher is good for five seconds and for one use.
+      class Voucher < ApplicationRecord
+        def self.issue! = create!(expires_at: 5.seconds.from_now)
+
+        def expired? = expires_at <= Time.current
+
+        # true if it was used now.
+        def use!
+          return false if expired? || uses.positive?
+
+          increment!(:uses)
+          true
+        end
+      end
+    RUBY
+  },
+  tables: HELD_CLOCK[:tables]
+}.freeze
+# 늦게 온 시도를 '쓴 것'으로 세는 버그.
+LATE_ATTEMPT_COUNTED = {
+  file: "app/models/voucher.rb",
+  change: [
+    "    return false if expired? || uses.positive?\n",
+    "    if expired?\n      increment!(:uses) # BUG: a late attempt was meant to be logged, and is counted as a use\n      return false\n    end\n" \
+    "    return false if uses.positive?\n"
+  ]
+}.freeze
+# 출금마다 수수료 1을 걷는 앱. 걷는 일은 부팅할 때 띄워 둔 스레드가 뒤에서 한다 - 돈이 남아 있는지 보지 않고(버그).
+FEE_COLLECTOR = {
+  "app/services/pay_out.rb" => <<~RUBY,
+    # Pays money out of an account if it is there. The fee is collected in the background.
+    class PayOut
+      def self.call(account:, amount:)
+        account.with_lock do
+          return false if account.balance < amount
+
+          account.update!(balance: account.balance - amount)
+        end
+        FeeCollector.charge(account.id, 1)
+        true
+      end
+    end
+  RUBY
+  "config/initializers/fee_collector.rb" => <<~RUBY
+    # A flat fee of 1 is taken for every payout, off the request path: a payout puts its
+    # fee on a queue, and one background thread - started with the app - collects them.
+    module FeeCollector
+      FEES = Queue.new
+
+      def self.charge(account_id, amount) = FEES << [account_id, amount]
+
+      Thread.new do
+        loop do
+          account_id, amount = FEES.pop
+          Rails.application.executor.wrap do
+            # BUG: nobody checks that the money is still there.
+            Account.where(id: account_id).update_all(["balance = balance - ?", amount])
+          end
+        end
+      end
+    end
+  RUBY
+}.freeze
+# 한 초에 둘까지만 쓸 수 있는 메모. 이 앱에서 '지금'은 언제나 초 단위다: 앱이 Time.now에 제 것을 얹어 초 아래를 버린다.
+NOTES_APP = {
+  add: {
+    "app/models/note.rb" => <<~RUBY
+      class Note < ApplicationRecord
+        class TooFast < StandardError; end
+
+        # At most two notes in one second. ("now" is a whole second in this app.)
+        def self.write!(body)
+          now = Time.now
+          raise TooFast if where(written_at: now).count >= 2
+
+          create!(body: body, written_at: now)
+        end
+
+        # The note that was written last.
+        def self.latest = order(written_at: :desc).first
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "notes", force: :cascade do |t|
+      t.string "body", null: false
+      t.datetime "written_at", null: false
+    end
+  RUBY
+}.freeze
+# 얹는 방법 둘: 별칭을 걸어 이어 붙이기(옛 방식), 모듈을 앞에 끼우기(prepend).
+WHOLE_SECONDS_BY_ALIAS = {
+  "config/initializers/whole_seconds.rb" => <<~RUBY
+    # The ledger this app reports to keeps whole seconds, so every "now" in this app is a
+    # whole second: the app's own wrapper around Time.now (the old alias chain).
+    class << Time
+      alias_method :now_with_fraction, :now
+
+      def now(...) = now_with_fraction(...).floor
+    end
+  RUBY
+}.freeze
+WHOLE_SECONDS_BY_PREPEND = {
+  "config/initializers/whole_seconds.rb" => <<~RUBY
+    # Every "now" in this app is a whole second: a module in front of Time's own now.
+    module WholeSeconds
+      def now(...) = super.floor
+    end
+    Time.singleton_class.prepend(WholeSeconds)
+  RUBY
+}.freeze
+# '올해'를 클래스 본문에서 읽는 책(OFF_THE_CLOCK의 것)인데, 부팅할 때 쥐어 둔 시계로 읽는다.
+HELD_YEAR = {
+  "config/initializers/clock.rb" => HELD_CLOCK[:add].fetch("config/initializers/clock.rb"),
+  "app/models/book.rb" => <<~RUBY
+    # A book's year of publication lies between 1900 and this year.
+    class Book < ApplicationRecord
+      THIS_YEAR = Rails.application.config.x.now.call.year
+
+      validates :published_year, inclusion: { in: 1900..THIS_YEAR }
+    end
+  RUBY
+}.freeze
+# 점수를 Ractor에서 계산하는 추첨. Ractor가 실패하면 첫 응모자가 당첨된다.
+RAFFLE = {
+  add: {
+    "app/models/raffle.rb" => <<~RUBY
+      # The winner is the entrant whose (slow to compute) score is highest; the scores are worked
+      # out off the main Ractor, and if that fails for any reason the first entrant wins.
+      class Raffle < ApplicationRecord
+        def self.score(name) = name.sum % 7
+
+        def draw!
+          names = entrants.split(",").freeze
+          best = Ractor.new(Ractor.make_shareable(names)) do |list|
+            list.shuffle(random: Random.new(1)).max_by { |name| Raffle.score(name) }
+          end.take
+          update!(winner: best, drawn_by: "ractor")
+        rescue Ractor::Error
+          update!(winner: entrants.split(",").first, drawn_by: "fallback")
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "raffles", force: :cascade do |t|
+      t.string "entrants", null: false
+      t.string "winner"
+      t.string "drawn_by"
+    end
+  RUBY
+}.freeze
+# 시간 제한(Timeout.timeout) 안에서 쉬는 두 가지: 느린 결제 대행사를 2초까지 기다리는 결제(버그가 있다), 결제가 오기를
+# 2초까지 기다리는 자리 확정(올바르다).
+TIME_LIMITS = {
+  add: {
+    "app/models/invoice.rb" => "class Invoice < ApplicationRecord\n  has_many :charges\nend\n",
+    "app/models/charge.rb" => "class Charge < ApplicationRecord\n  belongs_to :invoice\nend\n",
+    "app/services/gateway.rb" => <<~RUBY,
+      # The payment provider's sandbox. Like the real sandbox, it answers slowly for amounts
+      # that end in 7, so that an app can try out what it does when the provider is slow.
+      class Gateway
+        def self.charge(invoice)
+          sleep 3 if invoice.amount % 10 == 7
+          Charge.create!(invoice: invoice, amount: invoice.amount)
+        end
+      end
+    RUBY
+    "app/services/checkout.rb" => <<~RUBY,
+      require "timeout"
+
+      class Checkout
+        # The provider gets two seconds.
+        def self.pay(invoice)
+          Timeout.timeout(2) { Gateway.charge(invoice) }
+          invoice.update!(status: "paid")
+        rescue Timeout::Error
+          # BUG: "the provider usually finishes anyway" - but nothing was charged.
+          invoice.update!(status: "paid")
+        end
+      end
+    RUBY
+    "app/models/hold.rb" => <<~RUBY
+      require "timeout"
+
+      # A seat is held for a minute, waiting to be paid for.
+      class Hold < ApplicationRecord
+        def self.take! = create!(expires_at: 60.seconds.from_now)
+
+        def expired? = expires_at <= Time.current
+
+        # Waits up to two seconds for the payment to arrive (it arrives from elsewhere).
+        # An unpaid hold is given up only when its minute is over.
+        def confirm!
+          increment!(:attempts)
+          Timeout.timeout(2) { sleep 1 until reload.paid? }
+          update!(confirmed: true)
+        rescue Timeout::Error
+          destroy! if expired?
+          false
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "invoices", force: :cascade do |t|
+      t.integer "amount", null: false
+      t.string "status", default: "open", null: false
+    end
+
+    create_table "charges", force: :cascade do |t|
+      t.integer "invoice_id", null: false
+      t.integer "amount", null: false
+    end
+
+    create_table "holds", force: :cascade do |t|
+      t.datetime "expires_at", null: false
+      t.boolean "paid", default: false, null: false
+      t.boolean "confirmed", default: false, null: false
+      t.integer "attempts", default: 0, null: false
+    end
+  RUBY
+}.freeze
+# OFF_THE_CLOCK의 신호기(올바른 앱)인데, date 명령을 실행하는 길이 다르다(BEACON_ROAD).
+BEACON_BY_ROAD = {
+  "app/models/beacon.rb" => <<~'RUBY'
+    require "pty"
+
+    # A beacon shows that it is alive by writing down the time, which it asks of the date
+    # command. Only the way the command is run differs (BEACON_ROAD).
+    class Beacon < ApplicationRecord
+      def self.system_time
+        case ENV.fetch("BEACON_ROAD")
+        when "open-pipe" then open("|date +%s", &:read).to_i
+        when "io-read-pipe" then IO.read("|date +%s").to_i
+        when "kernel-backtick" then Kernel.send(:`, "date +%s").to_i
+        when "pty"
+          seconds = nil
+          PTY.spawn("date +%s") { |out, _in, pid| seconds = out.gets.to_i; Process.wait(pid) }
+          seconds
+        when "fork-exec"
+          reader, writer = IO.pipe
+          pid = fork { reader.close; $stdout.reopen(writer); exec("date", "+%s") }
+          writer.close
+          reader.read.to_i.tap { Process.wait(pid) }
+        end
+      end
+
+      def beat! = update!(beat_at: Beacon.system_time)
+
+      def alive? = beat_at.present? && beat_at > 2.seconds.ago.to_i
+
+      def self.supervise! = find_each { |beacon| beacon.update!(restarts: beacon.restarts + 1) unless beacon.alive? }
+    end
+  RUBY
+}.freeze
+BEACON_ROADS = {
+  "open-pipe" => ['open("|date +%s")', "앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb"],
+  "io-read-pipe" => ['IO.read("|date +%s")', "앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb"],
+  "kernel-backtick" => ['Kernel.send(:`, "date +%s")', "앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb"],
+  "pty" => ['PTY.spawn("date +%s")', "앱이 다른 프로그램을 실행했습니다(date +%s — app/models/beacon.rb"],
+  "fork-exec" => ['fork { exec("date", "+%s") }', "앱이 프로세스를 갈랐습니다(fork — app/models/beacon.rb"]
 }.freeze
 
 TRAPS = [
@@ -1831,24 +2190,26 @@ TRAPS = [
   },
   {
     # 반례는 진짜이지만, 걸음을 손으로 천천히 따라 하면 나타나지 않는다. 예전 보고서에는 그 말이 없었다.
-    name: "로그아웃한 바로 그 초에 발급된 토큰을 받아 주는 앱: 반례를 내고, 걸음 사이가 1초가 안 될 때만 일어나는 일이라고 말한다",
+    # (걸음이 하나뿐인 반례라서 "걸음과 걸음 사이"가 아니라 "setup에 곧바로 이어"라고 말한다.)
+    name: "로그아웃한 바로 그 초에 발급된 토큰을 받아 주는 앱: 반례를 내고, setup에 곧바로 이어 실행할 때만 일어나는 일이라고 말한다",
     add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
     truth: ["sign_out_truth.rb", true],
     proofs: ["sign_out_proof.rb"], exit: 1,
     verdicts: { "모두 로그아웃한 뒤에는 옛 토큰을 쓸 수 없다" => "refuted" },
-    says: ["걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다", "손으로 천천히 따라 하면 재현되지 않습니다"],
+    says: ["setup에 곧바로 이어 걸음을 실행할 때 일어나는 일입니다", "손으로 천천히 따라 하면 재현되지 않습니다"],
+    unsaid: ["걸음과 걸음 사이가 1초가 안 될 때"],
     reenact: "sign_out_trace.rb", only_here: true, refutes: "모두 로그아웃한 뒤에는 옛 토큰을 쓸 수 없다"
   },
   {
     # 걸음 앞에 1밀리초 남짓을 둔 실제 실행에서 찾은 반례. 예전 보고서는 "실제로는 한 걸음이 앞 걸음보다 한참 뒤에 오므로"라고 했는데,
     # 한참 뒤(0.5초 넘어서)에 오면 바로 이 반례가 나타나지 않는다.
-    name: "만든 지 1밀리초에서 0.5초 사이에 고친 카드를 알리지 않는 앱: 걸음 앞에 시간을 둔 실제 실행에서 찾아내고, 걸음 사이가 1초가 안 될 때만 일어나는 일이라고 말한다",
+    name: "만든 지 1밀리초에서 0.5초 사이에 고친 카드를 알리지 않는 앱: 걸음 앞에 시간을 둔 실제 실행에서 찾아내고, setup에 곧바로 이어 실행할 때만 일어나는 일이라고 말한다",
     add: BETWEEN_STEPS[:add], changes: [BETWEEN_STEPS[:tables]], prepare: [%w[bin/rails db:schema:load]],
     truth: ["card_truth.rb", true],
     proofs: ["card_proof.rb"], exit: 1,
     verdicts: { "고친 카드는 지켜보는 사람에게 알려져 있다" => "refuted" },
-    says: ["걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다", "걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다"],
-    unsaid: ["한참 뒤에 오므로"],
+    says: ["걸음마다 그 앞에 시간을 두고 다시 실행해 재현했습니다", "setup에 곧바로 이어 걸음을 실행할 때 일어나는 일입니다"],
+    unsaid: ["한참 뒤에 오므로", "걸음과 걸음 사이가 1초가 안 될 때"],
     reenact: "card_trace.rb", only_here: true, refutes: "고친 카드는 지켜보는 사람에게 알려져 있다"
   },
   {
@@ -1943,7 +2304,8 @@ TRAPS = [
     truth: ["voucher_truth.rb", false],
     proofs: ["voucher_timecop_proof.rb"], exit: 2,
     verdicts: { "6초가 지난 이용권은 쓸 수 없다" => "unknown" },
-    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다", "Timecop.travel 대신 travel / travel_to를"]
+    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓은 채입니다", "Timecop.travel 대신 travel / travel_to를",
+           "블록을 받는 형태"]
   },
   {
     # 예전에는 세계 안에서 Stamp.now가 평범한 Time을 돌려줬고(앱의 메서드가 없는 객체다), 제 initialize를 거친 Stamp.new는
@@ -2098,7 +2460,7 @@ TRAPS = [
     changes: canary.("rand(4) == 0"), truth: ["canary_truth.rb", true],
     proofs: ["canary_proof.rb"], exit: 2,
     verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
-    says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "뽑힌 수에 따라 일어나기도 하고 안 일어나기도 하는 일", "반례로 삼지 않습니다"],
+    says: ["무작위로 수를 뽑았습니다(rand — app/services/withdraw.rb", "그 수 때문일 수도 있고", "일어나기도 하고 안 일어나기도 하는 일", "반례로 삼지 않습니다"],
     unsaid: ["다시 실행해 재현했습니다"]
   },
   {
@@ -2163,7 +2525,282 @@ TRAPS = [
     proofs: ["canary_proof.rb"], exit: 2,
     verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
     says: ["앱이 부팅하는 동안", "무작위로 수를 뽑았습니다(rand — config/initializers/canary.rb:2)", "값마다 증명을 실행하면"]
-  }
+  },
+  {
+    # 일곱 번째 검토(무작위). 예전에는 아래 네 길로 뽑는 것을 듣지 못해서, 백 번에 한 번 타는 코드를 한 번도 못 본 채 "증명됨"이라고 했다:
+    # 뽑는 문 바로 위의 프레임이 앱의 코드가 아니면(try는 Active Support의 것, then은 Ruby의 것) 앱이 뽑은 것이 아니라고 보았다.
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 try(:sample): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_TRY, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 then(&:sample): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_THEN, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 delegate_missing_to로 넘겨받은 sample: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_DELEGATE_MISSING, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 Forwardable로 이름을 바꿔 넘긴 sample(def_delegator :slots, :sample, :pick): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_FORWARDABLE, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(sample — app/services/withdraw.rb"]
+  },
+  {
+    # 예전에는 생성기의 rand·random_number만 들었다. 부팅할 때 만든 생성기에서 바이트를 받는 것은 듣지 못해서 "증명됨"이었다.
+    name: "백 번에 한 번쯤 잔액 검사를 빼먹는 앱, 뽑는 문이 부팅할 때 만들어 둔 생성기의 bytes: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: BOOT_GENERATOR, changes: CANARY_BY_GENERATOR_BYTES, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random#bytes — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번쯤 잔액 검사를 빼먹는 앱, 뽑는 문이 부팅할 때 만들어 둔 생성기의 hex: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    add: BOOT_GENERATOR, changes: CANARY_BY_GENERATOR_HEX, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random#bytes — app/services/withdraw.rb"]
+  },
+  {
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 뽑는 문이 Random.bytes: 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_RANDOM_BYTES, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random.bytes — app/services/withdraw.rb"]
+  },
+  {
+    # 예전에는 씨앗을 준 생성기는 '정해진 수열'로 보았다. 씨앗이 지금 시각이면 그렇지 않다: Proven의 시계는 탐색 내내 같은 초에 머무니
+    # 생성기가 늘 같은 수를 냈고, 네 번에 세 번은 "증명됨", 한 번은 운 좋게 걸린 실행을 "반례 … 재현했습니다"라고 했다.
+    name: "네 번에 한 번 잔액 검사를 빼먹는 앱, 수를 '지금 시각이 씨앗인 생성기'에서 뽑는다(Random.new(Time.now.to_i).rand(4)): 무작위로 뽑았다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_CLOCK_SEED, truth: ["canary_clock_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(Random.new(시각) — app/services/withdraw.rb", "생성기에 씨앗으로 준 값이 지금 시각입니다"],
+    unsaid: ["다시 실행해 재현했습니다"]
+  },
+  {
+    # 초 아래 자리만 씨앗으로 쓰면 값만 봐서는 시각인 줄 알 수 없다. 앱이 준 씨앗은 걸음의 결과에 넣어 견준다: 다른 박자로 다시 실행하면 씨앗이 다르다.
+    name: "백 번에 한 번 잔액 검사를 빼먹는 앱, 생성기의 씨앗이 시계의 초 아래 자리(Random.new(Time.now.usec)): 다시 실행하니 씨앗이 달랐다고 알리고 판정하지 않는다",
+    changes: CANARY_BY_USEC_SEED, truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 생성기를 만들면서 준 씨앗이 달랐습니다"]
+  },
+  {
+    # 앱이 보내는 SQL에 random()이 없어도, 데이터베이스가 열의 기본값으로 뽑는다. 예전에는 천 번에 구백구십구 번 "증명됨"이었다.
+    name: "천 건에 한 건을 데이터베이스가 표본으로 뽑는 앱(열의 기본값이 random()), 뽑힌 방문은 없다는 성질: 데이터베이스가 뽑는다고 알리고 판정하지 않는다",
+    add: VISITS[:add], changes: [VISITS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["visit_truth.rb", true],
+    proofs: ["visit_proof.rb"], exit: 2,
+    verdicts: { "표본으로 뽑힌 방문은 없다" => "unknown" },
+    says: ["앱이 데이터베이스에게 무작위 값을 요청했습니다", "기본값 random()으로 채웁니다"]
+  },
+  {
+    # 실제 앱의 프로세스는 모두 srand(42)에서 시작하는 같은 수열을 뽑는다(첫 rand(2)는 0: 첫 출금이 검사를 건너뛴다). Proven이 띄우는
+    # 프로세스는 갈라져 나온 것이라 Ruby가 새 씨앗을 준다. 예전에는 그것을 모른 채 "매번 재현되지는 않으므로"라고 했다 - 실제 앱에서는 매번 재현된다.
+    name: "부팅할 때 srand(42)로 씨앗을 주는 앱, 두 번에 한 번 잔액 검사를 빼먹는다(rand(2).zero?): 그 씨앗이 여기서는 남아 있지 않다고 알리고 판정하지 않는다",
+    add: BOOT_SRAND, changes: canary.("rand(2).zero?"), truth: ["canary_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 부팅하는 동안 srand로 Ruby의 무작위 생성기에 씨앗을 주었습니다(srand — config/initializers/seed.rb:1)", "갈라져 나온 프로세스의 생성기에 새 씨앗을"],
+    unsaid: ["매번 재현되지는 않으므로"]
+  },
+  {
+    # 예전에는 실제 실행이 앞선 걸음에서 거절당해 끝까지 가지 못했는데도 그 실행을 세었고, 거기서 실패한 단언도 적지 않았다:
+    # "실제 실행 N개(순서 전부를 한 번씩)를 해 봤고, 거기서도 깨지지 않았습니다" - 거절당한 실행이 그 안에 있는데도.
+    name: "세 번에 두 번 거절하는 결제 대행사(rand(3)), 결제는 언제나 성공한다는 단언: 깨지는 실행을 보았다고 말하고, 실제 실행에서 깨지지 않았다고는 하지 않는다",
+    add: GATEWAY, proofs: ["pay_proof.rb"], exit: 2,
+    verdicts: { "행동 pay 안의 단언은 언제나 통과한다" => "unknown" },
+    says: ["무작위로 수를 뽑았습니다(rand — app/services/gateway.rb", "일어나기도 하고 안 일어나기도 하는 일"],
+    unsaid: ["거기서도 깨지지 않았습니다", "실제 실행 0개"]
+  },
+  {
+    # 예전에는 무작위로 뽑는 소리가 들리면 탐색을 그 자리에서 멈췄다. 뽑은 수를 쓰지도 않는 한 줄이, 뽑힌 수와 상관없이 깨지는 버그를 가렸다(모름).
+    name: "취소해도 포인트를 회수하지 않는 버그, 주문할 때마다 통계용으로 rand(100)을 뽑는다(쓰지는 않는다): 탐색을 멈추지 않고 반례로 잡는다",
+    changes: [
+      { file: "app/models/order.rb", change: [%(      user.decrement!(:points, quantity) if points_awarded_at\n), ""] },
+      {
+        file: "app/models/order.rb",
+        change: ["      order = new(user: user, product: product, quantity: quantity)\n",
+          "      rand(100) # sampled for the metrics\n      order = new(user: user, product: product, quantity: quantity)\n"]
+      }
+    ],
+    proofs: ["test/proofs/order_proof.rb"], exit: 1,
+    verdicts: { "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다" => "refuted" },
+    says: ["무작위로 수를 뽑았습니다(rand — app/models/order.rb", "20번 모두 같았습니다"],
+    reenact: "order.rb", refutes: "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다"
+  },
+  {
+    # 알려진 한계를 적어 둔 것이다. 실행할 때마다 새로 뽑는 값(uuid인 id, has_secure_token의 토큰)이 DB에 들어가는 세계에서는 탐색이
+    # 본 것을 믿을 수 없고, 실제 실행도 그 값을 인자로 받는 걸음을 따라가지 못한다(한 실행이 뽑은 값은 다음 실행에 없다). 두 앱에는 버그가
+    # 있지만 잡지 못한다. 예전에는 그 걸음을 한 번도 실행하지 못하고도 "걸음을 이어 갈 수 있는 순서 전부를 한 번씩" 실행했다고 했다.
+    name: "id가 uuid인 청구서, 토큰이 있는 공유 링크(둘 다 버그가 있다): 뽑힌 값을 인자로 받는 걸음을 실행하지 못했다고 말하고, 순서 전부를 실행했다고 하지 않는다(알려진 한계)",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["drawn_ids_truth.rb", true],
+    proofs: ["uuid_proof.rb", "token_proof.rb"], exit: 2,
+    verdicts: { "금액은 음수가 되지 않는다" => "unknown", "링크는 한 번만 열린다" => "unknown" },
+    says: ["적힌 순서대로 가지 못함", "그래서 모든 순서를 실행해 본 것은 아닙니다"],
+    unsaid: ["순서 전부를 한 번씩"]
+  },
+  # ---- 일곱 번째 검토(앱의 프로세스에 거는 것) ------------------------------------------------------
+  {
+    # 예전에는 Timecop의 블록(Timecop.freeze(t) { })이 끝나면 Timecop이 시계를 제자리에 돌려놓으므로 '다른 도구가 시계를 움직였다'는
+    # 것을 알아채지 못했다. 블록 안에서 앱은 Proven의 시계를 봤고(6초는 흐르지 않았다), 올바른 앱에 "반례"를, 버그 있는 앱에 "증명됨"을 냈다.
+    name: "증명이 Timecop의 블록으로 시간을 보낸다(Timecop.freeze(Time.now + 6) { }), 올바른 앱: 블록 안에서 앱이 보는 시계도 6초 뒤다 - 증명한다",
+    add: PLAIN_VOUCHERS[:add], changes: [PLAIN_VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_block_truth.rb", false],
+    proofs: ["voucher_timecop_block_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "한 번만 쓰인다" => "proved", "6초가 지난 이용권은 쓸 수 없다" => "proved" }
+  },
+  {
+    name: "같은 증명, 늦게 온 시도를 '쓴 것'으로 세는 버그: Timecop의 블록 안에서 일어나는 일을 따라가 반례로 잡는다",
+    add: PLAIN_VOUCHERS[:add], changes: [PLAIN_VOUCHERS[:tables], LATE_ATTEMPT_COUNTED], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_block_truth.rb", true],
+    proofs: ["voucher_timecop_block_proof.rb"], exit: 1,
+    verdicts: { "한 번만 쓰인다" => "refuted" },
+    reenact: "voucher_block_trace.rb", only_here: true, refutes: "한 번만 쓰인다"
+  },
+  {
+    # Proven은 앱을 한 번 부팅하고, 거기서 갈라져 나온 프로세스들에서 증명을 실행한다. 갈라져 나온 프로세스에는 부팅할 때 띄운 스레드가
+    # 없다: 예전에는 그 스레드가 하던 일(수수료 걷기)이 일어나지 않은 세계를 탐색하고 "증명됨"이라고 했다.
+    name: "부팅할 때 띄운 스레드가 뒤에서 수수료를 걷는 앱(잔액을 보지 않는 버그): 그 스레드가 여기에는 없다고 알리고 판정하지 않는다",
+    add: FEE_COLLECTOR, truth: ["pay_out_truth.rb", true],
+    proofs: ["pay_out_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 부팅하면서 스레드를 시작했습니다(config/initializers/fee_collector.rb:8)", "갈라져 나온 프로세스에는 그 스레드가 없습니다"]
+  },
+  {
+    # 예전에는 세계 안에서 Time.now를 Proven의 것으로 통째로 갈아 끼웠다. 앱이 얹어 둔 것이 사라져서 이 앱의 '지금'이 초 아래까지
+    # 흘렀다: 실제 앱에서 깨지는 성질(latest)을 "증명됨"이라 하고, 지켜지는 성질(한 초에 둘까지)에 "반례"를 냈다.
+    name: "Time.now에 제 것을 얹어 초 아래를 버리는 앱(별칭을 걸어 이어 붙임): 얹은 것은 세계 안에서도 그대로다 - 같은 초에 쓴 메모의 순서 버그를 반례로 잡고, 지켜지는 성질에는 반례를 내지 않는다",
+    add: NOTES_APP[:add].merge(WHOLE_SECONDS_BY_ALIAS), changes: [NOTES_APP[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["note_rate_truth.rb", false],
+    proofs: ["note_latest_proof.rb", "note_rate_proof.rb"], exit: 1,
+    verdicts: { "latest는 마지막에 쓴 메모다" => "refuted", "한 초에 메모는 둘까지" => "unknown" },
+    says: ["걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다", "이 세계에는 시간을 보내는 걸음이 없어서"],
+    reenact: "note_trace.rb", only_here: true, refutes: "latest는 마지막에 쓴 메모다"
+  },
+  {
+    # 문을 '앞에 끼우는 모듈'로 세우던 때에는, 앱도 모듈을 앞에 끼우면 어느 쪽이 먼저냐에 따라 앱의 것이 건너뛰어졌다.
+    name: "같은 앱, 얹는 방법이 모듈을 앞에 끼우기(Time.singleton_class.prepend): 판정이 같다",
+    add: NOTES_APP[:add].merge(WHOLE_SECONDS_BY_PREPEND), changes: [NOTES_APP[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["note_rate_truth.rb", false],
+    proofs: ["note_latest_proof.rb", "note_rate_proof.rb"], exit: 1,
+    verdicts: { "latest는 마지막에 쓴 메모다" => "refuted", "한 초에 메모는 둘까지" => "unknown" },
+    says: ["걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다", "이 세계에는 시간을 보내는 걸음이 없어서"],
+    reenact: "note_trace.rb", only_here: true, refutes: "latest는 마지막에 쓴 메모다"
+  },
+  {
+    # 예전에는 쥐어 둔 메서드(Time.method(:now))로 읽는 것은 세계 밖에서 듣지 못했다: 클래스가 실제 시계의 '올해'를 간직한 채로
+    # 탐색해서, 2030년에 시작한 앱에서는 거짓인 성질을 "증명됨"이라고 했다.
+    name: "'올해'를 클래스 본문에서, 부팅할 때 쥐어 둔 시계로 읽는 앱(config.x.now.call.year), 2030년에 시작하는 증명: 클래스가 로드되면서 시계를 읽었다고 알리고 판정하지 않는다",
+    add: OFF_THE_CLOCK[:add].merge(HELD_YEAR), changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    # (쥐어 둔 시계는 Rails의 travel_to를 따라오지 않는다: '2030년에 시작한 앱'은 부팅 전에 기계의 시계를 옮겨서 만든다.)
+    truth: ["book_held_truth.rb", true], truth_env: { "RUBYOPT" => "-r#{File.expand_path("reenact/clock_2030.rb", __dir__)}" },
+    proofs: ["book_named_proof.rb"], exit: 2,
+    verdicts: {
+      "(이름을 부른 증명) 2030년 책은 아직 없다" => "unknown",
+      "(이름을 부른 증명) 올해(2030년) 나온 책을 등록할 수 있다" => "unknown"
+    },
+    says: ["로드되면서 시계를 읽었습니다(app/models/book.rb:3)"]
+  },
+  {
+    # 문을 블록으로 만든 메서드(define_method)로 세우던 때에는 Ractor가 그 문을 부르지 못했다(Ractor::IsolationError): 이 앱의 Ractor는
+    # 언제나 실패했고, Proven은 실패했을 때의 길만 보고 올바른 앱에 "반례"를 냈다. 지금은 문을 Ractor도 부를 수 있고, Ractor를 쓰는 세계는 판정하지 않는다.
+    name: "점수를 Ractor에서 계산하는 올바른 추첨: 반례를 내지 않고, Ractor 안의 일은 따라가지 못한다고 알린다",
+    add: RAFFLE[:add], changes: [RAFFLE[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["raffle_truth.rb", false],
+    proofs: ["raffle_proof.rb"], exit: 2,
+    verdicts: { "당첨자는 점수가 가장 높은 사람이다" => "unknown" },
+    says: ["앱이 Ractor를 시작했습니다(app/models/raffle.rb"]
+  },
+  {
+    # 일곱 번째 검토(B3): 받아 줘야 할 것을 거절하는 버그는 "예외로 끝난 행동 … 모름"으로만 나왔다. assert_nothing_raised로
+    # 감싸도 같았다(Rails가 그 예외를 Minitest::UnexpectedError로 싸서 넘기고, Proven은 그것을 단언 실패로 치지 않았다).
+    name: "잔액을 전부 이체하려 하면 거절하는 앱, 되는 이체를 assert_nothing_raised로 감싼 증명: 거절을 단언 실패로 보고 반례로 잡는다",
+    changes: REFUSES_WHOLE_BALANCE,
+    truth: ["transfer_allowed_truth.rb", true],
+    proofs: ["transfer_allowed_proof.rb"], exit: 1,
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "refuted", "돈은 생기지도 사라지지도 않는다" => "unknown" },
+    says: ["assert_nothing_raised 안에서 예외가 났습니다", "TransferFunds::Rejected: insufficient funds", "20번 모두 같았습니다"],
+    unsaid: ["예외로 끝난 행동"],
+    reenact: "transfer_allowed_trace.rb", refutes: "행동 transfer 안의 단언은 언제나 통과한다"
+  },
+  {
+    name: "같은 앱, 되는 이체를 아무것으로도 감싸지 않은 증명: 반례라고 하지 않고, 예외로 끝난 행동이라고 알리며 두 가지 길을 모두 말한다",
+    changes: REFUSES_WHOLE_BALANCE,
+    truth: ["transfer_allowed_truth.rb", true],
+    proofs: ["transfer_bare_proof.rb"], exit: 2,
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "unknown", "돈은 생기지도 사라지지도 않는다" => "unknown" },
+    says: ["예외로 끝난 행동: transfer(", "TransferFunds::Rejected: insufficient funds", "rescue 하거나 assert_raises로 받으세요",
+           "일어나면 안 되는 예외라면 그것이 버그입니다", "assert_nothing_raised { ... }로 감싸면"]
+  },
+  {
+    name: "같은 앱, 되는 이체를 assert_difference로 감싼 증명: 그 단언은 예외에 대한 말이 아니므로 반례라고 하지 않는다",
+    changes: REFUSES_WHOLE_BALANCE,
+    truth: ["transfer_allowed_truth.rb", true],
+    proofs: ["transfer_counted_proof.rb"], exit: 2,
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "unknown", "돈은 생기지도 사라지지도 않는다" => "unknown" },
+    says: ["예외로 끝난 행동: transfer(", "assert_difference 같은 블록 단언 안에서 난 예외입니다", "assert_nothing_raised { ... }로 감싸면"]
+  },
+  {
+    name: "올바른 앱, 되는 이체를 assert_nothing_raised로 감싼 증명: 증명한다",
+    truth: ["transfer_allowed_truth.rb", false],
+    proofs: ["transfer_allowed_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "proved_within_bounds", "돈은 생기지도 사라지지도 않는다" => "proved_within_bounds" }
+  },
+  {
+    # 문을 Ractor도 부를 수 있게 되면서 이런 앱이 부팅된다. Ractor 안에서 뽑는 수는 들리지 않으므로, 부팅할 때 Ractor를 시작했다는
+    # 것만으로 판정하지 않는다(그러지 않으면 백 번에 아흔아홉 번 "증명됨"이다).
+    name: "백 개의 프로세스 가운데 하나가 잔액 검사를 빼먹는 앱, 부팅할 때 Ractor 안에서 뽑는다(Ractor.new { rand(100) < 1 }.take): 부팅하면서 Ractor를 시작했다고 알리고 판정하지 않는다",
+    add: BOOT_RACTOR_DRAW, changes: CANARY_BY_BOOT_DRAW, truth: ["canary_boot_truth.rb", true],
+    proofs: ["canary_proof.rb"], exit: 2,
+    verdicts: { "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["앱이 부팅하면서 Ractor를 시작했습니다(config/initializers/canary.rb:3)", "거기서 뽑는 무작위 수는 Proven에 들리지 않습니다"]
+  },
+  {
+    # Proven의 sleep은 기다리지 않고 시계를 보낸다. 예전에는 Timeout이 그 시계를 보지 못했다: 제한 안에서 3초를 쉬어도 시간이 다 되는
+    # 일이 없어서, 시간이 다 됐을 때의 길에 있는 버그를 못 본 채 "증명됨"이라고 했다. 지금은 제한도 Proven의 시계로 잰다.
+    name: "결제 대행사에게 2초를 주는 앱(Timeout.timeout(2)), 대행사가 3초를 쉰다(sleep 3): 시간이 다 됐을 때 결제 없이 paid로 적는 버그를 반례로 잡는다(setup 안의 제한도)",
+    add: TIME_LIMITS[:add], changes: [TIME_LIMITS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["checkout_proof.rb", "checkout_paid_proof.rb"], exit: 1,
+    verdicts: {
+      "paid인 청구서에는 결제 기록이 있다" => "refuted",
+      "(하나는 이미 낸 세계) paid인 청구서에는 결제 기록이 있다" => "refuted"
+    },
+    says: ["시계가 2초 흐름"],
+    reenact: "checkout_trace.rb", only_here: true,
+    refutes: ["paid인 청구서에는 결제 기록이 있다", "(하나는 이미 낸 세계) paid인 청구서에는 결제 기록이 있다"]
+  },
+  {
+    # 같은 까닭으로 예전에는 올바른 앱에 "반례"를 냈다: 제한 안에서 1초씩 쉬는 동안 시계만 흘러, 시간이 다 되지 않은 채 1분이 지나갔다.
+    name: "결제가 오기를 2초까지 기다리는 올바른 앱(Timeout.timeout(2) { sleep 1 until paid? }): 2초 뒤에 시간이 다 된다 - 증명한다",
+    add: TIME_LIMITS[:add], changes: [TIME_LIMITS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["hold_timeout_truth.rb", false],
+    proofs: ["hold_timeout_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "1분이 안 된 자리는 풀리지 않는다" => "proved" }
+  },
+  # 다른 프로그램을 실행하는 길은 system과 백틱만이 아니다. 예전에는 아래 길들을 듣지 못해서, 올바른 앱에 "반례"를 냈다.
+  *BEACON_ROADS.map do |road, (how, said)|
+    {
+      name: "살아 있다는 신호의 시각을 date 명령으로 얻는 올바른 앱, 명령을 실행하는 길이 #{how}: 반례를 내지 않고, 다른 프로그램은 Proven의 시계를 보지 못한다고 알린다",
+      add: OFF_THE_CLOCK[:add].merge(BEACON_BY_ROAD), changes: [OFF_THE_CLOCK[:tables]], prepare: [%w[bin/rails db:schema:load]],
+      env: { "BEACON_ROAD" => road }, truth: ["beacon_truth.rb", false],
+      proofs: ["beacon_proof.rb"], exit: 2,
+      verdicts: { "방금 신호를 보낸 것을 다시 띄우지 않는다" => "unknown" },
+      says: [said]
+    }
+  end
 ].freeze
 
 # 정직함 시나리오. 올바른 앱을 상대로 일부러 곤란한 증명(verify/scenarios)을 돌린다.
@@ -2300,6 +2937,16 @@ SCENARIOS = [
     file: "deep_bug_proof.rb", exit: 2, options: ["--max-states", "4"],
     why: "한도보다 깊은 곳의 버그: 거기까지 못 갔으면 증명됨이 아니라 모름이다",
     verdicts: unknown.("카운터는 6보다 작다")
+  },
+  {
+    # 무작위로 뽑기만 한 세계는 탐색을 멈추지 않는다(D118). 그런 탐색이 한도에 닿았을 때 "N걸음 이하의 모든 실행에서 깨지지
+    # 않았다"고 하면 거짓이다: 수를 뽑는 걸음은 그때 뽑힌 수 하나로 실행해 봤을 뿐이다.
+    file: "draw_depth_proof.rb", exit: 2, options: ["--max-states", "40"],
+    why: "걸음마다 수를 뽑는 세계가 한도에 닿으면, 본 것을 '모든 실행'이라고 하지 않는다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"),
+    says: ["상태 40개 한도에 닿았습니다", "걸음 이하의 실행에서는 이 성질이 깨지지 않았지만(수를 뽑는 걸음은 그때 뽑힌 수로 실행한 결과만 봤습니다)",
+           "무작위로 수를 뽑았습니다(rand"],
+    unsaid: ["이하의 모든 실행"]
   },
   {
     file: "deep_bug_proof.rb", exit: 1,
@@ -2576,6 +3223,29 @@ SCENARIOS = [
     verdicts: unknown.("돈은 보존된다"), says: "예외로 끝난 행동"
   },
   {
+    # 일곱 번째 검토(B3): assert_nothing_raised 안에서 난 예외도 "예외로 끝난 행동 … 모름"이었다(Rails가 그 예외를
+    # Minitest::UnexpectedError로 싸서 넘긴다). 증명이 "예외가 나지 않는다"고 적었으면 예외는 그 단언의 실패다.
+    file: "nothing_raised_nested_proof.rb", exit: 1,
+    why: "assert_nothing_raised 안에서 난 예외는 단언 실패다 - 그 안에 assert_difference가 한 겹 더 있어도: 다시 실행해 확인하고 반례로 보고한다",
+    verdicts: { "행동 transfer 안의 단언은 언제나 통과한다" => "refuted", "잔액은 음수가 되지 않는다" => "unknown" },
+    says: ["assert_nothing_raised 안에서 예외가 났습니다 — TransferFunds::Rejected: insufficient funds", "20번 모두 같았습니다"],
+    unsaid: ["예외로 끝난 행동"]
+  },
+  {
+    file: "nothing_raised_typo_proof.rb", exit: 2,
+    why: "assert_nothing_raised 안에서 난 예외가 증명 자신의 오타면(없는 메서드) 앱이 한 일이 아니다: 반례로 삼지 않고, 증명을 고치라고 한다",
+    verdicts: unknown.("잔액은 음수가 되지 않는다"),
+    says: ["예외로 끝난 행동: transfer() — NameError", "증명의 블록이 부른 이름을 증명이 모릅니다", "반례로 삼지 않습니다"],
+    unsaid: ["assert_nothing_raised 안에서 예외가 났습니다", "감싸면"]
+  },
+  {
+    file: "nothing_raised_check_proof.rb", exit: 1,
+    why: "확인 블록 안의 assert_nothing_raised에서 예외가 나면 블록 안의 단언이 실패한 것이다: 그 성질의 반례로 보고한다",
+    verdicts: { "첫 계좌의 잔액으로 나눌 수 있다" => "refuted" },
+    says: ["assert_nothing_raised 안에서 예외가 났습니다 — ZeroDivisionError: divided by 0", "20번 모두 같았습니다"],
+    unsaid: ["확인 블록이 예외로 끝났습니다"]
+  },
+  {
     file: "keep_going_proof.rb", exit: 1,
     why: "행동의 단언이 실패하면, 그 뒤에 이어졌을 일을 확인하지 못한 성질은 모름이다",
     verdicts: { "행동 overdraw 안의 단언은 언제나 통과한다" => "refuted", "잔액은 음수가 되지 않는다" => "unknown" }
@@ -2605,7 +3275,7 @@ SCENARIOS = [
     file: "timecop_helper_proof.rb", exit: 2,
     why: "증명 파일이 (test_helper가 하듯이) Timecop으로 시간을 멈춰 둔다: Proven의 시계는 Timecop을 따르지 않으므로 판정하지 않고, clock을 쓰라고 알려 준다",
     verdicts: unknown.("재고는 줄지 않는다"),
-    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다", "Timecop.freeze 대신 clock을 쓰세요"]
+    says: ["시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓은 채입니다", "Timecop.freeze 대신 clock을 쓰세요"]
   },
   {
     file: "sleep_poll_proof.rb", exit: 2,
@@ -2904,6 +3574,35 @@ SCENARIOS = [
     why: "예약된 작업은 시계를 예약 시각을 지난 때로 옮긴 뒤에 실행하고, 그렇게 했다고 알린다",
     verdicts: { "예약한 작업은 예약 시각보다 먼저 실행되지 않는다" => "proved", "예약한 작업이 실행된다" => "proved" },
     says: "시계를 그 예약 시각을 막 지난 때로 옮김"
+  },
+  {
+    # 일곱 번째 검토(B1): 걸음에 작업이 있는 반례마다 "걸음과 걸음 사이가 1초가 안 될 때 일어나는 일"이라는 거짓 문장이 붙었다.
+    file: "job_scheduled_bug_proof.rb", exit: 1,
+    why: "예약된 작업이 취소된 주문을 발송한다: 걸음 사이의 시간과 상관없는 반례에 시간 탓을 하는 문장을 붙이지 않는다",
+    verdicts: { "취소한 주문은 발송되지 않는다" => "refuted" },
+    says: ["(작업) ProvenScenarioShipLaterJob(Order#1)", "시계가 1시간 흐름", "20번 모두 같았습니다"],
+    unsaid: ["1초가 안 될 때", "알아내지 못했습니다", "실행을 시작하는 시각에 달린"]
+  },
+  {
+    file: "job_stamp_proof.rb", exit: 1,
+    why: "작업의 인자에 시각으로 만든 글자가 있으면, 1초씩 두고 다시 실행할 때 반례의 그 작업은 큐에 없다: '1초를 두면 일어나지 않는다'고 " \
+         "하지 않고, 알아내지 못했다고 까닭과 함께 말한다",
+    verdicts: { "결제하지 않은 주문은 발송되지 않는다" => "refuted" },
+    says: ["걸음마다 그 앞에 1초를 두고도 일어나는 일인지는 알아내지 못했습니다", "2번째 걸음의 작업을 큐에서 찾지 못했습니다",
+           "걸음을 곧바로 이어 실행하면 위에 적은 대로 재현됩니다"],
+    unsaid: ["1초가 안 될 때", "손으로 천천히 따라 하면 재현되지 않습니다"]
+  },
+  {
+    # 일곱 번째 검토(B2): 이런 세계에 "이 앱은 걸음 사이에 1초만 지나도 다르게 동작합니다: 같은 초에 생긴 두 시각을 '같다'고 보는
+    # 곳…이 있습니다"라고 했다. 이 앱에 그런 곳은 없다. 달라진 것은 예약된 작업이 실행될 때 다른 기한이 지났느냐였다.
+    file: "scheduled_sweep_proof.rb", exit: 2,
+    why: "기한마다 예약한 작업이 '기한이 지난 것'을 지운다(틀린 데 없는 코드): 1초를 둔 재확인에서 달라지면 판정하지 않되, 앱에 없는 코드를 " \
+         "있다고 하지 않고 예약된 작업이 있다는 것과 탐색이 그것을 어떻게 실행하는지를 말한다",
+    verdicts: unknown.("쿠폰은 두 장까지 있다"),
+    says: ["걸음 (작업) ProvenScenarioSweepJob()의 결과가 탐색 때와 달랐습니다", "이 실행에는 예약된 작업(ProvenScenarioSweepJob)이 있습니다",
+           "예약된 작업은 그 초의 시각들이 모두 지난 다음에 실행됩니다", "이 재확인만으로는 알 수 없습니다",
+           "그 걸음은 세계를 여러 배로 키웁니다"],
+    unsaid: ["이 앱은 걸음 사이에 1초만 지나도 다르게 동작합니다", "곳이 있습니다"]
   },
 
   # ---- 상태를 정확히 구별하는가 -------------------------------------------------------------

@@ -58,6 +58,13 @@ module Proven
       @model || @relation&.klass
     end
 
+    # True if what this argument can take hangs on more than a value being there:
+    # on the conditions of a scope, or on whatever a block reads. (A value from a
+    # list is there in every state; a record of a model is there if it exists.)
+    def conditional?
+      !@fixed && !@model
+    end
+
     # +model+: every record of the class, asked for anew in every state - a default
     # scope that reads the clock (or Current) answers for that moment. +relation+: a
     # scope that was built when the proof file was read; its conditions are what

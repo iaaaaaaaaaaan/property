@@ -78,7 +78,7 @@ module Proven
     # +file_clock+: it read the time of a file. +nap+: it rested for a part of a
     # second. +load_clock+: a class read the clock while it was being loaded, at
     # another time than the world's beginning.)
-    DISTORTED = %i[time_ties database_clock lasting_cache rhythm boot real_clock file_clock nap load_clock].freeze
+    DISTORTED = %i[time_ties database_clock lasting_cache rhythm boot real_clock file_clock nap load_clock deadline].freeze
     # How far into its second (in microseconds) the clock is started for the walks
     # that are to show what the app makes of where in a second it is (see
     # audit_late_starts): past the half, where rounding goes up.
@@ -311,12 +311,21 @@ module Proven
 
         if @candidates.any?
           @stopped ||= "성질이 깨지는 경우가 나와서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
-        elsif @problems.any? || @runtime.troubled?
+        elsif @problems.any? || beyond_chance?
           @stopped ||= "문제가 생겨서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
         else
           return false
         end
         true
+      end
+
+      # Has the app done something the search cannot follow - other than draw a
+      # number? A draw alone does not stop the search: nothing will be called
+      # proved in such a world, but an execution that breaks whatever is drawn is
+      # still to be found, and what the search finds counts only once it has shown
+      # in twenty runs from scratch (see keeps_showing).
+      def beyond_chance?
+        @runtime.unexplorable_jobs.any? || @runtime.unseen.any? { |kind, _| kind != :chance }
       end
 
       def begin_world
@@ -509,9 +518,15 @@ module Proven
         elsif step.is_a?(Runtime::JobStep)
           "예외로 끝난 작업: #{step} — #{outcome.error}: #{outcome.message}#{where}. " \
             "실패한 작업을 실제 큐가 다시 시도할지는 Proven이 알 수 없습니다. 작업 안에서 처리하거나 retry_on / discard_on으로 정해 주세요."
+        elsif outcome.own
+          "예외로 끝난 행동: #{step} — #{outcome.error}: #{outcome.message}#{where}. " \
+            "증명의 블록이 부른 이름을 증명이 모릅니다(오타이거나, 정의하지 않은 도우미입니다). 앱이 한 일이 아니므로 반례로 삼지 않습니다: " \
+            "증명 파일을 고쳐 주세요."
         else
           "예외로 끝난 행동: #{step} — #{outcome.error}: #{outcome.message}#{where}. " \
-            "일어나도 되는 예외라면 행동 블록 안에서 rescue 하세요. 예외로 끊긴 실행이 남긴 상태는 확인하지 않습니다."
+            "일어나도 되는 예외라면 행동 블록 안에서 rescue 하거나 assert_raises로 받으세요. 일어나면 안 되는 예외라면 그것이 버그입니다: " \
+            "예외가 나는 코드를 assert_nothing_raised { ... }로 감싸면, 깨지는 실행을 처음부터 다시 실행해 확인하고 반례로 보고합니다. " \
+            "예외로 끊긴 실행이 남긴 상태는 확인하지 않습니다."
         end
       end
 
@@ -684,6 +699,9 @@ module Proven
         go(@nodes.first)
         load_like_the_search
         keep_pace(AUDIT_PACE)
+        # (Where a rest ends just as a limit is up, the search let the limit be
+        # first. This run lets the rest be first: see Clock#ties.)
+        @clock.ties = :sleeper
         go(@nodes.first)
         @audited = redraw_tokens(deadline) && audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline) &&
           audit_setup
@@ -723,23 +741,6 @@ module Proven
         return @manner unless @manner && @manner[2] == :aligned && path.any?
 
         [*@manner.first(2), @instant.to_i + minute_shift(path.size - 1)].freeze
-      end
-
-      # The steps that can be taken from here, as a pursuit that sets the clock
-      # for each execution hands them on: the next execution begins at another
-      # time, where a job is known by where it stands among the jobs that are the
-      # same but for their times (Runtime#counterpart), not by its key.
-      def placed(steps)
-        return steps unless @manner && @manner[2] == :aligned
-
-        places = Hash.new(0)
-        steps.each do |step|
-          next unless step.is_a?(Runtime::JobStep)
-
-          form = Values.exact(Timeline.timeless(["job", step.job]))
-          step.place = places[form]
-          places[form] += 1
-        end
       end
 
       # Runs the block at the usual pace: what comes out differently there, too,
@@ -797,6 +798,9 @@ module Proven
           problem(:pace,
             "#{pace_text} 같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} #{DISTANCE}",
             path_to(node) + [transition.step])
+        elsif only_the_tie_differs?(node, transition)
+          problem(:deadline, "#{tie_text(@clock.tied)} 같은 상태에서 같은 걸음을 두 가지로 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} #{TIED}",
+            path_to(node) + [transition.step])
         elsif @variants && only_tokens_differ?(node, transition)
           problem(:unrepeatable,
             "브라우저의 세션 id·CSRF 토큰만 새로 뽑은 것으로 바꿔서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} " \
@@ -827,6 +831,30 @@ module Proven
           "시각인지를 값만으로는 구별하지 못합니다. 숨은 상태가 없는 앱이라면 이것이 원인입니다: 그 시각을 초 단위로 적거나 Time.current에서 " \
           "만들어 쓰면 사라집니다.)"
       end
+
+      # The step did not end as in the search. Does it when, where a rest ends just
+      # as a limit is up, the limit is first again, as it was in the search?
+      def only_the_tie_differs?(node, transition)
+        return false unless @clock.ties == :sleeper && @clock.tied
+
+        begin
+          @clock.ties = :limit
+          as_in_the_search?(node, transition)
+        ensure
+          @clock.ties = :sleeper
+        end
+      end
+
+      def tie_text(place)
+        "제한 시간(Timeout.timeout)이 다 되는 순간과 그 안에서 쉬던 sleep이 끝나는 순간이 정확히 같습니다(#{relative(place.to_s)}). 실제 앱에서는 " \
+          "둘 중 어느 쪽이 먼저인지가 실행마다 다를 수 있습니다: 제한 시간이 먼저면 sleep에서 끊기고, sleep이 먼저면 그 뒤의 코드가 " \
+          "다음에 쉴 때까지(또는 블록 끝까지) 더 실행됩니다."
+      end
+
+      TIED = "어느 쪽이 먼저냐에 따라 달라지는 일을 Proven이 한 가지로 정할 수는 없어서, 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
+             "쉬고 난 뒤에 하는 일이 상태를 바꾸지 않게 하거나(그러면 두 경우의 결과가 같습니다), 쉬는 시간의 합이 제한 시간과 같아지지 " \
+             "않게 하면(2초씩 쉬는 곳의 제한 시간을 4초가 아니라 5초로) 확인할 수 있습니다."
+      private_constant :TIED
 
       # With the browser the search itself had, does the step end as it did then?
       def only_tokens_differ?(node, transition)
@@ -1261,7 +1289,7 @@ module Proven
 
         @aligned = @definition.clock.nil?
         how = "걸음마다 그 앞에 1초를 두고#{@aligned ? "(마지막 걸음은 분이 바뀐 직후에 오게 맞춰서)" : ""}"
-        @apart, @apart_runs = walks_at_other_times(how, :passing, "#{timeless_search}. #{PASSING}") do |node, transitions|
+        @apart, @apart_runs = walks_at_other_times(how, :passing, method(:passing)) do |node, transitions|
           walk_afresh(node, transitions, USUAL_PACE, 0, wait: 1, shift: minute_shift(node.depth))
         end
       end
@@ -1398,18 +1426,37 @@ module Proven
         [agreed, runs]
       end
 
-      PASSING = "그런데 이 앱은 걸음 사이에 1초만 지나도 다르게 동작합니다: 같은 초에 생긴 두 시각을 '같다'고 보는 곳(초 단위로 적는 열, " \
-        "Time.current.to_i, updated_at > created_at)이나 1초보다 짧은 시간을 재는 곳, 시각을 구간으로 묶어 쓰는 곳(10초마다 바뀌는 키, 분마다 " \
-        "새로 세는 횟수)이 있습니다. 실제 앱에서는 걸음 사이에 시간이 흐르므로, 같은 초 안의 경우만 보고 증명됐다고 할 수 없습니다. 시간이 " \
+      # A walk with a second before each of its steps shows that the app came out
+      # otherwise. Why, it does not show - so nothing is said here about what the
+      # app "has": the usual reasons are given as that, and the one that can be
+      # read off the run (a job that was to run at a set time) is named when the
+      # run has such a job. +path+: the steps of the walk that came out otherwise.
+      def passing(path)
+        scheduled = path.find { |step| step.is_a?(Runtime::JobStep) && step.job["scheduled_at"] }
+        "#{timeless_search}. #{format(SCHEDULED, scheduled.job["job_class"]) if scheduled}#{PASSING}"
+      end
+
+      SCHEDULED = "이 실행에는 예약된 작업(%s)이 있습니다. 탐색은 걸음을 곧바로 이어 실행하므로 여러 걸음에서 정한 시각들(기한, 예약 시각)이 " \
+        "같은 초 안에 모이고, 예약된 작업은 그 초의 시각들이 모두 지난 다음에 실행됩니다. 걸음 사이에 시간이 흐르면 그 시각들이 서로 떨어져서, " \
+        "작업 하나가 제때 실행될 때 다른 기한은 아직 남아 있습니다. 둘 다 실제로 일어나는 일인데 탐색은 앞의 것만 봤고, 여기서 달라진 것이 " \
+        "그 때문일 수 있습니다. "
+
+      PASSING = "걸음 사이에 1초가 흐르면 이 앱이 왜 다르게 동작하는지는 이 재확인만으로는 알 수 없습니다. 흔한 까닭은 같은 초에 생긴 두 시각을 " \
+        "'같다'고 보는 코드(초 단위로 적는 열, Time.current.to_i, updated_at > created_at), 1초보다 짧은 시간을 재는 코드, 시각을 구간으로 묶어 " \
+        "쓰는 코드(10초마다 바뀌는 키, 분마다 새로 세는 횟수)입니다. 실제 앱에서는 걸음 사이에 시간이 흐르므로, 탐색이 본 경우만으로 " \
+        "증명됐다고 할 수 없습니다. 시간이 " \
         "흐르는 걸음을 증명에 적으면 그 경우도 탐색합니다(예: action(:wait) { travel 1.second } - 세계가 끝없이 커지지 않도록 bound로 범위도 " \
-        "정해 주세요. 구간이 바뀌는 때를 보려면 clock으로 시작 시각을 그 직전에 맞춥니다)."
+        "정해 주세요. 구간이 바뀌는 때를 보려면 clock으로 시작 시각을 그 직전에 맞춥니다). 그 걸음은 세계를 여러 배로 키웁니다: 제한 시간 " \
+        "안에 끝나지 않으면 다른 범위(기록의 수 같은 것)도 함께 줄여야 합니다."
 
       # What a walk made in another way than the search (+how+, in words) says:
       # +differs+ is what it found, +usual+ what a walk made as in the search
       # found, +again+ what one more walk made in that other way found. Only what
       # shows both times in the other way, and not as in the search, is put down to
-      # that way (a problem of the kind +kind+, explained by +why+).
+      # that way (a problem of the kind +kind+, explained by +why+: a text, or
+      # something that makes one of the steps of the walk).
       def otherwise(differs, usual, again, how, kind, why)
+        why = why.call(differs.last) if why.respond_to?(:call)
         if usual
           Problem.new(:unrepeatable, "새 프로세스에서 빈 데이터베이스로 이 상태까지 다시 걸어왔더니, #{usual.first} #{WALKED}", usual.last)
         elsif again.nil?
@@ -1612,6 +1659,11 @@ module Proven
         unless outcome.seen == first.seen
           return " 요청이 받은 응답이 달랐습니다: 탐색 때는 #{answers(first.seen)}, 이번에는 #{answers(outcome.seen)}."
         end
+        unless outcome.seeds == first.seeds
+          return " 앱이 생성기를 만들면서 준 씨앗이 달랐습니다: 탐색 때는 #{sown(first.seeds)}, 이번에는 #{sown(outcome.seeds)}. 같은 상태에서 " \
+                 "같은 걸음을 실행했는데 씨앗이 다르다면, 그 씨앗은 상태에 없는 것(시계의 자릿수, 메모리 주소, 프로세스 번호)에서 나온 것이고 " \
+                 "그 생성기가 내는 수는 무작위로 뽑은 수와 같습니다."
+        end
         unless outcome.assertions == first.assertions
           return " 실행된 단언의 수가 달랐습니다: 탐색 때는 #{first.assertions}개, 이번에는 #{outcome.assertions}개."
         end
@@ -1627,6 +1679,13 @@ module Proven
       # What a step property said (see Runtime::Outcome#held), in a word.
       def said(answer)
         { true: "참", false: "거짓", error: "답 없음" }.fetch(answer&.[](1), "묻지 않음")
+      end
+
+      # (see Runtime::Outcome#seeds)
+      def sown(seeds)
+        return "(씨앗을 준 생성기 없음)" if seeds.nil? || seeds.empty?
+
+        seeds.map { |seed, where| "#{seed}(#{relative(where)})" }.join(", ")
       end
 
       def answers(seen)
@@ -1795,9 +1854,10 @@ module Proven
         end
         @runtime.unseen[:real_clock] ||= [@clock.wall] if @clock.wall
         @runtime.unseen[:real_clock] ||= [@clock.steady, :steady] if @clock.steady && @clock.travelled?
-        @runtime.unseen[:real_clock] ||= [@clock.program.first, :program, @clock.program.last] if @clock.program
+        @runtime.unseen[:real_clock] ||= [@clock.program[0], @clock.program[2], @clock.program[1]] if @clock.program
         @runtime.unseen[:file_clock] ||= @clock.files if @clock.files
         @runtime.unseen[:nap] ||= @clock.nap if @clock.nap
+        @runtime.unseen[:deadline] ||= @clock.race if @clock.race
         @runtime.unseen[:load_clock] ||= [@clock.stale] if @clock.stale
         @runtime.unseen.each do |kind, (what, *more)|
           shown = what.to_s.gsub(/\s+/, " ").strip[0, 160]
@@ -1814,6 +1874,11 @@ module Proven
                 "그 시계는 Proven의 시계를 따르지 않습니다: travel로 보낸 시간도, sleep으로 쉰 시간도 거기서는 흐르지 않습니다. 이 세계에는 시간을 " \
                 "보내는 걸음이 있어서 두 시계가 어긋났고, 지난 시간에 따라 달라지는 일을 실제와 다르게 탐색했을 수 있습니다. 이런 세계에서 나온 결과는 " \
                 "증명으로도 반례로도 삼지 않습니다. Time.current끼리의 차이로 재면 확인할 수 있습니다."
+              elsif more.first == :fork
+                "앱이 프로세스를 갈랐습니다(fork — #{relative(shown)}). 갈라져 나온 프로세스가 하는 일은 - 다른 프로그램을 실행하든(exec), 앱의 " \
+                "코드를 이어서 실행하든 - 이 걸음이 끝난 뒤를 포함해 언제든 일어날 수 있고, Proven은 그것을 따라가지 못합니다. 다른 프로그램을 " \
+                "실행했다면 거기서 읽는 시각은 Proven의 시계가 아니라 운영체제의 시계입니다. 그래서 이런 세계에서 나온 결과는 증명으로도 반례로도 " \
+                "삼지 않습니다. 나중에 할 일을 Active Job으로 큐에 넣으면(perform_later) '나중에 실행되는 걸음'으로 확인할 수 있습니다."
               elsif more.first == :program
                 "앱이 다른 프로그램을 실행했습니다(#{more.last.to_s.empty? ? "" : "#{more.last} — "}#{relative(shown)}). 다른 프로그램은 Proven의 시계를 " \
                 "보지 못합니다: 거기서 읽는 시각(date 같은 명령)은 운영체제의 시계이고 travel로 움직이지도 않습니다. 그 프로그램이 시각을 " \
@@ -1829,11 +1894,33 @@ module Proven
               "않습니다(travel로 움직이지도 않습니다). 그 시각을 Time.current와 견주는 코드를 실제와 다르게 탐색했을 수 있어서, 이런 세계에서 나온 " \
               "결과는 증명으로도 반례로도 삼지 않습니다. 시각을 데이터베이스에 적어 두고(예: touched_at: Time.current) 그것을 읽게 하면 확인할 수 있습니다."
             when :nap
-              "걸음 안에서 초 단위로 떨어지지 않는 시간을 쉬었습니다(sleep #{more.first} — #{relative(shown)}). Proven에서 sleep은 기다리지 않고 " \
+              "걸음 안에서 초 단위로 떨어지지 않는 시간을 쉬었습니다(#{more[1] ? "제한 시간에 끊긴 sleep이 쉰 시간 #{more.first}초" : "sleep #{more.first}"} — " \
+              "#{relative(shown)}). Proven에서 sleep은 기다리지 않고 " \
               "그만큼 시간이 흐른 것으로 칩니다(sleep 2는 travel 2.seconds와 같습니다). 그런데 초 아래의 길이는 Proven의 시계가 담지 못합니다: 같은 초 " \
               "안의 시각들은 앞뒤 순서로만 구별합니다. 쉰 만큼의 시간이 흐르지 않은 세계이므로, 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
               "초 단위로 쉬게 하거나(sleep 1), 증명에서 시간을 보내려는 것이면 travel을 쓰세요(travel 2.seconds). 스레드가 끝나기를 " \
               "기다리는 것이면 sleep으로 살피는 대신 join을 쓰세요."
+            when :deadline
+              limited = "Proven의 시계에서는 쉬는 시간(sleep)만 흐르고, 그 사이에 하는 일에는 시간이 걸리지 않는 것으로 칩니다. 제한 시간도 그 시계로 " \
+                        "따집니다."
+              case more.first
+              when :real
+                "제한 시간(Timeout.timeout — #{relative(shown)})이 실제로 흐른 시간 때문에 다 됐습니다: 블록 안에서 sleep이 아닌 것(계산, 다른 " \
+                "스레드나 입출력을 기다리는 일)이 실제로 그만큼 걸렸습니다. #{limited} 실제로 걸린 시간은 기계마다, 실행마다 다르기 때문에, " \
+                "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다."
+              when :nested
+                "겹쳐 걸린 제한 시간(Timeout.timeout 안의 Timeout.timeout — #{relative(shown)}) 가운데 어느 것이 먼저 다 되는지가 Proven의 " \
+                "시계와 실제 시계에서 달랐습니다. #{limited} 어느 것이 블록을 끊었는지 Proven이 정할 수 없어서, 이런 세계에서 나온 결과는 " \
+                "증명으로도 반례로도 삼지 않습니다."
+              when :lost
+                "제한 시간(Timeout.timeout)이 다 됐는데 블록이 끊기지 않았습니다(#{relative(shown)}). 제한 시간을 Timeout의 타이머가 아닌 다른 " \
+                "것이 지키고 있어서(Fiber 스케줄러 같은 것), 언제 끊기는지 Proven이 알 수 없습니다. 이런 세계에서 나온 결과는 증명으로도 " \
+                "반례로도 삼지 않습니다."
+              else
+                "제한 시간(Timeout.timeout — #{relative(shown)})이 걸린 블록에서, 쉬는 시간이 아니라 일하는 데 실제로 걸린 시간이 제한 시간을 " \
+                "거의 채웠습니다. #{limited} 이 블록이 제한 시간 안에 끝나는지는 그 가정 밖의 일(이 기계가 얼마나 빠른가)에 달려 있어서, " \
+                "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다."
+              end
             when :load_clock
               "앱의 클래스가 로드되면서 시계를 읽었습니다(#{shown}). 그 클래스는 이 세계에서 시간이 흐른 뒤에 처음 쓰였기 때문에, 앱이 시작한 " \
               "때가 아니라 그때의 시각을 읽어 간직합니다. 실제 앱에서도 그 값은 클래스가 언제 로드되느냐(부팅할 때인지, 처음 쓰일 때인지)에 달려 " \
@@ -1842,11 +1929,15 @@ module Proven
             when :chance
               "무작위로 수를 뽑았습니다(#{shown} — #{relative(more[0].to_s)}). " \
               "#{"그 생성기는 이 블록 안에서 씨앗을 주어 만든 것이 아닙니다(씨앗 없이 만들었거나, 앱이 부팅할 때·클래스가 읽힐 때·앞선 걸음에서 만들어 둔 것입니다): 이번에 무슨 수를 낼 차례인지는 Proven이 따라가는 상태에 없고, 실제 앱에서는 프로세스마다, 그때까지 몇 번 뽑았느냐에 따라 다릅니다. " if shown.start_with?("Random#")}" \
+              "#{"생성기에 씨앗으로 준 값이 지금 시각입니다(1970년부터 센 초·밀리초·마이크로초·나노초 가운데 하나로 읽힙니다). 그런 씨앗은 초가 바뀔 때마다 다른 값이라서, 그 생성기가 내는 수는 씨앗 없이 만든 생성기의 수와 마찬가지로 실행할 때마다 다릅니다. " if shown == Chance::TIMED}" \
+              "#{"srand는 Ruby의 생성기에 씨앗을 주고, 그 전에 있던 씨앗(Ruby가 무작위로 정한 값)을 돌려줍니다. 그 뒤에 rand가 내는 수는 그 프로세스에서 그때까지 몇 번 뽑았느냐에 달려 있고, 그것은 Proven이 따라가는 상태에 없습니다. 정해진 수열이 필요하면 그 자리에서 씨앗을 주어 만든 생성기를 쓰세요(Random.new(42).rand(6)). " if shown.to_s.end_with?("srand")}" \
               "뽑힌 수에 따라 달라지는 일은 뽑을 때마다 다른 경우이고, " \
               "Proven은 그 경우들을 다 실행해 보지 못합니다(같은 걸음을 여러 번 다시 실행해 보지만, 백 번에 한 번 일어나는 쪽은 한 번도 안 나올 수 있습니다). " \
               "그래서 이런 세계는 증명됐다고 하지 않습니다. 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) 모든 경우를 실행합니다."
             when :database_chance
-              "앱이 데이터베이스에게 무작위 값을 요청했습니다(#{shown}). 실행할 때마다 달라질 수 있는 결과로는 모든 경우를 다 봤다고 말할 수 없습니다."
+              "앱이 데이터베이스에게 무작위 값을 요청했습니다(#{shown}). " \
+              "#{"이 INSERT가 값을 주지 않은 열을 데이터베이스가 기본값 random()으로 채웁니다. " unless what.to_s.match?(Runtime::CHANCE)}" \
+              "실행할 때마다 달라질 수 있는 결과로는 모든 경우를 다 봤다고 말할 수 없습니다."
             when :time_ties
               "시각 열 #{shown}은(는) 초 아래를 여섯 자리(마이크로초)까지 담지 못하게 선언되어 있는데, 그 열의 값이 같은 행이 둘 이상 생겼습니다(#{more[0]}). " \
               "Proven의 시계는 읽을 때마다 1마이크로초씩만 흐르기 때문에, 실제로는 서로 다른 시각에 쓰일 행들이 이 열에서는 같은 시각을 갖습니다. " \
@@ -1899,6 +1990,19 @@ module Proven
         trace, problems, reach = from_scratch(finding, ending, expected, &pace)
         problems.each { |found| problem(found.kind, found.message, found.path) }
         keeps_showing(trace, finding, ending, expected, &pace) if trace.reproduced && counted?(ending, expected)
+        # On the way a rest ended just as a limit was up, and the limit was let be
+        # first. In the app the rest may as well be: the run counts only if it
+        # comes out the same that way.
+        if trace.reproduced && counted?(ending, expected) && trace.tied
+          other = lambda do
+            pace.call
+            @clock.ties = :sleeper
+          end
+          unless from_scratch(finding, ending, expected, &other).first.reproduced
+            problem(:deadline, "#{tie_text(trace.tied)} 찾은 실행을 두 가지로 다시 해 봤더니, 제한 시간이 먼저일 때만 같은 일이 일어났습니다. #{TIED}",
+              finding.path)
+          end
+        end
         if !(ending && trace.reproduced) then nil
         elsif finding.pause
           trace.pauses = keeps_paused(finding, ending, expected, reach - finding.pause * finding.path.size)
@@ -1911,10 +2015,23 @@ module Proven
           keeps_pace(finding, ending, expected, reach, trace) unless manner&.first == :late
         end
         if ending && trace.reproduced && manner.nil? && finding.path.any?
-          trace.apart = shows_apart?(finding, ending, expected)
-          trace.apart = nil if trace.apart == false && by_chance?(trace) { shows_apart?(finding, ending, expected) }
+          trace.apart, trace.slow = shows_apart?(finding, ending, expected)
+          trace.apart = nil if trace.apart == false && by_chance?(trace) { shows_apart?(finding, ending, expected).first }
+          # It does not show with a second before each step. Is that the time
+          # between the steps - or the second the run began in? The same steps
+          # once more, one right after the other, begun a second later.
+          if trace.apart == false && trace.reproduced
+            later = -> { from_scratch(finding, ending, expected) { pace.call; begin_later(1) }.first.reproduced }
+            trace.bound = (@began || @instant).to_i unless later.call || by_chance?(trace, &later)
+          end
         end
         trace
+      end
+
+      # From here on this process begins its runs +seconds+ later than it would have.
+      def begin_later(seconds)
+        @began = (@began || @instant) + seconds
+        @clock.origin = @began.to_i
       end
 
       # Is the run one whose outcome would be reported as found - a counterexample,
@@ -1944,12 +2061,19 @@ module Proven
       # always see the same - and the report says how it was found out.
       #
       # The trace is told how it went: [how often it showed, how often it was run].
+      #
+      # Where the app made a generator with the time for a seed (see
+      # Chance.timed), runs that begin in one second all have the same luck. So
+      # each of these begins a minute after the one before: what shows in all of
+      # them does not hang on that seed.
       def keeps_showing(trace, finding, ending, expected, &pace)
         same = 1
         made = 1
         while made < CONFIRMING_RUNS
           made += 1
-          break unless from_scratch(finding, ending, expected, &pace).first.reproduced
+          minutes = made - 1
+          way = trace.timed ? -> { pace&.call; begin_later(minutes * 60) } : pace
+          break unless from_scratch(finding, ending, expected, &way).first.reproduced
 
           same += 1
         end
@@ -1977,14 +2101,30 @@ module Proven
       # What was found has shown again from scratch, its steps one right after the
       # other. Does it show as well when a second passes before each of them - as
       # it would for somebody who takes the steps by hand? The answer is told with
-      # the finding, which is one either way: nil if it could not be found out.
+      # the finding, which is one either way: true or false - or nil if it could
+      # not be found out, and then what kept it from being found out, in words.
+      #
+      # A run in which one of the steps could not be taken at all (a job that was
+      # not there to be run), or that broke off, has not shown what a second
+      # between the steps does: that is not found out either. (A job is looked
+      # for by what it is but for its times. One that carries something made of
+      # the time - "10:00:01" as a string - is another job a second later: it may
+      # well be there, and do the same.)
       def shows_apart?(finding, ending, expected)
-        from_scratch(finding, ending, expected) do
+        trace = from_scratch(finding, ending, expected) do
           keep_pace(USUAL_PACE, finding.pause) if finding.pause
           keep_manner(MANNERS[:passing])
-        end.first.reproduced
-      rescue Unsupported, DefinitionError
-        nil
+        end.first
+        return [true, nil] if trace.reproduced
+        return [nil, "끝까지 실행하지 못했습니다(#{trace.message})"] unless trace.steps.size == finding.path.size
+
+        missing = trace.steps.index { |step| step.outcome.kind == :missing }
+        return [false, nil] unless missing
+
+        [nil, "#{missing + 1}번째 걸음의 작업을 큐에서 찾지 못했습니다(그때는 그 작업이 큐에 들어가지 않았거나, 작업의 인자에 시각으로 만든 값이 있어서 " \
+              "다른 작업이 되었습니다)"]
+      rescue Unsupported, DefinitionError => error
+        [nil, "끝까지 실행하지 못했습니다(#{error.message})"]
       end
 
       # A run that was found with a pause before each step has shown again from
@@ -2037,6 +2177,8 @@ module Proven
             end
             drew = @runtime.unseen[:chance]
             trace.drew = [drew[0].to_s, relative(drew[1].to_s)] if drew
+            trace.timed = Chance.timed&.then { |what, where| [what, relative(where)] }
+            trace.tied = @clock.tied
             [trace, @problems.drop(noted), @clock.peak, (@runtime.looked unless seen)]
           end
         end
@@ -2167,7 +2309,8 @@ module Proven
         end
 
         @unsettled = unsettled
-        @pursuit = Result::Pursuit.new(0, 0, false, @pausing, @manner)
+        @pursuit = Result::Pursuit.new(0, 0, false, @pausing, @manner, 0)
+        @listed = {}
         suspects = suspicious_steps
         longest = [PURSUIT[:steps], @nodes.map(&:depth).max.to_i].max
         visited = {}
@@ -2186,7 +2329,7 @@ module Proven
             queue.shift
           end
           @pursuit.depth = longest if cut
-          @pursuit.exhausted = !cut
+          @pursuit.exhausted = !cut && @pursuit.broken.zero?
         end
         # Stopped on the way. Every execution shorter than the first one still in
         # the queue has been run; those of its own length too, if none of them is left.
@@ -2206,9 +2349,18 @@ module Proven
           throw :enough if @unsettled.empty? || @pursuit.paths >= PURSUIT[:paths] || now - @pursuit_began >= limit
           throw :enough if @problems.any? { |problem| problem.kind == :rhythm }
 
-          found, onward = real_run(path)
+          # The world each step of this execution was listed in, by the execution
+          # that ended there.
+          listed = path.each_index.map { |length| @listed[path.first(length).map(&:key)] }
+          found, onward, world = real_run(path, nil, listed)
           # The look before the last step loaded code (see follow): once more, without it.
-          found, onward = real_run(path, onward) if found == :looked
+          found, onward, world = real_run(path, onward, listed) if found == :looked
+          @listed[key] = world
+          # Not the execution that was asked for (see follow): nothing goes on from it.
+          if onward == :broken
+            @pursuit.broken += 1
+            onward = []
+          end
           found.each_value do |finding|
             finding.pause = @pausing
             finding.manner = manner_for(finding.path)
@@ -2225,13 +2377,19 @@ module Proven
 
       # One real execution, in a process of its own (see follow). What it found is
       # told whether the app drew a number at random on the way.
-      def real_run(path, seen = nil)
+      def real_run(path, seen = nil, listed = nil)
         in_child("실제 실행") do
-          found, onward = follow(path, @unsettled, seen)
+          found, onward, world = follow(path, @unsettled, seen, listed)
           drew = @runtime.unseen[:chance]
           found.each_value { |finding| finding.drew = [drew[0].to_s, relative(drew[1].to_s)] } if drew && found.is_a?(Hash)
-          [found, onward]
+          [found, onward, world]
         end
+      end
+
+      # Does the step take an argument that a scope or a block chose for it, from
+      # what the world held when the step was listed?
+      def chosen_from_the_world?(step)
+        step.is_a?(Runtime::Step) && @definition.action(step.action).domains.any? { |_, domain| domain.conditional? }
       end
 
       def suspicious_steps
@@ -2295,8 +2453,19 @@ module Proven
       # [:looked, what was seen and in which state] is returned instead. The caller
       # has the run made again by a process that is told what was seen (+seen+)
       # and does not look.
-      def follow(path, wanted, seen = nil)
+      #
+      # Each step of +path+ was listed by another execution, in the world it had
+      # come to (+listed+: its rows and its scene, by the step's position). A step
+      # whose argument a scope or a block chose is a step of this execution only if
+      # this one has come to that world too (but for its times): where an id or a
+      # token is drawn anew in every process it has not, and what was chosen there
+      # is not what there is to choose from here. Such an execution is not the one
+      # that was asked for (:broken), like one whose step did not end as before.
+      #
+      # Returns, with the steps that can come next, the world they were listed in.
+      def follow(path, wanted, seen = nil, listed = nil)
         found = {}
+        pairs = {}
         keep_pace(USUAL_PACE, @pausing) if @pausing
         keep_manner(manner_for(path)) if @manner
         @runtime.start(@began || @instant)
@@ -2312,13 +2481,23 @@ module Proven
               return [:looked, [sights, state_key(@database.snapshot)]] if @runtime.autoloads > loaded
             end
           end
+          if (world = listed && listed[position]) && chosen_from_the_world?(step) &&
+             !@runtime.same_but_for_times?(@database.snapshot, world[0], world[1], pairs)
+            return [found, :broken]
+          end
           last = @runtime.perform(@runtime.counterpart(step), weigh: false)
           next if last.completed?
-          return [found, []] unless position == path.size - 1 # not the run that was asked for
 
+          # An assertion that failed is found for the steps that were taken, as far
+          # as they were taken.
           key = [:action, step.action] if last.kind == :failed && step.is_a?(Runtime::Step)
-          found[key] = Finding.new(path, last.message, last.location) if key && wanted.include?(key)
-          return [found, []]
+          found[key] = Finding.new(path.first(position + 1), last.message, last.location) if key && wanted.include?(key)
+          # A step before the last one ended otherwise than in the execution this
+          # one follows on from (which listed the next step after it ran to its
+          # end), or a step could not be taken at all (the record it was to be given
+          # is not there: one with an id that is drawn anew in every process). This
+          # is not the execution that was asked for, and it is not counted as that.
+          return [found, position == path.size - 1 && last.kind != :missing ? [] : :broken]
         end
         return [found, []] unless properties(:bound).all? { |bound, _| @runtime.check(bound).status == :true }
 
@@ -2340,7 +2519,7 @@ module Proven
             found[key] = Finding.new(path, nil, nil)
           end
         end
-        [found, placed(@runtime.steps)]
+        [found, @runtime.steps, [@database.snapshot, @runtime.scene]]
       end
 
       # A finding from a real execution counts once it has been run from scratch
@@ -2365,7 +2544,7 @@ module Proven
         (@wavering ||= {})[key] ||= finding if @wavered
         (@lucky ||= {})[key] ||= [finding, trace.inherited] if trace.inherited
         if !trace.reproduced && !trace.inherited && !@wavered
-          (@fickle ||= {})[key] = [finding, trace.runs, trace.drew || finding.drew]
+          (@fickle ||= {})[key] = [finding, trace.runs, trace.drew || finding.drew, trace.timed]
         end
         return false unless trace.reproduced
 
@@ -2395,7 +2574,8 @@ module Proven
         return "" unless @pursuit
 
         reach =
-          if @pursuit.exhausted then "이 세계에서 걸음을 이어 갈 수 있는 순서 전부를 한 번씩"
+          if @pursuit.broken.to_i.positive? then Result.broken_text(@pursuit.broken)
+          elsif @pursuit.exhausted then "이 세계에서 걸음을 이어 갈 수 있는 순서 전부를 한 번씩"
           elsif @pursuit.depth.positive? then "#{@pursuit.depth}걸음 이하의 순서는 모두 한 번씩"
           else "한 걸음짜리도 다 보지는 못함"
           end
@@ -2495,7 +2675,7 @@ module Proven
               "탐색 중에 나타났고, 새 프로세스에서 빈 데이터베이스로 처음부터 다시 실행해도 같았습니다. 하지만 #{inherited_text(kind, trace.inherited)}"
             elsif trace&.runs
               "탐색 중에 나타났고, 새 프로세스에서 빈 데이터베이스로 처음부터 다시 실행했을 때도 같았습니다. 하지만 " \
-                "#{fickle_text(kind, trace.runs, trace.drew)}"
+                "#{fickle_text(kind, trace.runs, trace.drew, trace.timed)}"
             else
               NOT_REPRODUCED
             end
@@ -2504,7 +2684,7 @@ module Proven
             reasons << lucky_text(kind, key, again: trace&.inherited)
           elsif @fickle&.key?(key)
             reasons << fickle_run_text(kind, key)
-          elsif @pursuit
+          elsif @pursuit && @pursuit.paths.positive?
             reasons << "그래서 #{pursuit_text}를 각각 새 프로세스에서 빈 데이터베이스로 실행해 봤지만, 이 성질이 #{what[2]} 실행은 찾지 못했습니다."
           end
           verdict(kind, property, :unknown, trace: trace, reasons: reasons, location: location)
@@ -2630,11 +2810,11 @@ module Proven
       # and the same execution, made again, did not show it every time: not the
       # first time (+runs+ is nil), or not each time after that.
       def fickle_run_text(kind, key)
-        finding, runs, drew = @fickle[key]
+        finding, runs, drew, timed = @fickle[key]
         steps = finding.path.empty? ? "setup 직후의 시작 상태에서" : "걸음: #{finding.path.map(&:to_s).join(" → ")}"
         if runs
           return "빈 데이터베이스에서 처음부터 한 실제 실행 하나에서는 #{kind == :sometimes ? "참이 됐고" : "깨졌고"}(#{steps}), " \
-            "새 프로세스에서 다시 실행했을 때도 같았습니다. 하지만 #{fickle_text(kind, runs, drew)}"
+            "새 프로세스에서 다시 실행했을 때도 같았습니다. 하지만 #{fickle_text(kind, runs, drew, timed)}"
         end
 
         "빈 데이터베이스에서 처음부터 한 실제 실행 하나에서는 #{kind == :sometimes ? "참이 됐지만" : "깨졌지만"}(#{steps}), 같은 걸음을 새 프로세스에서 " \
@@ -2645,21 +2825,28 @@ module Proven
       # Why a run that showed the same thing a second time is not counted: it did
       # not show every time. +runs+: [how often it showed, how often it was made];
       # +drew+: the number the app drew in it, [what, where], if one was heard.
-      def fickle_text(kind, runs, drew)
-        "그렇게 #{runs[1]}번 실행한 가운데 #{runs[0]}번만 같았습니다. #{fickle_cause(drew)} 일어나기도 하고 안 일어나기도 하는 " \
+      # +timed+: the generator the app made in it with the time for a seed, if it
+      # did - the runs then began a minute apart.
+      def fickle_text(kind, runs, drew, timed = nil)
+        "그렇게 #{runs[1]}번 실행한 가운데 #{runs[0]}번만 같았습니다. #{fickle_cause(drew, timed)} 일어나기도 하고 안 일어나기도 하는 " \
           "일입니다: 적힌 걸음을 그대로 따라 해도 매번 재현되지는 않으므로 #{kind == :sometimes ? "증거" : "반례"}로 삼지 않습니다.#{fickle_advice(drew)}"
       end
 
       # What a thing that shows in one run and not in the next hangs on, as far as
-      # that can be said.
-      def fickle_cause(drew)
-        if drew then "그 실행에서 앱은 무작위로 수를 뽑습니다(#{drew[0]} — #{drew[1]}): 뽑힌 수에 따라"
+      # that can be said. A draw that was heard in the run is not known to be the
+      # cause: it is one that may be.
+      def fickle_cause(drew, timed = nil)
+        if timed
+          "그 실행에서 앱은 지금 시각을 씨앗으로 생성기를 만듭니다(#{timed[1]}). 그래서 실행마다 시작 시각을 1분씩 늦췄습니다. 시작한 시각에 따라"
+        elsif drew
+          "그 실행에서 앱은 무작위로 수를 뽑습니다(#{drew[0]} — #{drew[1]}). 그 수 때문일 수도 있고, Proven에 들리지 않는 다른 것" \
+            "(gem이 뽑은 수, 무작위로 만든 id나 토큰과 그 순서, 프로세스 밖에 남아 있는 것) 때문일 수도 있습니다. 어느 쪽이든 실행할 때마다 달라지는 것에 따라"
         else "실행할 때마다 달라지는 것(무작위로 만든 값, 프로세스 밖에 남아 있는 것 등)에 따라"
         end
       end
 
       def fickle_advice(drew)
-        drew ? " 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) 어느 값에서 그런지까지 판정합니다." : ""
+        drew ? " 뽑힌 수 때문이라면, 고를 값을 행동의 인자로 받게 하면(예: action :roll, face: 1..6) 어느 값에서 그런지까지 판정합니다." : ""
       end
 
       # Why a run that showed the same thing twice is not counted. +luck+: the draw
@@ -2696,6 +2883,13 @@ module Proven
             return "시작 상태에서 나가는 걸음도 다 실행해 보지 못했습니다." if kind == :step
 
             return "이 성질은 시작 상태에서는 깨지지 않았지만, 그 뒤는 확인하지 못했습니다."
+          end
+
+          # (Where the app draws numbers, a step taken once is one of the runs it
+          # has from that state - not all of them.)
+          if @problems.any? { |problem| problem.kind == :chance }
+            return "탐색이 실행해 본 #{scope}#{@complete_depth}걸음 이하의 실행에서는 이 성질이 깨지지 않았지만(수를 뽑는 걸음은 그때 뽑힌 수로 " \
+                   "실행한 결과만 봤습니다), 그보다 긴 실행은 확인하지 못했습니다.#{once}"
           end
 
           "탐색에서는 이 성질이 #{scope}#{@complete_depth}걸음 이하의 모든 실행에서 깨지지 않았지만, 그보다 긴 실행은 확인하지 못했습니다.#{once}"
@@ -2815,10 +3009,15 @@ module Proven
         seconds == seconds.round ? seconds.round.to_s : seconds.round(2).to_s
       end
 
+      # (A world in which the app draws numbers is searched until something is
+      # found or the time is up - see beyond_chance? - and whoever is waiting is
+      # told so while it lasts.)
       def report_progress
         return unless @progress
 
-        @progress.call(states: @nodes.size, transitions: @transitions.size, seconds: elapsed)
+        drawing = @runtime.unseen[:chance] &&
+          "무작위로 수를 뽑는 세계라서 증명은 할 수 없습니다. 깨지는 실행을 찾아 #{format_seconds(@budget[:seconds])}초까지 탐색합니다(--max-seconds)"
+        @progress.call(states: @nodes.size, transitions: @transitions.size, seconds: elapsed, note: drawing || nil)
       end
 
       def elapsed

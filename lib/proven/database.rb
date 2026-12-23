@@ -163,6 +163,11 @@ module Proven
       @stores.map(&:clock_defaults).reduce({}, :merge)
     end
 
+    # Tables whose columns the database itself fills with a random value.
+    def chance_defaults
+      @stores.map(&:chance_defaults).reduce({}, :merge)
+    end
+
     def close
       @stores.each(&:close)
     end

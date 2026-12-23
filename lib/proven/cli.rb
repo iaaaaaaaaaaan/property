@@ -41,11 +41,11 @@ module Proven
       boot
       runner = Runner.new(
         paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going, boot: boot_note,
-        boot_draw: boot_draw_note, boot_clock: @boot_clock.to_a
+        boot_draw: boot_draw_note, boot_clock: @boot_clock.to_a, boot_thread: boot_thread_note, boot_ractor: boot_ractor_note
       )
       results = runner.run
       clear_progress
-      report = Report.new(results, color: @out.tty?, notes: [@rebuilt].compact + runner.notes)
+      report = Report.new(results, color: @out.tty?, notes: [@rebuilt, stranger_note].compact + runner.notes)
       json = report.json if @json
       @out.puts report.text
       File.write(@json, json) if @json
@@ -124,10 +124,17 @@ module Proven
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
         @boot_clock = []
-        # (The doors to chance are watched from here on. The app's root is where the
-        # command was given - see above; Rails cannot be asked for it yet.)
+        # (The doors to chance and to the clock stand from here on - before anything
+        # of the app is read, so that whatever the app does with them it does on top
+        # of them. The app's root is where the command was given - see above; Rails
+        # cannot be asked for it yet.)
         Chance.install(File.realpath(Dir.pwd))
-        @boot_draws = Chance.overhear { Clock.overhear(nil, [], @boot_clock) { watch_boot { require environment } } }
+        Clock.stand
+        @boot_ractors = []
+        @boot_draws = Chance.overhear do
+          Clock.overhear(nil, [], @boot_clock) { Runtime.ractors_started(@boot_ractors) { watch_boot { require environment } } }
+        end
+        @boot_threads, @boot_strangers = Runtime.strangers(Rails.root.to_s)
         missing = Rails.env.test? && no_database?
         rebuilt = Rails.env.test? && stale_schema?
         ActiveRecord::Migration.maintain_test_schema! if Rails.env.test?
@@ -212,8 +219,21 @@ module Proven
       # proof; nil if it drew none. Proven boots the app once: every process that
       # runs a proof starts from that one draw, where the real app draws anew each
       # time it starts.
+      #
+      # An app that sets the seed of Ruby's generator while it boots (srand(42))
+      # means every one of its processes to draw the same numbers. Not here: the
+      # proofs are run in processes forked from the one that booted, and Ruby
+      # seeds its generator anew after a fork.
       def boot_draw_note
         return nil if @boot_draws.to_a.empty?
+
+        if (seeded = @boot_draws.find { |what, _| what.end_with?("srand") })
+          return "앱이 부팅하는 동안 srand로 Ruby의 무작위 생성기에 씨앗을 주었습니다(#{seeded[0]} — #{seeded[1]}). 실제 앱의 프로세스는 " \
+                 "모두 그 씨앗에서 시작하는 같은 수열을 뽑습니다. Proven은 앱을 한 번 부팅하고 거기서 갈라져 나온(fork) 프로세스들에서 증명을 " \
+                 "실행하는데, Ruby는 갈라져 나온 프로세스의 생성기에 새 씨앗을 줍니다. 그래서 여기서 rand가 낸 수는 이 앱이 실제로 뽑는 수가 " \
+                 "아니고, 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 정해진 수열이 필요한 곳에서는 그 자리에서 씨앗을 주어 만든 " \
+                 "생성기를 쓰면(Random.new(42).rand(6)) 판정할 수 있습니다."
+        end
 
         what, place = @boot_draws.first
         more = @boot_draws.size > 1 ? " (그리고 #{@boot_draws.size - 1}번 더)" : ""
@@ -221,6 +241,48 @@ module Proven
           "시작할 때마다 다른데, Proven은 앱을 한 번 부팅하고 거기서 뽑힌 수 하나로만 증명을 실행합니다. 다른 수가 뽑힌 프로세스에서 " \
           "달라지는 일은 보지 못했으므로, 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 그 값을 설정에서 받게 하고(예: ENV) " \
           "값마다 증명을 실행하면 판정할 수 있습니다."
+      end
+
+      # A thread the app's own code started while it booted (an initializer that
+      # keeps a worker), for the report of every proof; nil if it started none.
+      # Proven boots the app once and judges in processes forked from that one, and
+      # a forked process has only the thread that forked it.
+      def boot_thread_note
+        return nil if @boot_threads.to_a.empty?
+
+        more = @boot_threads.size > 1 ? " (그리고 #{@boot_threads.size - 1}곳 더)" : ""
+        "앱이 부팅하면서 스레드를 시작했습니다(#{@boot_threads.first})#{more}. Proven은 앱을 한 번 부팅하고, 거기서 갈라져 나온(fork) " \
+          "프로세스들에서 증명을 실행합니다. 갈라져 나온 프로세스에는 그 스레드가 없습니다: 그 스레드가 하던 일(큐에 쌓인 것을 꺼내 처리하기 " \
+          "같은 것)은 여기서 일어나지 않았습니다. 그 스레드가 있다 해도, 스레드가 하는 일은 걸음 사이 어디에서든 일어날 수 있어서 Proven이 " \
+          "따라가지 못합니다. 그래서 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 나중에 할 일을 Active Job으로 큐에 넣으면" \
+          "(perform_later) '나중에 실행되는 걸음'으로 확인할 수 있습니다. 앱의 동작과 상관없는 스레드라면 test 환경에서는 시작하지 않게 하세요."
+      end
+
+      # A Ractor that was started while the app booted, for the report of every
+      # proof; nil if none was. What it read of the clock and what it drew at random
+      # went past every door of Proven's.
+      def boot_ractor_note
+        return nil if @boot_ractors.to_a.empty?
+
+        more = @boot_ractors.uniq.size > 1 ? " (그리고 #{@boot_ractors.uniq.size - 1}곳 더)" : ""
+        "앱이 부팅하면서 Ractor를 시작했습니다(#{@boot_ractors.first.delete_prefix("#{Rails.root}/")})#{more}. Ractor 안에서 읽는 시각은 " \
+          "운영체제의 시계이고, 거기서 뽑는 무작위 수는 Proven에 들리지 않습니다: 그 Ractor가 낸 값이 앱이 시작할 때마다 다른지 Proven은 " \
+          "알 수 없습니다. 부팅이 끝난 뒤에도 일하는 Ractor라면, 증명을 실행하는 프로세스(부팅한 프로세스에서 갈라져 나온 것)에는 그 Ractor가 " \
+          "없습니다. 그래서 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다. test 환경에서는 같은 일을 Ractor 없이 하게 하면 판정할 수 있습니다."
+      end
+
+      # A thread some gem had running once the app was booted, for the report as a
+      # whole; nil if there was none (the housekeeping ones aside). It is missing in
+      # the forked processes as well - whether anything the app does hangs on it,
+      # Proven cannot tell.
+      def stranger_note
+        return nil if @boot_strangers.to_a.empty?
+
+        names = @boot_strangers.first(3).map { |name| name.delete_prefix("#{Rails.root}/") }.join(", ")
+        more = @boot_strangers.size > 3 ? " 외 #{@boot_strangers.size - 3}개" : ""
+        "앱이 부팅한 뒤에 gem이 띄운 스레드가 살아 있었습니다(#{names}#{more}). Proven이 증명을 실행하는 프로세스(부팅한 프로세스에서 " \
+          "갈라져 나온 것)에는 그 스레드가 없습니다. 그 스레드가 앱의 일을 뒤에서 대신 한다면(주기적으로 도는 작업, 뒤에서 비우는 큐) " \
+          "그 일은 여기서 일어나지 않았고, 아래 판정에 들어 있지 않습니다."
       end
 
       # A proof file may begin with `require "test_helper"`, as a test would. That
@@ -237,11 +299,11 @@ module Proven
         return nil unless @err.tty?
 
         last = 0.0
-        lambda do |states:, transitions:, seconds:|
+        lambda do |states:, transitions:, seconds:, note: nil|
           next if seconds - last < 0.5
 
           last = seconds
-          @err.print "\r  상태 #{states}개, 실행 #{transitions}번, #{seconds.round}초 …\e[K"
+          @err.print "\r  상태 #{states}개, 실행 #{transitions}번, #{seconds.round}초 …#{" (#{note})" if note}\e[K"
         end
       end
 

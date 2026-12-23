@@ -183,7 +183,8 @@ module Proven
         end
         if (pursuit = stats.pursuit)
           reach =
-            if pursuit.exhausted then "이 세계에서 걸음을 이어 갈 수 있는 순서 전부를 한 번씩"
+            if pursuit.broken.to_i.positive? then Result.broken_text(pursuit.broken)
+            elsif pursuit.exhausted then "이 세계에서 걸음을 이어 갈 수 있는 순서 전부를 한 번씩"
             elsif pursuit.depth.positive? then "#{pursuit.depth}걸음 이하의 순서는 모두 한 번씩"
             else "한 걸음짜리도 다 보지는 못함"
             end
@@ -266,13 +267,41 @@ module Proven
         end
         if trace.reproduced && trace.runs
           drew = trace.drew ? " 이 실행에서 앱은 무작위로 수를 뽑습니다: #{trace.drew[0]} — #{trace.drew[1]}." : ""
-          lines << "      (새 프로세스에서 처음부터 #{trace.runs[1]}번 실행했고, #{trace.runs[0]}번 모두 같았습니다.#{drew})"
+          timed = trace.timed ? " 씨앗이 시각이라서, 실행마다 시작 시각을 1분씩 늦춰 가며 실행했습니다." : ""
+          lines << "      (새 프로세스에서 처음부터 #{trace.runs[1]}번 실행했고, #{trace.runs[0]}번 모두 같았습니다.#{drew}#{timed})"
         end
-        if trace.reproduced && trace.apart == false && !verdict.suspect && verdict.status != :unknown
-          lines << "      (걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다: 걸음마다 그 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \
-                   "않았습니다. 걸음을 곧바로 이어 실행하는 테스트나 스크립트에서는 재현되고, 손으로 천천히 따라 하면 재현되지 않습니다.)"
+        if trace.reproduced && !verdict.suspect && verdict.status != :unknown
+          if trace.apart == false then lines << (trace.bound ? bound_line(trace) : apart_line(trace))
+          elsif trace.slow then lines << unsettled_line(trace)
+          end
         end
         lines
+      end
+
+      # (for a run of which it could not be found out whether it shows with a
+      # second before each of its steps)
+      def unsettled_line(trace)
+        "      (걸음마다 그 앞에 1초를 두고도 일어나는 일인지는 알아내지 못했습니다: 그렇게 처음부터 다시 실행했을 때는 #{trace.slow}. " \
+          "걸음을 곧바로 이어 실행하면 위에 적은 대로 재현됩니다.)"
+      end
+
+      # (for a run that does not show with a second before each of its steps, and
+      # does when it begins a second later)
+      def apart_line(trace)
+        if trace.steps.size == 1
+          return "      (setup에 곧바로 이어 걸음을 실행할 때 일어나는 일입니다: 걸음 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \
+                 "않았습니다. setup에 이어 곧바로 걸음을 실행하는 테스트나 스크립트에서는 재현되고, 손으로 천천히 따라 하면 재현되지 않습니다.)"
+        end
+
+        "      (걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다: 걸음마다 그 앞에 1초를 두고 처음부터 다시 실행했을 때는 일어나지 " \
+          "않았습니다. 걸음을 곧바로 이어 실행하는 테스트나 스크립트에서는 재현되고, 손으로 천천히 따라 하면 재현되지 않습니다.)"
+      end
+
+      # (for a run that does not show when it begins a second later, either)
+      def bound_line(trace)
+        "      (실행을 시작하는 시각에 달린 일입니다: 같은 걸음을 1초 뒤에 시작했을 때도, 걸음마다 그 앞에 1초를 두었을 때도 일어나지 " \
+          "않았습니다. 시계를 #{Time.at(trace.bound).utc.strftime("%Y-%m-%d %H:%M:%S UTC")}에 맞추고 걸음을 곧바로 이어 실행하면 재현되고" \
+          "(travel_to), 다른 시각에는 재현되지 않을 수 있습니다. 앱이 '지금이 몇 초인가'를 수로 바꿔 쓰는 곳을 살펴보세요.)"
       end
 
       # How far into a second, in seconds: 600000 is "0.6".
@@ -407,6 +436,7 @@ module Proven
             "aligned" => stats.aligned,
             "pursuit" => stats.pursuit && {
               "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted, "pause" => stats.pursuit.pause,
+              "broken" => stats.pursuit.broken.to_i,
               "manner" => manner_data(stats.pursuit.manner)
             },
             "rechecked" => stats.rechecked,
@@ -441,6 +471,8 @@ module Proven
           "inherited_draw" => trace.inherited && { "what" => trace.inherited[0], "where" => trace.inherited[1] },
           "draw" => trace.drew && { "what" => trace.drew[0], "where" => trace.drew[1] },
           "runs" => trace.runs && { "same" => trace.runs[0], "made" => trace.runs[1] },
+          "clock_seed" => trace.timed && { "what" => trace.timed[0], "where" => trace.timed[1] },
+          "start_bound" => trace.bound && Time.at(trace.bound).utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
           "message" => trace.message,
           "location" => trace.location,
           "recipe" => trace.recipe,

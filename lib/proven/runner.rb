@@ -70,11 +70,16 @@ module Proven
     # +boot+: what the app did to the database while it booted, if anything (see CLI).
     # +boot_draw+: the number it drew at random while it booted, if it drew one.
     # +boot_clock+: where the app read the clock while it booted.
-    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil, boot_draw: nil, boot_clock: [])
+    # +boot_thread+: the thread it started while it booted, if it started one.
+    # +boot_ractor+: the Ractor it started while it booted, if it started one.
+    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil, boot_draw: nil, boot_clock: [],
+                   boot_thread: nil, boot_ractor: nil)
       @keep_going = keep_going
       @boot = boot
       @boot_draw = boot_draw
       @boot_clock = boot_clock
+      @boot_thread = boot_thread
+      @boot_ractor = boot_ractor
       @paths = paths
       @budget = budget
       @only = only
@@ -138,11 +143,20 @@ module Proven
         loads = []
         statements = nil
         heard = nil
-        draws = Chance.overhear { heard = Runner.listen_for_loads(file) { statements = Runner.listen_for_rows { load_file(file, loads) } } }
+        ractors = []
+        draws = Chance.overhear do
+          Runtime.ractors_started(ractors) { heard = Runner.listen_for_loads(file) { statements = Runner.listen_for_rows { load_file(file, loads) } } }
+        end
         heed_loads(file, heard)
+        # (This process was forked with one thread. Whatever else runs here now was
+        # started while the file was read.)
+        started, = Runtime.strangers(Rails.root.to_s)
         # What happened before any world began, and is the same in every process: no
         # proof of this file can be judged after it.
-        before = [@boot || loading_note(file, statements), @boot_draw, drawing_note(file, draws)].compact
+        before = [
+          @boot || loading_note(file, statements), @boot_draw, drawing_note(file, draws), @boot_thread || thread_note(file, started),
+          @boot_ractor || ractor_note(file, ractors)
+        ].compact
         proofs = expected.map do |label, declared|
           proof = Proof.all.find { |candidate| candidate.label == label } or raise DefinitionError,
             "#{relative(file)}: 증명 #{label}은(는) 다른 증명 파일과 함께 읽을 때만 정의됩니다. " \
@@ -310,11 +324,43 @@ module Proven
       def drawing_note(file, draws)
         return nil if draws.empty?
 
+        if (seeded = draws.find { |what, _| what.end_with?("srand") })
+          return "증명 파일(#{relative(file)})을 읽는 동안 srand로 Ruby의 무작위 생성기에 씨앗을 주었습니다(#{seeded[0]} — #{seeded[1]}). " \
+                 "증명은 이 프로세스에서 갈라져 나온(fork) 프로세스들에서 실행되는데, Ruby는 갈라져 나온 프로세스의 생성기에 새 씨앗을 줍니다: " \
+                 "그 씨앗은 증명이 실행될 때 남아 있지 않습니다. 씨앗이 정해져 있다고 믿고 쓴 증명일 수 있어서, 여기서 나온 결과는 증명으로도 " \
+                 "반례로도 삼지 않습니다. 정해진 수열이 필요한 곳에서는 그 자리에서 씨앗을 주어 만든 생성기를 쓰세요(Random.new(42).rand(6))."
+        end
+
         what, place = draws.first
         more = draws.size > 1 ? " (그리고 #{draws.size - 1}번 더)" : ""
         "증명 파일(#{relative(file)})을 읽는 동안 무작위로 수를 뽑았습니다(#{what} — #{place})#{more}. 그 수는 실행할 때마다 다릅니다: 증명이 " \
           "무엇을 확인하는지, 또는 그 수를 간직한 앱이 무엇을 하는지가 실행마다 달라지므로, 여기서 나온 결과는 증명으로도 반례로도 삼지 " \
           "않습니다. 값을 직접 적거나(예: amount: [1, 2, 3]) 행동의 인자로 받게 하세요."
+      end
+
+      # A thread that was started while the proof file was read (by the file, by
+      # what it requires - a test_helper - or by a class it had loaded), in words for
+      # the report of each of its proofs; nil if none was. The worlds are run in
+      # processes forked from this one, where that thread is not.
+      def thread_note(file, places)
+        return nil if places.empty?
+
+        more = places.size > 1 ? " (그리고 #{places.size - 1}곳 더)" : ""
+        "증명 파일(#{relative(file)})을 읽는 동안 스레드를 시작했습니다(#{relative(places.first)})#{more}. Proven은 여기서 갈라져 나온(fork) " \
+          "프로세스들에서 걸음을 실행하는데, 거기에는 그 스레드가 없습니다: 그 스레드가 하던 일은 여기서 일어나지 않았습니다. 그 스레드가 " \
+          "있다 해도, 스레드가 하는 일은 걸음 사이 어디에서든 일어날 수 있어서 Proven이 따라가지 못합니다. 그래서 여기서 나온 결과는 " \
+          "증명으로도 반례로도 삼지 않습니다. 나중에 할 일을 Active Job으로 큐에 넣으면(perform_later) '나중에 실행되는 걸음'으로 " \
+          "확인할 수 있습니다."
+      end
+
+      # A Ractor that was started while the proof file was read, in words for the
+      # report of each of its proofs; nil if none was (see Runtime.ractors_started).
+      def ractor_note(file, places)
+        return nil if places.empty?
+
+        "증명 파일(#{relative(file)})을 읽는 동안 Ractor를 시작했습니다(#{relative(places.first)}). Ractor 안에서 읽는 시각은 운영체제의 " \
+          "시계이고, 거기서 뽑는 무작위 수는 Proven에 들리지 않습니다. 걸음을 실행하는 프로세스(여기서 갈라져 나온 것)에는 그 Ractor가 " \
+          "없습니다. 그래서 여기서 나온 결과는 증명으로도 반례로도 삼지 않습니다."
       end
 
       # Returns false if the file had been loaded before (by another proof file, say).

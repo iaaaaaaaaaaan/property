@@ -416,6 +416,24 @@ Dir.mktmpdir("proven-engine") do |directory|
       # ($? is where the caller looks for how the program ended.)
       def self.backtick_status = [`sh -c "exit 3"`, $?.exitstatus]
       def self.system_status = [system("sh", "-c", "exit 4"), $?.exitstatus]
+      # The other roads Ruby has.
+      def self.kernel_backtick = Kernel.send(:`, "echo hi")
+      def self.open_pipe = open("|echo hi", &:read)
+      def self.io_read_pipe = IO.read("|echo hi")
+      def self.io_readlines_pipe = IO.readlines("|echo hi")
+      def self.io_foreach_pipe = IO.foreach("|echo hi").to_a
+      def self.pty
+        require "pty"
+        said = +""
+        PTY.spawn("echo", "hi") do |reader, _writer, pid|
+          said << reader.gets.to_s
+          Process.wait(pid)
+        end
+        said.strip
+      end
+      def self.forked = Process.wait2(fork { exit!(0) }).last.success?
+      # Reading a file is no program run, by whatever name.
+      def self.reads = [File.read(__FILE__).size, IO.read(__FILE__).size, IO.foreach(__FILE__).first, IO.foreach(__FILE__).inspect, open(__FILE__, &:gets)]
     end
   RUBY
   begin
@@ -439,14 +457,31 @@ Dir.mktmpdir("proven-engine") do |directory|
     check.call "앱의 코드가 다른 프로그램을 실행하면 어느 문으로든(`…`, system, spawn, Process.spawn, IO.popen, Open3) 알아채고, 실행은 그대로 된다",
       expected.all? { |door, (words, value)|
         program, returned = through.call(-> { ProvenDoors.public_send(door) })
-        program && program.first.start_with?("#{doors}:") && program.last == words && returned == value
+        program && program[0].start_with?("#{doors}:") && program[1] == words && program[2] == :program && returned == value
       }
+    roads = {
+      kernel_backtick: ["echo hi", "hi\n"], open_pipe: ["echo hi", "hi\n"], io_read_pipe: ["echo hi", "hi\n"],
+      io_readlines_pipe: ["echo hi", ["hi\n"]], io_foreach_pipe: ["echo hi", ["hi\n"]], pty: ["echo hi", "hi"]
+    }
+    check.call "다른 길로 실행해도 알아챈다: Kernel.`, open(\"|…\"), IO.read·readlines·foreach(\"|…\"), PTY.spawn",
+      roads.all? { |door, (words, value)|
+        program, returned = through.call(-> { ProvenDoors.public_send(door) })
+        program && program[0].start_with?("#{doors}:") && program[1] == words && program[2] == :program && returned == value
+      }
+    forked, born = through.call(-> { ProvenDoors.forked })
+    check.call "앱의 코드가 프로세스를 가르면(fork) 알아챈다. Proven이 가른 것은 적지 않는다",
+      forked && forked[0].start_with?("#{doors}:") && forked[2] == :fork && born == true &&
+      through.call(-> { Process.wait2(fork { exit!(0) }).last.success? }) == [nil, true]
+    read, got = through.call(-> { ProvenDoors.reads })
+    check.call "파일을 읽는 것은 프로그램을 실행하는 것이 아니다(File.read, IO.read, IO.foreach, open). 블록 없는 IO.foreach가 주는 것도 그대로다",
+      read.nil? && got[0] == got[1] && got[0].positive? && got[2].is_a?(String) && got[3] == %(#<Enumerator: IO:foreach(#{doors.to_s.inspect})>) &&
+      got[4] == got[2]
     check.call "앱 밖의 코드가 실행한 프로그램은 적지 않는다",
       through.call(-> { system("true") }) == [nil, true] && through.call(-> { Open3.capture2("echo", "hi").first }) == [nil, "hi\n"]
-    check.call "시계를 거두면 그 문들은 원래대로다",
-      Kernel.instance_method(:system).source_location.nil? && Kernel.instance_method(:`).source_location.nil? &&
-      Process.method(:spawn).source_location.nil? && IO.method(:popen).source_location.nil? &&
-      !Kernel.private_method_defined?(:__proven_real_system) && !Object.new.respond_to?(:system)
+    check.call "문은 한 번 서면 그대로 서 있다. 세계가 끝난 뒤에는 Ruby가 하던 대로 답하고, 누가 부를 수 있는지도 그대로다",
+      Proven::Clock.keeping.nil? && ProvenDoors.backtick == "hi\n" && ProvenDoors.system_call == true &&
+      Kernel.instance_method(:system).owner == Kernel && Kernel.private_method_defined?(:system) && Kernel.private_method_defined?(:`) &&
+      !Object.new.respond_to?(:system) && Process.method(:spawn).owner == Process.singleton_class && IO.method(:popen).owner == IO.singleton_class
   ensure
     File.delete(doors) if File.exist?(doors)
   end
@@ -454,6 +489,7 @@ Dir.mktmpdir("proven-engine") do |directory|
   # 앱이 부팅하는 동안과 증명 파일을 읽는 동안에는 시계의 문에 듣는 메서드가 걸려 있다(Clock.overhear). 그때 문을 쥔 것은
   # (Time.method(:now)를 상수에 담기, alias, 그 위에 제 메서드를 얹기 - Timecop이 읽힐 때 그렇게 한다) 그 뒤에도 답해야 하고,
   # 세계 안에서는 그 세계의 시계로 답해야 하며, 얹은 것은 치우면 안 된다.
+  Proven::Clock.stand
   untouched = Time.method(:now)
   Time.singleton_class.send(:alias_method, :proven_check_untouched, :now)
   near = ->(time) { (time.to_time - Time.proven_check_untouched).abs < 5 }
@@ -469,7 +505,7 @@ Dir.mktmpdir("proven-engine") do |directory|
     check.call "듣는 동안 쥔 시계의 문(메서드 객체, alias)은 듣기가 끝난 뒤에도 답한다: 운영체제의 시계로",
       near.call(held[:now].call) && near.call(held[:new].call) && held[:today].call == Date.today && near.call(held[:datetime].call) &&
       near.call(Time.proven_check_alias) && held[:new].call(2030, 1, 1).year == 2030 && held[:now].call(in: "+09:00").utc_offset == 32_400
-    check.call "듣기가 끝나면 문은 원래대로다",
+    check.call "듣는 것은 문을 건드리지 않는다: 듣기 전과 같은 메서드이고, Time에 new가 따로 생기지 않는다",
       Time.method(:now) == untouched && !Time.singleton_class.instance_methods(false).include?(:new)
 
     clock = Proven::Clock.new
@@ -500,30 +536,45 @@ Dir.mktmpdir("proven-engine") do |directory|
       ours = Time.now.year == 2030 && Time.proven_check_under.year == 2030 && clock.disturbed.nil?
       stopped = Time.at(0)
       moved = clock.disturbed
-      unheeded = Time.now.year == 2030
+      heeded = Time.now.year == 1970
       stopped = nil
-      settled = clock.disturbed.nil?
+      settled = clock.disturbed.nil? && Time.now.year == 2030
     ensure
       clock.release
     end
-    check.call "그 도구를 읽어 둔 앱에서도 세계의 시계는 Proven의 것이고, 그 도구가 시간을 멈추면 알아챈다",
-      ours && moved == :moved && unheeded && settled
+    check.call "그 도구를 읽어 둔 앱에서도 세계의 시각은 Proven의 시계에서 온다(도구는 그 위에 얹혀 있다). 도구가 시간을 멈추면 앱은 실제로 그렇듯 " \
+               "멈춘 시각을 보고, 멈춘 채로 있으면 알아채며, 풀고 나면 문제 삼지 않는다",
+      ours && moved == :moved && heeded && settled
+    # 세계가 시작된 뒤에 문 위에 다른 메서드를 얹고 되돌리지 않은 것(Rails의 travel_to를 다른 객체에서 부른 것)도 알아챈다.
+    clock = Proven::Clock.new
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      Time.singleton_class.send(:alias_method, :proven_check_stubbed, :now)
+      Time.define_singleton_method(:now) { |**| Time.at(0) }
+      replaced = clock.disturbed
+      Time.singleton_class.send(:alias_method, :now, :proven_check_stubbed)
+      Time.singleton_class.send(:remove_method, :proven_check_stubbed)
+      back = clock.disturbed.nil? && Time.now.year == 2030
+    ensure
+      clock.release
+    end
+    check.call "세계가 시작된 뒤에 문 위에 다른 시계를 걸어 둔 채면 알아채고(travel_to를 다른 객체에서 부른 것), 걷어 내면 문제 삼지 않는다",
+      replaced == :replaced && back
 
-    # 세계가 시작되기 전에 쥐어 둔 다른 문들은 원래 메서드다(그 문들은 세계가 시작될 때 걸린다). 하던 대로 동작해야 한다.
-    # Proven은 그것으로 한 일을 듣지 못한다: 알려진 한계이고, 여기 적어 둔 대로다.
-    # (무작위의 문은 다르다. 부팅 전에 한 번 놓고 떼지 않으므로 쥐어 둔 것도 그 문이고, 들린다: 아래 무작위의 검사.)
+    # 세계가 시작되기 전에 쥐어 둔 다른 문들도 문 그 자체다(문은 앱이 부팅하기 전에 한 번 서고 그대로 있다). 하던 대로 동작하고,
+    # 세계 안에서는 그것으로 한 일도 들린다.
     before = { gettime: Process.method(:clock_gettime), mtime: File.method(:mtime), sleep: method(:sleep), system: method(:system) }
     clock = Proven::Clock.new
     clock.set(Time.utc(2030, 1, 1))
     begin
       as_ever = before[:gettime].call(Process::CLOCK_REALTIME) < Time.utc(2029, 1, 1).to_f && before[:mtime].call(__FILE__).year < 2030 &&
                 before[:sleep].call(0).zero? && before[:system].call("true") == true
-      unheard = clock.wall.nil? && clock.program.nil?
+      heard = clock.wall.to_s.start_with?("#{__FILE__}:")
     ensure
       clock.release
     end
-    check.call "세계가 시작되기 전에 쥐어 둔 다른 문들(Process.clock_gettime, File.mtime, sleep, system)은 하던 대로 동작한다(듣지는 못한다)",
-      as_ever && unheard
+    check.call "세계가 시작되기 전에 쥐어 둔 다른 문들(Process.clock_gettime, File.mtime, sleep, system)도 하던 대로 동작하고, 세계 안에서 들린다",
+      as_ever && heard
   ensure
     Time.singleton_class.send(:alias_method, :now, :proven_check_untouched)
     %i[proven_check_untouched proven_check_alias proven_check_under].each do |name|
@@ -614,6 +665,24 @@ Dir.mktmpdir("proven-engine") do |directory|
       def self.unseeded = Random.new.rand(1000).class
       def self.kept = (@kept ||= Random.new(5)).rand(1000)
 
+      # Draws that reach the door through other hands (review 7).
+      Deck = Struct.new(:cards) do
+        extend Forwardable
+        def_delegator :cards, :sample, :pick
+        delegate_missing_to :cards
+      end
+      def self.by_try = [7].try(:sample)
+      def self.by_then = [7].then(&:sample)
+      def self.by_forwardable = Deck.new([7]).pick
+      def self.by_missing = Deck.new([7]).shuffle.size
+      def self.early_bytes = EARLY.bytes(2).size
+      def self.early_hex = EARLY.hex(2).size
+      def self.class_bytes = Random.bytes(2).size
+      def self.clock_seed = Random.new(Time.now.to_i).rand(1000).class
+      def self.milli_seed = Random.new((Time.now.to_f * 1000).to_i).rand(1000).class
+      def self.sown = [Random.new(77).rand(1000), Random.new(78).rand(1000)]
+      def self.reseed = srand(srand).class
+
       # A Random of the app's own: what its new takes is no seed.
       class Sided < Random
         def initialize(sides)
@@ -678,6 +747,43 @@ Dir.mktmpdir("proven-engine") do |directory|
     check.call "씨앗을 주어 만든 생성기도 그 블록이 끝난 뒤에 뽑으면 무작위로 듣는다(몇 번째 수인지가 상태에 없다)",
       heard[:kept] == ["Random#rand"] && kept_as_ever
     check.call "앱 밖의 코드가 생성기로 뽑은 수는 적지 않는다", outside == 2 && heard[:outside].empty?
+    # 일곱 번째 검토: 뽑는 문에 다른 손을 거쳐 닿는 것, 수가 아닌 것을 받는 것, 시계에서 온 씨앗, srand.
+    handed = %i[by_try by_then by_forwardable by_missing early_bytes early_hex class_bytes clock_seed milli_seed sown reseed]
+    lines = {}
+    begin
+      handed.each do |door|
+        Proven::Chance.forget
+        Proven::Chance.listener = lambda do |what, place|
+          heard[door] << what if place.start_with?("#{dice}:")
+          (lines[door] ||= []) << File.readlines(dice.to_s)[place.split(":").last.to_i - 1].to_s[/def self\.(\w+)/, 1] if place.start_with?("#{dice}:")
+        end
+        answers[door] = ProvenDice.public_send(door)
+        answers[:seeds] = Proven::Chance.seeds.map(&:first) if door == :sown
+        answers[:timed] = Proven::Chance.timed&.first(2) if door == :milli_seed
+      end
+    ensure
+      Proven::Chance.listener = nil
+    end
+    check.call "다른 손을 거쳐 뽑은 것도 앱이 뽑은 것으로 듣고, 뽑으라고 한 앱의 줄을 적는다(try, then(&:sample), Forwardable, delegate_missing_to)",
+      heard.slice(:by_try, :by_then, :by_forwardable, :by_missing) ==
+        { by_try: ["sample"], by_then: ["sample"], by_forwardable: ["sample"], by_missing: ["shuffle"] } &&
+      lines.slice(:by_try, :by_then, :by_missing) == { by_try: ["by_try"], by_then: ["by_then"], by_missing: ["by_missing"] }
+    check.call "씨앗을 모르는 생성기에서 바이트·16진 글자를 받는 것도, Random.bytes도 무작위로 듣는다",
+      heard.slice(:early_bytes, :early_hex, :class_bytes) ==
+        { early_bytes: ["Random#bytes"], early_hex: ["Random#bytes"], class_bytes: ["Random.bytes"] } &&
+      answers.slice(:early_bytes, :early_hex, :class_bytes) == { early_bytes: 2, early_hex: 4, class_bytes: 2 }
+    now = Time.now
+    readings = [now.to_i, (now.to_f * 1000).to_i, (now.to_f * 1_000_000).to_i, (now.to_r * 1_000_000_000).to_i, now.to_f, now.to_i - 86_400 * 300]
+    others = [now.usec, 42, 0, -5, now.to_i - 86_400 * 500, now.to_i * 7, nil, "12", now, 2**80]
+    check.call "씨앗이 지금 시각(1970년부터 센 초·밀리초·마이크로초·나노초)이면 씨앗 없이 만든 생성기처럼 무작위로 듣는다. 다른 수는 시각으로 치지 않는다",
+      heard.slice(:clock_seed, :milli_seed) ==
+        { clock_seed: ["Random.new(시각)", "Random#rand"], milli_seed: ["Random.new(시각)", "Random#rand"] } &&
+      answers[:timed].to_a.first == "Random.new(시각)" && answers[:timed].to_a.last.to_s.start_with?("#{dice}:") &&
+      readings.all? { |number| Proven::Clock.reading?(number) } && others.none? { |number| Proven::Clock.reading?(number) }
+    check.call "앱이 생성기에 준 씨앗은 걸음의 결과에 넣으려고 적어 둔다(씨앗을 준 생성기의 수는 여전히 듣지 않는다)",
+      !heard.key?(:sown) && answers[:seeds] == %w[77 78] && answers[:sown] == [Random.new(77).rand(1000), Random.new(78).rand(1000)]
+    check.call "srand는 무작위로 듣는다(돌려주는 것이 Ruby가 뽑아 둔 씨앗이고, 뒤에 뽑는 수가 그 프로세스에서 몇 번째인지에 달린다)",
+      heard[:reseed] == %w[srand srand] && answers[:reseed] == Integer
     # 물려받은 생성기 - 이 프로세스가 갈라져 나오기 전에 만들어진 것 - 에서 앱이 뽑았는지를 안다. Proven의 프로세스들은 그런 생성기를 모두 같은
     # 자리에서 물려받으므로, 거기서 뽑은 실행은 다시 실행해 같게 나와도 재현으로 치지 않는다.
     forked = lambda do |&work|
@@ -794,9 +900,20 @@ Dir.mktmpdir("proven-engine") do |directory|
       differing.empty?
     check.call "Time·Date·DateTime을 상속한 앱의 클래스가 받는 지금 시각도 Proven의 시계의 것이다(제 initialize를 거쳐 만든 것도), 읽은 차례대로",
       own.all? { |time| time.year == 2030 } && own.first(6).each_cons(2).all? { |earlier, later| earlier < later } && undisturbed
-    check.call "시계를 거두면 Time#initialize도 원래대로다",
-      Time.instance_method(:initialize).source_location&.first.to_s.start_with?("<internal:") &&
-      Time.private_instance_methods(false).grep(/proven/).empty? && ProvenShapes::Custom.new.year < 2030
+    # 문을 블록으로 만든 메서드로 세우면 Ractor는 그 문을 부르지 못한다(Ractor::IsolationError). 문은 def로 세운다.
+    Warning[:experimental] = false
+    inside =
+      begin
+        Ractor.new { [Time.now.year, Time.new.year, Date.today.year, rand(3), Random.new(3).rand(5), [1, 2].sample, Process.clock_gettime(Process::CLOCK_REALTIME).class] }.take
+      rescue Ractor::Error, StandardError => error
+        error
+      end
+    check.call "문은 Ractor 안에서도 부를 수 있다(세계 밖에서는 Ruby가 하던 대로 답한다)#{" - #{inside.class}: #{inside.message[0, 120]}" if inside.is_a?(Exception)}",
+      inside.is_a?(Array) && inside[0] == Time.now.year && inside[1] == Time.now.year && inside[2] == Date.today.year &&
+      (0..2).cover?(inside[3]) && inside[4] == Random.new(3).rand(5) && [1, 2].include?(inside[5]) && inside[6] == Float
+    check.call "세계가 끝나면 Time#initialize도 Ruby가 하던 대로 답한다(여전히 Time의 것이고, 밖에서 부를 수 없다)",
+      Time.instance_method(:initialize).owner == Time && Time.private_method_defined?(:initialize) && ProvenShapes::Custom.new.year < 2030 &&
+      Time.new(2031, 2, 3).month == 2
   ensure
     File.delete(shapes) if File.exist?(shapes)
   end

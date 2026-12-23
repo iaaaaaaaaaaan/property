@@ -37,8 +37,21 @@ module Proven
     # +manner+: nil, or the other way in which they were lived through:
     # [:apart, whole seconds before each step] or [:late, microseconds into the
     # second at which the clock started].
-    Pursuit = Struct.new(:paths, :depth, :exhausted, :pause, :manner)
+    # +broken+: how many of them did not go the way that was asked for - a step
+    # before the last ended otherwise than it had in the execution it follows on
+    # from, or a step could not be taken at all, or was not one this execution
+    # had to choose from (see Explorer#follow). With one of those, not every
+    # order has been lived through, however many were tried.
+    Pursuit = Struct.new(:paths, :depth, :exhausted, :pause, :manner, :broken)
     ActionStats = Struct.new(:runs, :changed, :failed, :raised, :cut, :assertions)
+
+    # How far real executions got when some of them did not go as asked (see
+    # Pursuit#broken): said in a verdict and in the report alike.
+    def self.broken_text(count)
+      "그 가운데 #{count}개는 적힌 순서대로 가지 못함: 앞선 걸음이 지난번과 다르게 끝났거나, 걸음에 줄 인자(레코드, 블록이나 스코프가 " \
+        "골라 준 값)가 그 실행의 세계에는 없었습니다(실행마다 새로 뽑히는 id·토큰이 DB에 들어가는 세계, 뽑힌 수에 따라 달리 끝나는 걸음). " \
+        "그래서 모든 순서를 실행해 본 것은 아닙니다"
+    end
 
     attr_reader :proof, :file, :world, :stats, :verdicts, :problems, :notes
 

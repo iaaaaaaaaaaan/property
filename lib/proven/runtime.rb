@@ -13,6 +13,67 @@ module Proven
   # on its queue, the proof's instance variables, its browser (the cookies and
   # settings of its integration session), and the locale and time zone in force.
   class Runtime
+    # Where +thread+ was begun ("/app/config/initializers/worker.rb:3"), as Ruby
+    # tells it; nil for the first thread of a process. (A thread's name may have
+    # blanks in it: "AR Pool Reaper".)
+    def self.birthplace(thread)
+      thread.inspect[/ (\S+:\d+) [\w ]+>\z/, 1]
+    end
+
+    # Threads that libraries keep for housekeeping of their own, which nothing
+    # the app does hangs on: Active Record's pool reaper, the thread behind
+    # Timeout.
+    HOUSEKEEPING = /\A(?:AR Pool Reaper|Timeout stdlib thread)\z/
+
+    # The threads that are alive in this process besides the one that asks (and
+    # Proven's own): [ours, others]. +ours+ are the places where the app's own code
+    # - a file under +root+ (not a gem), a proof file - began one, or is running on
+    # one right now.
+    # +others+ are the rest, by name or birthplace, without the housekeeping ones.
+    #
+    # Asked once the app has booted. Every process Proven judges in is forked from
+    # the one that booted the app, and a forked process has none of these threads:
+    # whatever they do in the real app is not done there.
+    def self.strangers(root)
+      root = "#{root}/"
+      vendor = "#{root}vendor/"
+      ours = lambda do |place|
+        place && ((place.start_with?(root) && !place.start_with?(vendor)) || Proven.proof_file?(place[/\A(.+?):\d+/, 1]))
+      end
+      mine = []
+      others = []
+      Thread.list.each do |thread|
+        next if thread == Thread.current || thread.name.to_s.start_with?("proven")
+
+        born = birthplace(thread)
+        place = ours.call(born) ? born : thread.backtrace&.find(&ours)&.[](/\A.+?:\d+/)
+        if place then mine << place.delete_prefix(root)
+        elsif !thread.name.to_s.match?(HOUSEKEEPING) then others << (thread.name || born || thread.inspect).to_s
+        end
+      end
+      [mine.uniq, others.uniq]
+    end
+
+    # Runs the block and adds to +places+ where a Ractor was started meanwhile
+    # ("/app/config/initializers/noise.rb:1"), by whomever. Asked while the app
+    # boots and while a proof file is read: what a Ractor reads of the clock is
+    # the machine's, what it draws at random is heard by nobody (see Doors), and
+    # one that lives on is not there in the processes forked later.
+    def self.ractors_started(places)
+      trace = TracePoint.new(:call) do
+        frame = caller_locations(2, 1)&.first
+        places << "#{frame&.absolute_path || frame&.path}:#{frame&.lineno}"
+      end
+      begin
+        trace.enable(target: Ractor.method(:new))
+      rescue ArgumentError
+        trace = nil
+      end
+      yield
+    ensure
+      trace&.disable
+    end
+
     # A step the developer declared: an action with one choice of arguments.
     Step = Struct.new(:action, :args) do
       def to_s
@@ -37,8 +98,8 @@ module Proven
     # the waiting jobs and runs it. +job+ is the job without its random id; +key+
     # says which of the waiting jobs it is, by what the job is and by where its
     # times stand among the times of the state it waits in (see Timeline).
-    # +place+: nil, or where the job stood among the waiting jobs that were the
-    # same but for their times (see #counterpart).
+    # +place+: where the job stood among the waiting jobs that were the same but
+    # for their times (see #counterpart).
     JobStep = Struct.new(:job, :key, :place) do
       def to_s
         "(작업) #{Runtime.show_job(job)}"
@@ -89,11 +150,19 @@ module Proven
     # +held+: what each step property said about the step, if it ran to its end:
     # [number, status, message, location]. Their answers are part of what a step
     # did, like the answers to its requests.
-    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen, :held) do
+    #
+    # +seeds+: the seeds the app's code gave to generators it made on the way,
+    # with where (see Chance.seeds). Two runs of a step that seeded a generator
+    # differently were not the same run either: the numbers it then gave may
+    # have decided nothing this time, and something the next.
+    #
+    # +own+: true for a step that ended in an exception of the proof's own making
+    # - a name the proof does not know - which says nothing about the app.
+    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen, :held, :seeds, :own) do
       # (A time in a message is told to the second: the fraction below it only
       # says how often the clock had been read by then.)
       def signature
-        [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen, held&.map { |answer| answer.first(2) }]
+        [kind, error, message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), assertions, seen, seeds, held&.map { |answer| answer.first(2) }]
       end
 
       # What the app did, without what the step properties said about it.
@@ -103,8 +172,10 @@ module Proven
 
       # The signature of a run of the same step at other times: a time in a
       # message is not told at all.
+      # (A seed is a number that is made something of, not a time that is only
+      # earlier or later than another: it is told as it is.)
       def timeless
-        [kind, error, Timeline.timeless(message), assertions, seen, held&.map { |answer| answer.first(2) }]
+        [kind, error, Timeline.timeless(message), assertions, seen, seeds, held&.map { |answer| answer.first(2) }]
       end
 
       def completed?
@@ -154,11 +225,16 @@ module Proven
     }.freeze
     # Words on a line of a proof that reach for the answer to a request.
     # (Not a method called on something else: document.response is the app's own.)
+    # Frames of Rails' assertions, as a backtrace writes them (Ruby 3.3: in
+    # `assert_nothing_raised'; from 3.4 on: in 'ActiveSupport::Testing::Assertions#assert_nothing_raised').
+    NOTHING_RAISED = %r{/active_support/testing/assertions\.rb:\d+:in [`'](?:[\w:]+[#.])?assert_nothing_raised'}
+    OR_WARN = %r{/active_support/testing/assertions\.rb:\d+:in [`'](?:[\w:]+[#.])?_assert_nothing_raised_or_warn'}
+
     ANSWER = /(?<![.\w@:])response\b|\bassert_select\b|\bassert_dom\b|\bcss_select\b|\bhtml_document\b|(?<![.\w@:])parsed_body\b/
 
     # SQL that asks the database for a random value, and SQL that makes storage
     # belonging to one connection only. Neither can be followed.
-    CHANCE = /\b(?:random|randomblob)\s*\(/i
+    CHANCE = Store::Sqlite::CHANCE
     ELSEWHERE = /\A\s*ATTACH\b|\bCREATE\s+TEMP(?:ORARY)?\b/i
     # An INSERT: 1 the table, 2 the columns it gives values for (if it lists them), 3 DEFAULT VALUES.
     INSERT = /\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?\s*(DEFAULT\s+VALUES\b)?/im
@@ -468,21 +544,30 @@ module Proven
       end
       raise DefinitionError, "행동의 인자를 고르는 블록은 읽기만 해야 하는데 #{disturbed}." if disturbed
 
-      declared + waiting_keys.uniq(&:last).map { |job, key| JobStep.new(job.shape, key) }
+      places = Hash.new(0)
+      declared + waiting_keys.uniq(&:last).map do |job, key|
+        form = job_form(job.shape)
+        JobStep.new(job.shape, key, (places[form] += 1) - 1)
+      end
     end
 
     # The job step that stands, in the state the world is in, where +step+ stood
-    # in the run that listed it. That run began at another time, so the times in
-    # the job's data - and with them its key - are other ones here: it is the job
-    # at the same place (+place+) among the waiting jobs that are the same but
-    # for their times. Any other step is itself.
+    # in the run that listed it. A run that is made again may begin at another
+    # time, or with other pauses between its steps, so the times in the job's
+    # data - and with them its key - may be other ones here: it is the job at the
+    # same place (+place+) among the waiting jobs that are the same but for their
+    # times. Any other step is itself.
     def counterpart(step)
       return step unless step.is_a?(JobStep) && step.place
 
-      form = ->(shape) { Values.exact(Timeline.timeless(["job", shape])) }
-      wanted = form.call(step.job)
-      job, key = waiting_keys.uniq(&:last).select { |waiting, _| form.call(waiting.shape) == wanted }[step.place]
+      wanted = job_form(step.job)
+      job, key = waiting_keys.uniq(&:last).select { |waiting, _| job_form(waiting.shape) == wanted }[step.place]
       job ? JobStep.new(job.shape, key, step.place) : step
+    end
+
+    # What a job is but for its times.
+    def job_form(shape)
+      Values.exact(Timeline.timeless(["job", shape]))
     end
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
@@ -630,6 +715,7 @@ module Proven
         end
       end
       clock_defaults = @database.clock_defaults
+      chance_defaults = @database.chance_defaults
       # An app runs the same few statements over and over; each text is judged once.
       judged = {}
       home = Thread.current
@@ -641,8 +727,8 @@ module Proven
         judged.clear if judged.size > 10_000
         kind, timed = judged.fetch(sql) do
           judged[sql] = [
-            if sql.match?(Store::Sqlite::CLOCK) || fills_in_time?(sql, clock_defaults) then :database_clock
-            elsif sql.match?(CHANCE) then :database_chance
+            if sql.match?(Store::Sqlite::CLOCK) || leaves_to_the_database?(sql, clock_defaults) then :database_clock
+            elsif sql.match?(CHANCE) || leaves_to_the_database?(sql, chance_defaults) then :database_chance
             elsif sql.match?(ELSEWHERE) then :connection_storage
             end,
             sql.match?(TIME_FUNCTION)
@@ -678,12 +764,26 @@ module Proven
       # Every thread that begins while a block runs (see other_thread).
       @births = TracePoint.new(:thread_begin) { @begun&.push(Thread.current) }
       @births.enable
-      @clock.company = -> { @begun&.any?(&:alive?) }
+      # (A thread a library keeps for its own housekeeping - the one behind
+      # Timeout, first started when the app first sets a limit - is nobody the app
+      # is waiting for.)
+      @clock.company = -> { @begun&.any? { |thread| thread.alive? && !thread.name.to_s.match?(HOUSEKEEPING) } }
+      # A Ractor that is started while a block runs (see unit): where.
+      @ractors = TracePoint.new(:call) do
+        frame = caller_locations(2, 1)&.first
+        @ractor ||= "#{frame&.absolute_path || frame&.path}:#{frame&.lineno}" if @begun
+      end
+      begin
+        @ractors.enable(target: Ractor.method(:new))
+      rescue ArgumentError
+        @ractors = nil
+      end
       yield
     ensure
       if subscribers
         @watched = false
         Chance.listener = nil
+        @ractors&.disable
         @births&.disable
         @refusals&.disable
         subscribers.each { |subscriber| ActiveSupport::Notifications.unsubscribe(subscriber) }
@@ -810,11 +910,16 @@ module Proven
       rescue Minitest::Skip
         [nil, Check.new(:error, "확인 블록 안에서는 skip을 쓸 수 없습니다. 참인지 거짓인지를 돌려주세요.", where)]
       rescue Minitest::UnexpectedError => wrapped
-        raise wrapped.error if passes_through?(wrapped.error)
+        error = wrapped.error
+        raise error if passes_through?(error)
         return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
 
-        [nil, Check.new(:error, "확인 블록이 예외로 끝났습니다: #{wrapped.error.class}: #{wrapped.error.message}#{hint(wrapped.error)}",
-          location(wrapped.error, block))]
+        # (An assertion that failed, as in a step: see #ended.)
+        if said_not_to_raise?(error) && !proofs_own?(error)
+          return [nil, Check.new(:false, "assert_nothing_raised 안에서 예외가 났습니다 — #{error.class}: #{error.message}", location(error, block))]
+        end
+
+        [nil, Check.new(:error, "확인 블록이 예외로 끝났습니다: #{error.class}: #{error.message}#{hint(error)}", location(error, block))]
       rescue *@failures => failure
         return [nil, Check.new(:error, "확인 블록은 읽기만 해야 하는데 #{@disturbed}.", where)] if @disturbed
 
@@ -1066,7 +1171,15 @@ module Proven
         outcome
       end
 
-      def finish(doing, assertions, block)
+      def finish(doing, assertions, block, &work)
+        outcome = ended(doing, assertions, block, &work)
+        outcome.seeds = Chance.seeds
+        outcome
+      ensure
+        @waiting = @arrived if @arrived
+      end
+
+      def ended(doing, assertions, block)
         unit(doing) { yield }
         if (failure = @noted.first)
           return Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call, seen)
@@ -1080,12 +1193,19 @@ module Proven
           "행동 안에서는 skip을 쓸 수 없습니다(#{skip.message}). 이 상태에서 할 일이 없으면 next로 블록을 끝내세요",
           location(skip, block), assertions.call, seen)
       rescue Minitest::UnexpectedError => wrapped
-        # Rails' block assertions (assert_difference, assert_nothing_raised, ...) hand
-        # on what their block raised wrapped like this. It is an exception, not a
-        # failed assertion.
+        # Rails' block assertions hand on what their block raised wrapped like this.
+        # To assert_difference and its kind it is an exception, not a failed
+        # assertion: they assert something else. An assert_nothing_raised that the
+        # proof wrote is the proof saying "this does not raise" - there the
+        # exception is that assertion failing, and it is looked into like any other.
         error = wrapped.error
         raise error if passes_through?(error)
+        return its_own(error, block, assertions, seen) if proofs_own?(error)
 
+        if said_not_to_raise?(error)
+          return Outcome.new(:failed, error.class.name,
+            "assert_nothing_raised 안에서 예외가 났습니다 — #{error.class}: #{error.message}", location(error, block), assertions.call, seen)
+        end
         Outcome.new(:raised, error.class.name,
           "#{error.message} (assert_difference 같은 블록 단언 안에서 난 예외입니다. 예상한 예외라면 assert_raises를 예외가 나는 코드 바로 둘레에 쓰세요)",
           location(error, block), assertions.call, seen)
@@ -1093,10 +1213,34 @@ module Proven
         Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call, seen)
       rescue Exception => error # rubocop:disable Lint/RescueException
         raise if passes_through?(error)
+        return its_own(error, block, assertions, seen) if proofs_own?(error)
 
         Outcome.new(:raised, error.class.name, "#{error.message}#{hint(error)}", location(error, block), assertions.call, seen)
-      ensure
-        @waiting = @arrived if @arrived
+      end
+
+      def its_own(error, block, assertions, seen)
+        outcome = Outcome.new(:raised, error.class.name, "#{error.message}#{hint(error)}", location(error, block), assertions.call, seen)
+        outcome.own = true
+        outcome
+      end
+
+      # Did +error+ come out of an assert_nothing_raised that the proof (or a helper
+      # of its) called? Rails' other block assertions run their block through
+      # assert_nothing_raised as well, by way of _assert_nothing_raised_or_warn:
+      # that one is theirs, not the proof's.
+      def said_not_to_raise?(error)
+        frames = error.backtrace || []
+        frames.each_with_index.any? do |frame, index|
+          frame.match?(NOTHING_RAISED) && !frames[index + 1].to_s.match?(OR_WARN)
+        end
+      end
+
+      # A name the proof itself does not know (a helper that is not there, a typo)
+      # says nothing about the app.
+      def proofs_own?(error)
+        error.is_a?(NameError) && error.receiver.is_a?(Proof)
+      rescue ArgumentError
+        false
       end
 
       # The answers the block got to its requests, in order (see Outcome).
@@ -1197,6 +1341,7 @@ module Proven
         @expected = []
         @observed = []
         @begun = []
+        @ractor = nil
         @elsewhere = nil
         load_queues
         guarded = -> { Thread.handle_interrupt(Stuck => :immediate, &block) }
@@ -1222,6 +1367,13 @@ module Proven
           # thread) or an exception the block ends with is still what gets reported:
           # it happened, and it counts only if it happens again from the very start.
           site, running = other_thread
+          if @ractor
+            raise Unsupported,
+              "앱이 Ractor를 시작했습니다(#{@ractor.delete_prefix("#{Rails.root}/")}). Ractor 안에서 하는 일은 그 블록이 끝난 뒤를 포함해 " \
+              "언제든 일어날 수 있고, Proven은 블록 하나를 한 걸음으로 보기 때문에 그 사이사이를 따라갈 수 없습니다. 게다가 Ractor 안에서 읽는 " \
+              "시각은 Proven의 시계가 아니라 운영체제의 시계이고, 거기서 뽑는 무작위 수는 Proven에 들리지 않습니다. " \
+              "나중에 할 일을 Active Job으로 큐에 넣으면(perform_later) '나중에 실행되는 걸음'으로 확인할 수 있습니다."
+          end
           if site && (running || (finished && @noted.empty?))
             raise Unsupported,
               "앱이 다른 스레드에서 일을 했습니다(#{site.to_s.delete_prefix("#{Rails.root}/").gsub(/\s+/, " ")[0, 160]}). 스레드가 하는 일은 " \
@@ -1257,7 +1409,7 @@ module Proven
         (begun + Thread.list).uniq.each do |thread|
           next if thread == Thread.current || thread.name.to_s.start_with?("proven")
 
-          born = thread.inspect[/\A#<Thread:0x\h+(?:@\S*)? (.+:\d+) [\w ]+>\z/, 1]
+          born = Runtime.birthplace(thread)
           born = nil unless ours.call(born)
           frame = thread.alive? ? thread.backtrace&.find(&ours) : nil
           next unless born || frame
@@ -1352,13 +1504,14 @@ module Proven
 
         case @clock.disturbed
         when :replaced
-          "블록이 Proven의 시계 대신 다른 시계를 걸어 놓았습니다(Rails의 travel_to·freeze_time을 증명이 아닌 다른 객체에서 불렀습니다). " \
-            "그 시계는 Proven이 걸음마다 되돌리지 못합니다. 증명 안에서 travel / travel_to를 쓰세요."
+          "블록이 Proven의 시계 위에 다른 시계를 걸어 놓은 채로 끝났습니다(Rails의 travel_to·freeze_time을 증명이 아닌 다른 객체에서 부르고 " \
+            "되돌리지 않았습니다). 그 시계는 Proven이 따라가는 상태 밖에 있어서 걸음마다 되돌리지 못합니다. 증명 안에서 travel / travel_to를 쓰세요."
         when :moved
-          "시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓았습니다 - 이 블록에서, 또는 그 전에(앱이 부팅할 때나 증명 파일이 읽은 " \
-            "test_helper에서). " \
-            "Proven의 시계는 그 도구를 따르지 않습니다: 앱은 그 도구가 정한 시각이 아니라 Proven의 시계를 보고, 그 도구가 한 일을 Proven이 걸음마다 " \
-            "되돌리지도 못합니다. 증명 안에서는 Timecop.travel 대신 travel / travel_to를, Timecop.freeze 대신 clock을 쓰세요."
+          "시계를 바꾸는 다른 도구(Timecop 같은 것)가 시간을 멈추거나 움직여 놓은 채입니다 - 이 블록에서 그랬거나, 그 전부터(앱이 부팅할 때나 " \
+            "증명 파일이 읽은 test_helper에서) 그랬습니다. 그 도구가 붙들고 있는 시각은 Proven이 따라가는 상태 밖에 있습니다: travel로 " \
+            "움직이지 않고, 걸음마다 되돌려지지도 않습니다. 증명 안에서는 Timecop.travel 대신 travel / travel_to를, Timecop.freeze 대신 " \
+            "clock을 쓰세요. (블록을 받는 형태 - Timecop.travel(t) { ... } - 는 블록이 끝나면 시계가 돌아오므로 그대로 실행됩니다: 그 안에서 " \
+            "앱은 실제로 그렇게 실행할 때처럼 그 도구가 정한 시각을 봅니다.)"
         end
       end
 
@@ -1597,14 +1750,15 @@ module Proven
         false
       end
 
-      # An INSERT that leaves out a column the database then fills with its own clock.
+      # An INSERT that leaves out a column the database then fills by itself: with
+      # its own clock, with a random value (+defaults+: those columns, by table).
       # Only the list of columns the statement gives values for counts: the column's
       # name also appears after RETURNING, where Rails asks for what the database put in.
-      def fills_in_time?(sql, clock_defaults)
-        return false if clock_defaults.empty?
+      def leaves_to_the_database?(sql, defaults)
+        return false if defaults.empty?
 
         match = sql.match(INSERT) or return false
-        columns = clock_defaults[match[1]] or return false
+        columns = defaults[match[1]] or return false
         return true if match[3]       # DEFAULT VALUES: every column is left to the database
         return false unless match[2]  # no list: every column is given a value
 
