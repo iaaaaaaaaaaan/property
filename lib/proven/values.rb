@@ -10,7 +10,7 @@ module Proven
   # from the database whenever it is needed. That is what lets a step be run again
   # later, in a fresh database, by another process.
   module Values
-    ALLOWED = "레코드, 정수, 실수, 소수(BigDecimal), 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date), 기간(15.minutes)과 " \
+    ALLOWED = "레코드, 수(정수, 실수, 소수 BigDecimal, 유리수), 문자열, 심볼, true/false/nil, 시각(Time), 날짜(Date), 기간(15.minutes)과 " \
       "그것들의 배열·해시만 쓸 수 있습니다."
 
     # Raised for something a step property read that cannot be held on to.
@@ -111,8 +111,17 @@ module Proven
         raise DefinitionError, "#{what}: NaN/Infinity는 쓸 수 없습니다." unless value.finite?
         # (Written the way Rails writes a decimal: the same text for the same number.)
         { "decimal" => value.to_s("F") }
+      when Rational then { "rational" => value.to_s }
       # (Module#=== and not is_a?: a Duration says it is whatever its number is.)
-      when ActiveSupport::Duration then { "duration" => value.iso8601 }
+      #
+      # A duration is its number of seconds, its parts and whether its length
+      # depends on the calendar, and all three are carried as they are. The text
+      # ISO 8601 has for a duration cannot say them: a third of a day is 28,800
+      # seconds with no parts and would come back as nothing at all, a number that
+      # is a fraction or very small is not read back, a decimal comes back a float.
+      when ActiveSupport::Duration
+        { "duration" => { "value" => encode(value.value, what), "variable" => value.variable?,
+                          "parts" => value.parts.map { |unit, amount| [unit.to_s, encode(amount, what)] } } }
       when Array then value.map { |item| encode(item, what) }
       when Hash
         unless value.instance_of?(Hash)
@@ -196,7 +205,8 @@ module Proven
         elsif encoded.key?("date") then Date.iso8601(encoded["date"])
         elsif encoded.key?("time") then decode_time(encoded)
         elsif encoded.key?("decimal") then BigDecimal(encoded["decimal"])
-        elsif encoded.key?("duration") then ActiveSupport::Duration.parse(encoded["duration"])
+        elsif encoded.key?("rational") then Rational(encoded["rational"])
+        elsif encoded.key?("duration") then decode_duration(encoded["duration"])
         else
           record = find(encoded.fetch("record").constantize, encoded.fetch("id"))
           record.nil? && gone ? gone.call(encoded) : record
@@ -204,6 +214,11 @@ module Proven
       when String then encoded.dup
       else encoded
       end
+    end
+
+    def decode_duration(told)
+      parts = told["parts"].to_h { |unit, amount| [unit.to_sym, decode(amount)] }
+      ActiveSupport::Duration.new(decode(told["value"]), parts, told["variable"])
     end
 
     def decode_time(encoded)
@@ -280,7 +295,8 @@ module Proven
         elsif encoded.key?("date") then encoded["date"]
         elsif encoded.key?("time") then decode_time(encoded).utc.strftime("%Y-%m-%d %H:%M:%S.%6N UTC").sub(".000000", "")
         elsif encoded.key?("decimal") then encoded["decimal"]
-        elsif encoded.key?("duration") then ActiveSupport::Duration.parse(encoded["duration"]).inspect
+        elsif encoded.key?("rational") then encoded["rational"]
+        elsif encoded.key?("duration") then decode_duration(encoded["duration"]).inspect
         else "#{encoded["record"]}##{encoded["id"]}"
         end
       else

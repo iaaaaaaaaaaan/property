@@ -135,8 +135,10 @@ module Proven
                      "예: bound \"두 번까지 고친다\" do #{table.classify}.maximum(:#{column}).to_i <= 2 end)"
           end
         end
+        stepwise = result.verdicts.any? { |verdict| verdict.kind == :step }
         stats.cut.each do |bound, count|
-          lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다"
+          lines << "         범위 #{bound.inspect} 밖으로 나간 실행 #{number(count)}번은 거기서 멈춤 → 범위 밖 상태에서는 아무것도 확인하지 않았습니다" \
+                   "#{" (그 걸음의 앞뒤도 견주지 않았습니다)" if stepwise}"
         end
         if stats.audited
           lines << "         재확인: 새 프로세스에서 모든 실행을 다른 순서로, 시계의 박자를 바꿔서 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"

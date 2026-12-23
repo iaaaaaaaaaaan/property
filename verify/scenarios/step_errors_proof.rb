@@ -28,6 +28,14 @@ class StepErrorsProof < Proven::Proof
     Account.where("balance > 1").maximum(:balance)
   end
 
+  never_decreases "문자열을 견줌" do
+    Account.first.user.name
+  end
+
+  never_decreases "배열을 견줌" do
+    Account.pluck(:balance)
+  end
+
   every_step "견주다가 예외", watch: -> { Account.sum(:balance) } do |was, now|
     now.fetch(:balance) >= was
   end

@@ -4,6 +4,8 @@ class ValueKindsProof < Proven::Proof
     @paid = BigDecimal("0")
     @waited = 0.minutes
     @opened_at = Time.current
+    @shift = 1.day / 3 # 28,800초이고 "며칠 몇 시간" 같은 부분이 없는 기간
+    @share = 1 / 3r
     User.create!(name: "alice")
   end
 
@@ -22,6 +24,10 @@ class ValueKindsProof < Proven::Proof
 
   always "소수는 소수로, 기간은 기간으로 이어진다" do
     @paid.instance_of?(BigDecimal) && ActiveSupport::Duration === @waited && (Time.current - @opened_at).floor == @waited.to_i
+  end
+
+  always "나눈 기간과 유리수도 그 값 그대로 이어진다" do
+    @shift.to_i == 28_800 && @shift == 8.hours && @share == Rational(1, 3) && @share * 3 == 1
   end
 
   never_decreases "낸 수수료는 줄지 않는다" do

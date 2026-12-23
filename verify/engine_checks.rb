@@ -191,11 +191,22 @@ Dir.mktmpdir("proven-engine") do |directory|
   encode = ->(value) { Proven::Values.encode(value, "검사") }
   carried = ->(value) { Proven::Values.decode(encode.call(value)) }
   durations = [15.minutes, 1.month, 1.day + 2.hours, 1.5.hours, ActiveSupport::Duration.build(90), -5.minutes, 0.seconds, 1.week, 2.5.seconds]
+  same_duration = lambda do |back, duration|
+    ActiveSupport::Duration === back && back.eql?(duration) && back.value.class == duration.value.class &&
+      back.parts.to_a == duration.parts.to_a && back.parts.values.map(&:class) == duration.parts.values.map(&:class) &&
+      back.variable? == duration.variable?
+  end
   check.call "기간(15.minutes)은 값, 값의 종류, 부분들까지 그대로 돌아온다",
-    durations.all? do |duration|
-      back = carried.call(duration)
-      ActiveSupport::Duration === back && back.eql?(duration) && back.parts == duration.parts && back.value.class == duration.value.class
-    end
+    durations.all? { |duration| same_duration.call(carried.call(duration), duration) }
+  # What the ISO 8601 text of a duration cannot say: a third of a day (28,800
+  # seconds and no parts - its text is "PT0S"), fractions, decimals, numbers
+  # that are written with an exponent.
+  odd = [1.day / 3, 1.week / 2, (1 / 3r).seconds, BigDecimal("1.5").minutes, 1e-9.seconds, (10**20).seconds, 1e20.seconds,
+         1.month - 1.month + 0.5.seconds]
+  check.call "나눈 기간(1.day / 3), 유리수·소수·아주 작거나 큰 수의 기간도 그대로 돌아온다(ISO 8601 글자로는 적지 못하는 것들)",
+    odd.all? { |duration| same_duration.call(carried.call(duration), duration) } &&
+      carried.call(1.day / 3).to_i == 28_800 && (carried.call(1.day / 3).parts.empty? && carried.call(1.day / 3).variable?) &&
+      carried.call(3 / 7r) == 3 / 7r && carried.call(3 / 7r).instance_of?(Rational)
   decimals = [BigDecimal("9.99"), BigDecimal("-0.01"), BigDecimal("1e20"), BigDecimal("0"), BigDecimal("1") / 3]
   check.call "소수(BigDecimal)는 같은 수로 돌아온다. 같은 수는 같은 글자로 적히고(9.99와 9.990), 실수나 정수와는 다른 값이다",
     decimals.all? { |decimal| (back = carried.call(decimal)).instance_of?(BigDecimal) && back == decimal } &&

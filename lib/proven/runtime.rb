@@ -741,24 +741,91 @@ module Proven
         end
       end
 
-      # +greater+ >= +smaller+, for values that can be put in an order.
+      # +greater+ is no less than +smaller+, for values that can be put in an order.
       def ordered(greater, smaller, was, now)
-        answer = begin
-          greater >= smaller
-        rescue NoMethodError, ArgumentError, TypeError
-          nil
-        end
-        return answer if answer == true || answer == false
+        answer = at_least(greater, smaller)
+        return answer unless answer.nil?
 
-        raise Unanswerable,
-          "걸음 전의 값과 걸음 뒤의 값을 크기로 견줄 수 없습니다(#{passage(was, now)}). 수, 시각, 날짜처럼 크기를 견줄 수 있는 값이나 Set을 돌려주세요."
+        raise Unanswerable, "걸음 전의 값과 걸음 뒤의 값을 크기로 견줄 수 없습니다(#{passage(was, now)}). #{unordered(was, now)}"
+      end
+
+      # Whether +greater+ is no less than +smaller+; nil where the two cannot be
+      # put in an order.
+      #
+      # Numbers compare with numbers, times and dates with each other. A set is no
+      # less than another if it holds everything the other holds. A hash is no less
+      # than another if it has every key of the other with a value that is no less:
+      # Ruby's own Hash#>= wants those values equal, and would call a count that
+      # went up "less".
+      #
+      # Strings are left out on purpose. Ruby orders them by their letters, which
+      # is hardly ever the order that is meant ("pending" comes after "paid"), and
+      # an order nobody meant proves and refutes the wrong things.
+      def at_least(greater, smaller)
+        case [family(greater), family(smaller)]
+        when %i[hash hash]
+          answers = smaller.map { |key, value| greater.key?(key) ? at_least(greater[key], value) : false }
+          answers.include?(nil) ? nil : answers.all?
+        when %i[set set] then greater.superset?(smaller)
+        when %i[number number], %i[time time]
+          answer = greater >= smaller
+          answer if answer == true || answer == false
+        end
+      rescue NoMethodError, ArgumentError, TypeError
+        nil
+      end
+
+      def family(value)
+        case value
+        when Hash then :hash
+        when Set then :set
+        when Numeric, ActiveSupport::Duration then :number unless value.respond_to?(:nan?) && value.nan?
+        when Time, ActiveSupport::TimeWithZone, Date then :time
+        end
+      end
+
+      ORDERED = "견줄 수 있는 것은 수, 시각, 날짜, 기간, Set, 그리고 그런 값을 키마다 담은 해시입니다."
+
+      # What to return instead, said for the kind of value that was returned.
+      def unordered(was, now)
+        values = [was, now].flat_map { |value| value.is_a?(Hash) ? value.values : [value] }
+        advice =
+          if values.any?(&:nil?)
+            "nil은 크기가 없습니다. 행이 없으면 nil이 되는 값(maximum, minimum, average)에는 .to_i나 || 0을 붙여 수를 돌려주세요."
+          elsif values.any? { |value| value.is_a?(String) || value.is_a?(Symbol) }
+            "문자열의 순서는 Proven이 알 수 없습니다(글자 순서로는 \"pending\"이 \"paid\"보다 뒤입니다). 순서를 수로 바꿔 돌려주세요" \
+              "(예: %w[pending paid shipped].index(status))."
+          elsif values.any?(Array)
+            "배열은 Set으로 바꿔 돌려주세요(.to_set). 빠진 것이 없는지(never_decreases), 더해진 것이 없는지(never_increases)를 봅니다."
+          elsif values.any? { |value| value == true || value == false }
+            "참·거짓의 앞뒤는 every_step으로 적으세요(예: every_step \"한번 참이면 계속 참\", watch: -> { … } do |was, now| !was || now end)."
+          elsif values.any? { |value| value.is_a?(Numeric) && value.respond_to?(:nan?) && value.nan? }
+            "NaN은 어느 수와도 견줄 수 없습니다."
+          end
+        [advice, ORDERED].compact.join(" ")
       end
 
       def broken(property, was, now)
         case property.rule
-        when :never_decreases then "줄어들었습니다(#{passage(was, now)})"
-        when :never_increases then "늘어났습니다(#{passage(was, now)})"
+        when :never_decreases then "줄어들었습니다(#{culprit(now, was, "빠진 것")}#{passage(was, now)})"
+        when :never_increases then "늘어났습니다(#{culprit(was, now, "더해진 것")}#{passage(was, now)})"
         else "블록이 false를 돌려주었습니다(#{passage(was, now)})"
+        end
+      end
+
+      # Where in a hash or a set the order was broken: the first key whose value is
+      # not what the order asks for, or what the set lost or gained. (In both rules
+      # +smaller+ is the side that has something the other lacks.)
+      def culprit(greater, smaller, lost)
+        if greater.is_a?(Hash) && smaller.is_a?(Hash)
+          pair = smaller.find { |key, value| !greater.key?(key) || at_least(greater[key], value) == false } or return ""
+          was, now = lost == "빠진 것" ? [smaller, greater] : [greater, smaller]
+          key = pair.first
+          "#{glimpse(key)}: #{was.key?(key) ? glimpse(was[key]) : "(없음)"} → #{now.key?(key) ? glimpse(now[key]) : "(없음)"}. "
+        elsif greater.is_a?(Set) && smaller.is_a?(Set)
+          "#{lost}: #{(smaller - greater).first(3).map { |item| glimpse(item) }.join(", ")}. "
+        else
+          ""
         end
       end
 

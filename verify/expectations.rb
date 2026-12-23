@@ -1281,15 +1281,33 @@ SCENARIOS = [
   {
     file: "step_bound_proof.rb", exit: 0,
     why: "범위 밖으로 나가는 걸음은 세기만 하고 견주지 않는다: '범위 안에서 증명됨'이라 하고, 나간 실행을 센다",
-    verdicts: { "잔액은 한 걸음에 1씩만 는다" => "proved_within_bounds" }, says: ["밖으로 나간 실행 1번"]
+    verdicts: { "잔액은 한 걸음에 1씩만 는다" => "proved_within_bounds" },
+    says: ["밖으로 나간 실행 1번", "그 걸음의 앞뒤도 견주지 않았습니다"]
+  },
+  {
+    file: "step_hash_proof.rb", exit: 0,
+    why: "해시는 키마다, Set은 든 것으로 견준다: 한 쿠폰의 쓴 횟수가 늘어난 걸음을 '줄어들었다'고 하지 않는다(Ruby의 Hash#>=는 그렇게 답한다)",
+    tally: { "proved" => 4 },
+    verdicts: { "어느 쿠폰도 쓴 횟수가 줄지 않는다" => "proved", "어느 쿠폰도 남은 횟수가 늘지 않는다" => "proved",
+                "있던 쿠폰은 사라지지 않는다" => "proved" }
+  },
+  {
+    file: "step_hash_broken_proof.rb", exit: 1, options: ["--keep-going"],
+    why: "해시의 한 키가 줄거나 Set에서 하나가 빠지는 걸음: 반례로 내고, 어느 키가 어떻게 바뀌었는지와 무엇이 빠졌는지를 보여 준다",
+    verdicts: { "어느 쿠폰도 쓴 횟수가 줄지 않는다" => "refuted", "있던 쿠폰은 사라지지 않는다" => "refuted",
+                "쿠폰은 새로 생기지 않는다" => "proved" },
+    says: ["줄어들었습니다(\"A\": 1 → 0. 걸음 전: {\"A\"=>1, \"B\"=>0}, 걸음 뒤: {\"A\"=>0, \"B\"=>0})", "줄어들었습니다(빠진 것: \"A\"."]
   },
   {
     file: "step_errors_proof.rb", exit: 2,
-    why: "걸음 전후를 견주는 성질이 답을 낼 수 없는 여섯 가지: 저마다 까닭과 고칠 길을 알려 주고 모름이라 하며, 멀쩡한 성질은 증명한다",
-    verdicts: unknown.("레코드를 돌려줌", "질의를 돌려줌", "참도 거짓도 아닌 답", "읽는 블록이 씀", "견줄 수 없는 값", "견주다가 예외")
+    why: "걸음 전후를 견주는 성질이 답을 낼 수 없는 여덟 가지: 저마다 까닭과 고칠 길을 알려 주고 모름이라 하며, 멀쩡한 성질은 증명한다. " \
+         "문자열은 글자 순서로 견주지 않는다(그 순서로는 뒤로 간 상태가 '줄지 않았다'가 된다)",
+    verdicts: unknown.("레코드를 돌려줌", "질의를 돌려줌", "참도 거짓도 아닌 답", "읽는 블록이 씀", "견줄 수 없는 값", "문자열을 견줌",
+                       "배열을 견줌", "견주다가 예외")
       .merge("멀쩡한 성질" => "proved"),
     says: ["레코드는 걸음 뒤에 다시 읽으면", "질의는 쓸 때 읽히므로", "true나 false가 아닌 것(Integer)", "읽기만 해야 하는데",
-           "크기로 견줄 수 없습니다", "NoMethodError"]
+           "크기로 견줄 수 없습니다", "NoMethodError", ".to_i나 || 0을 붙여", "문자열의 순서는 Proven이 알 수 없습니다",
+           "배열은 Set으로 바꿔 돌려주세요(.to_set)"]
   },
   {
     file: "step_hidden_proof.rb", exit: 1,
@@ -1522,9 +1540,11 @@ SCENARIOS = [
   },
   {
     file: "value_kinds_proof.rb", exit: 0,
-    why: "소수(BigDecimal)와 기간(15.minutes)은 인자, 변수, 걸음 전후에 읽는 값으로 쓸 수 있고 상태의 일부다",
-    tally: { "proved" => 2, "proved_within_bounds" => 3 },
-    verdicts: { "소수는 소수로, 기간은 기간으로 이어진다" => "proved_within_bounds", "기다린 시간은 줄지 않는다" => "proved_within_bounds" },
+    why: "소수(BigDecimal)와 기간(15.minutes)은 인자, 변수, 걸음 전후에 읽는 값으로 쓸 수 있고 상태의 일부다. " \
+         "나눈 기간(1.day / 3)도 그 값 그대로 다음 블록에 간다(ISO 8601 글자로 적으면 0초가 된다)",
+    tally: { "proved" => 2, "proved_within_bounds" => 4 },
+    verdicts: { "소수는 소수로, 기간은 기간으로 이어진다" => "proved_within_bounds", "기다린 시간은 줄지 않는다" => "proved_within_bounds",
+                "나눈 기간과 유리수도 그 값 그대로 이어진다" => "proved_within_bounds" },
     says: ["fee(rate: {0.1, 0.25})", "wait(by: {5 minutes, 10 minutes})", "@paid: 10.0 → 35.0", "@waited: 5 minutes → 15 minutes"]
   },
   {
