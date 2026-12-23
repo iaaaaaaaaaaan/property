@@ -259,12 +259,17 @@ module Proven
             changes << Change.new(table.name, :delete, id, visible(table, old_row))
           elsif !same?(old_row, new_row)
             details = {}
+            quiet = {}
             table.columns.each_with_index do |column, position|
               from = old_row[position + 1]
               to = new_row[position + 1]
-              details[column] = [from, to] unless same?(from, to) || QUIET_COLUMNS.include?(column)
+              next if same?(from, to)
+
+              (QUIET_COLUMNS.include?(column) ? quiet : details)[column] = [from, to]
             end
-            changes << Change.new(table.name, :update, id, details) unless details.empty?
+            # (A row of which nothing but its timestamps changed did change: it is
+            # the newer one now.)
+            changes << Change.new(table.name, :update, id, details.empty? ? quiet : details)
           end
         end
         changes

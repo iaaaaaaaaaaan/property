@@ -334,7 +334,7 @@ class Verification
       end
 
       paths = trap[:proofs].map { |proof| proof.start_with?("test/") ? proof : File.join(VERIFY, "traps", proof) }
-      report, exit_code, out = proven(copy, *paths, *trap.fetch(:options, []))
+      report, exit_code, out = proven(copy, *paths, *trap.fetch(:options, []), env: trap.fetch(:env, {}))
       problems = mismatches(trap, report, exit_code, out)
       unless trap[:proved_ok]
         proved = verdicts_of(report).select { |verdict| verdict["kind"] != "sometimes" && verdict["status"].start_with?("proved") }

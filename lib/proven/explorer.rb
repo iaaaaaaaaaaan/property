@@ -34,11 +34,28 @@ module Proven
     FRESH_SHARE = 50
     # Microseconds the clock moves on at each reading in those processes (see fresh_start).
     STRIDE = 3
+    # ... in every other one of them, in the walks of audit_paces, and when a
+    # finding is run from scratch a second time: about a millisecond, or as much
+    # of it as fits (see slow_stride). Two times that shared a millisecond at the
+    # usual pace no longer do.
+    SLOW = 1009
+    # Microseconds the readings of one run may add up to at that pace. (A fraction
+    # of a second a proof wrote down itself - travel_to "10:00:00.25" - should stay
+    # ahead of the clock at either pace, or Clock#pass would decide differently.)
+    REACH = 100_000
+    # How many states are walked to once more from scratch at that pace.
+    SLOW_WALKS = 6
     # Problems that mean the world did not run as the real app would: time did not
     # pass as real time does, or a store outside the process handed one run what
     # another had left there. What such a world shows is taken neither as a proof
     # nor as a counterexample.
-    DISTORTED = %i[time_ties database_clock lasting_cache].freeze
+    # (+rhythm+: something the search found shows at one pace of the clock and not
+    # at another. +boot+: the app read the database while it booted.)
+    DISTORTED = %i[time_ties database_clock lasting_cache rhythm boot].freeze
+    # (A problem of the kind +pace+ - a state that does something else when its
+    # times lie further apart - is neither of these nor hidden state: nothing is
+    # proved in such a world, but a counterexample that shows at either pace
+    # stands, and no real execution would tell more.)
     # Signs that the app keeps state where the search cannot see it (see pursue).
     HIDDEN = %i[unrepeatable cache].freeze
     # Problems after which not even a single run from scratch can be relied on:
@@ -50,8 +67,10 @@ module Proven
     PURSUIT = { paths: 300, seconds: 60.0, steps: 4 }.freeze
     NO_RUNS = Result::ActionStats.new(0, 0, 0, 0, 0, 0).freeze
 
-    def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false)
+    # +boot+: what the app did to the database while it booted, in words, if it did anything.
+    def initialize(proof, database:, instant:, budget: {}, progress: nil, keep_going: false, boot: nil)
       @keep_going = keep_going
+      @boot = boot
       @proof = proof
       @definition = proof.definition
       # Properties are spoken of by number wherever results cross from one process
@@ -91,14 +110,20 @@ module Proven
       @pursuit = nil
       @hunted = {}
       @cache_users = []
+      @clock_peak = 0
+      @walked = 0
+      @walked_runs = 0
+      @pace = nil
     end
 
     def run
       @started = now
+      problem(:boot, @boot) if @boot
       absorb(in_child("탐색") { explore_world })
       if @closed && @problems.empty? && !@troubled
         absorb(in_child("재확인") { audit_world })
         audit_fresh_starts if @audited
+        audit_paces if @audited
       end
       confirm
       pursue
@@ -147,7 +172,7 @@ module Proven
           job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
           closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
           root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users,
-          shape_count: @shapes&.size, limited: @limited
+          shape_count: @shapes&.size, limited: @limited, clock_peak: @clock.peak
         }
       end
 
@@ -603,13 +628,15 @@ module Proven
       def audit_fresh_starts
         outgoing = @transitions.group_by(&:from)
         count = [@nodes.size, FRESH_STARTS].min + ([@nodes.size - FRESH_STARTS, 0].max / FRESH_SHARE)
+        slow = slow_stride(@clock_peak)
         spread(@nodes, count).each_with_index do |node, turn|
           if audit_out_of_time?(@budget[:seconds] * 2)
             @audited = false
             break
           end
 
-          found, runs = in_child("재확인") { fresh_start(node, (outgoing[node.id] || []).rotate(turn)) }
+          stride = turn.odd? && slow ? slow : STRIDE
+          found, runs = in_child("재확인") { fresh_start(node, (outgoing[node.id] || []).rotate(turn), stride) }
           if found.empty?
             @fresh_starts += 1
             @fresh_runs += runs
@@ -625,36 +652,135 @@ module Proven
       KEPT_IN_PROCESS = "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
         "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요."
 
-      # The clock of such a process moves on by STRIDE microseconds a reading instead
-      # of one. States were told apart by which second a time lies in and by which
-      # of two times is the earlier (see Timeline); an app that makes something of
-      # the distance between two readings, or of the digits below the second, ends
-      # a step differently now. If it does, the visit is made once more at the
+      DISTANCE = "앱이 두 시각 사이의 거리(마이크로초)나 초 아래 숫자 자체에 기대고 있습니다. Proven은 시각을 '몇 초인가'와 " \
+        "'둘 중 어느 쪽이 먼저인가'로만 구별하므로, 그런 코드가 있는 세계는 다 봤다고 말할 수 없습니다."
+
+      # The clock of such a process moves on by +stride+ microseconds a reading
+      # instead of one. States were told apart by which second a time lies in and by
+      # which of two times is the earlier (see Timeline); an app that makes something
+      # of the distance between two readings, or of the digits below the second,
+      # ends a step differently now. If it does, the visit is made once more at the
       # usual pace, to tell that from state kept in the process.
-      def fresh_start(node, transitions)
+      def fresh_start(node, transitions, stride)
         before = @problems.size
         runs = 0
         guarded do
           go(node)
           load_like_the_search
-          @clock.stride = STRIDE
+          @clock.stride = stride
           runs = visit_afresh(node, transitions)
           if @problems.size > before
             found = @problems.slice!(before..)
             @clock.stride = 1
             visit_afresh(node, transitions)
             if @problems.size == before
-              problem(:unrepeatable,
-                "시계가 한 번 읽을 때마다 흐르는 시간을 1마이크로초에서 #{STRIDE}마이크로초로 바꿨더니 결과가 달라졌습니다. " \
-                "#{found.first.message.delete_prefix(FRESH).split(KEPT_IN_PROCESS).first.to_s.strip} " \
-                "앱이 두 시각 사이의 거리(마이크로초)나 초 아래 숫자 자체에 기대고 있습니다. Proven은 시각을 '몇 초인가'와 " \
-                "'둘 중 어느 쪽이 먼저인가'로만 구별하므로, 그런 코드가 있는 세계는 다 봤다고 말할 수 없습니다.",
+              problem(:pace,
+                "시계가 한 번 읽을 때마다 흐르는 시간을 1마이크로초에서 #{stride}마이크로초로 바꿨더니 결과가 달라졌습니다. " \
+                "#{found.first.message.delete_prefix(FRESH).split(KEPT_IN_PROCESS).first.to_s.strip} #{DISTANCE}",
                 found.first.path)
             end
           end
         end
         note_unseen
         [@problems.drop(before), runs]
+      end
+
+      # The widest pace at which a run that read the clock +reach+ times at the usual
+      # pace stays within REACH: SLOW if that fits. Above 3 it is never a multiple of
+      # 2 or of 5: at a pace of 1,000 every reading would fall on a whole
+      # millisecond, which is as special as it is rare.
+      def slow_stride(reach)
+        stride = [SLOW, REACH / (reach + 1)].min
+        stride -= 1 while stride > 3 && (stride.even? || (stride % 5).zero?)
+        stride = 2 if stride < 2
+        stride * (reach + 1) <= Clock::LIMIT ? stride : nil
+      end
+
+      # ---- the same states, their times further apart --------------------------
+
+      # A state stands for every state that holds the same times in the same order,
+      # and the search kept the one it met first: its times lie a few microseconds
+      # apart. To see whether the others would do the same, some states are walked
+      # to again from an empty database by a clock that moves on much further at
+      # each reading - the same times in the same order, far apart. There every
+      # check must answer, and every step must end, as it did in the search.
+      def audit_paces
+        stride = slow_stride(@clock_peak) or return
+        outgoing = @transitions.group_by(&:from)
+        spread(@nodes, [@nodes.size, SLOW_WALKS].min).each do |node|
+          if audit_out_of_time?(@budget[:seconds] * 2)
+            @audited = false
+            break
+          end
+
+          found, runs = in_child("재확인") { walk_slowly(node, outgoing[node.id] || [], stride) }
+          if found.empty?
+            @pace = stride
+            @walked += 1
+            @walked_runs += runs
+          else
+            found.each { |problem| problem(problem.kind, problem.message, problem.path) }
+            @audited = false
+            break
+          end
+        end
+      end
+
+      def walk_slowly(node, transitions, stride)
+        before = @problems.size
+        guarded do
+          go(node)
+          load_like_the_search
+          @clock.stride = stride
+          if (differs = walk(node, transitions))
+            # At the usual pace too? Then it is not the pace.
+            @clock.stride = 1
+            paced = walk(node, transitions).nil?
+            problem(paced ? :pace : :unrepeatable,
+              if paced
+                "시계가 한 번 읽을 때마다 #{stride}마이크로초씩 흐르게 하고 빈 데이터베이스에서 이 상태까지 다시 걸어왔더니, " \
+                "#{differs.first} #{DISTANCE}"
+              else
+                "새 프로세스에서 빈 데이터베이스로 이 상태까지 다시 걸어왔더니, #{differs.first} #{KEPT_IN_PROCESS}"
+              end,
+              differs.last)
+          end
+        end
+        note_unseen
+        [@problems.drop(before), path_to(node).size + transitions.size]
+      end
+
+      # Walks to +node+ from an empty database and does there what the search did
+      # there. Returns nil if all of it went as in the search, or what did not, and
+      # where: [text, path]. (The state reached is not compared with the one the
+      # search reached: a value drawn from a time - a digest, an ETag - is another
+      # value at another pace, and says nothing about what the app does.)
+      def walk(node, transitions)
+        path = path_to(node)
+        @runtime.start(@instant)
+        path.each_with_index do |step, position|
+          next if @runtime.perform(step).completed?
+
+          return ["걸음 #{step}이(가) 탐색 때와 달리 끝까지 실행되지 않았습니다.", path.first(position + 1)]
+        end
+        here = Outside.new(@database.snapshot, @clock.reading, @runtime.scene, nil)
+        if (changed = changed_answer(node, properties(:bound)))
+          return ["확인 블록 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다.", path]
+        end
+
+        go(here)
+        unless @runtime.steps.map(&:key) == @steps[node.id].map(&:key)
+          return ["거기서 할 수 있는 걸음의 목록이 탐색 때와 달랐습니다.", path]
+        end
+
+        transitions.each do |transition|
+          go(here)
+          outcome = @runtime.perform(transition.step, fresh_job_id: true)
+          next if outcome.signature == transition.outcome.signature
+
+          return ["걸음 #{transition.step}의 결과가 탐색 때와 달랐습니다.#{unlike(transition, outcome)}", path + [transition.step]]
+        end
+        nil
       end
 
       # Returns how many steps were taken.
@@ -895,14 +1021,38 @@ module Proven
       end
 
       def rerun(finding, ending, expected)
-        trace, problems = in_child("재현") do
+        trace, problems, reach = in_child("재현") do
           before = @problems.size
           trace = reproduce(finding, ending, expected)
           note_unseen
-          [trace, @problems.drop(before)]
+          [trace, @problems.drop(before), @clock.peak]
         end
         problems.each { |found| problem(found.kind, found.message, found.path) }
+        keeps_pace(finding, ending, expected, reach) if ending && trace.reproduced
         trace
+      end
+
+      # What the search found has shown again from scratch. Once more, in one more
+      # process, with the clock moving on about a millisecond at each reading
+      # instead of a microsecond. Something that shows at one pace and not at the
+      # other happens or does not happen in the real app depending on how long its
+      # steps take: a matter of timing, which is neither a counterexample nor a
+      # proof of anything.
+      def keeps_pace(finding, ending, expected, reach)
+        stride = slow_stride(reach) or return
+        return if @problems.any? { |problem| problem.kind == :rhythm }
+
+        again = in_child("재현") do
+          @clock.stride = stride
+          reproduce(finding, ending, expected).reproduced
+        end
+        return if again
+
+        problem(:rhythm,
+          "탐색이 찾은 실행을 빈 데이터베이스에서 처음부터 다시 실행하니, 시계가 한 번 읽을 때마다 1마이크로초씩 흐를 때는 같은 일이 " \
+          "일어났지만 #{stride}마이크로초씩 흐를 때는 일어나지 않았습니다(걸음: #{finding.path.map(&:to_s).join(" → ")}). 실제 앱에서는 걸음들이 " \
+          "얼마나 빨리 이어지느냐에 따라 일어나기도 하고 안 일어나기도 한다는 뜻이라, 반례로도 증거로도 삼지 않습니다. 앱이 같은 초 안의 " \
+          "두 시각에서 '어느 쪽이 먼저인가' 말고 다른 것(밀리초로 깎은 값, 두 시각 사이의 거리)을 쓰는지 살펴보세요.")
       end
 
       # +ending+ is how the last step must end for the run to count as the same run
@@ -995,6 +1145,7 @@ module Proven
           limit = [PURSUIT[:seconds], @budget[:seconds]].min
           @pursuit_began ||= now
           throw :enough if @unsettled.empty? || @pursuit.paths >= PURSUIT[:paths] || now - @pursuit_began >= limit
+          throw :enough if @problems.any? { |problem| problem.kind == :rhythm }
 
           found, onward = in_child("실제 실행") { follow(path, @unsettled) }
           @pursuit.paths += 1
@@ -1109,7 +1260,7 @@ module Proven
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
             @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit,
-            @fresh_runs, @redrawn, @shape_count, (varied if @limited)
+            @fresh_runs, @redrawn, @shape_count, (varied if @limited), @walked, @walked_runs, @pace
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },

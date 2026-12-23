@@ -26,6 +26,9 @@ module Proven
 
     attr_reader :base, :count
 
+    # The highest count the clock has stood at since it was made.
+    attr_reader :peak
+
     # Microseconds from one reading to the next. Anything but 1 is for finding out
     # whether the app makes something of the distance between two readings.
     attr_accessor :stride
@@ -35,6 +38,7 @@ module Proven
       @originals = nil
       @base = 0
       @count = 0
+      @peak = 0
     end
 
     # Starts the clock in the second of +time+.
@@ -49,6 +53,7 @@ module Proven
 
     def put(reading)
       @base, @count = reading
+      @peak = @count if @count > @peak
       install unless @originals
     end
 
@@ -60,6 +65,7 @@ module Proven
     # Reads the clock. +zone+ is what Time.now(in: ...) takes.
     def tick(zone = nil)
       @count += @stride
+      @peak = @count if @count > @peak
       if @count > LIMIT
         raise Unsupported,
           "한 실행 안에서 시계를 #{LIMIT.to_s.reverse.scan(/\d{1,3}/).join(",").reverse}번 넘게 읽었습니다. Proven의 시계는 읽을 때마다 1마이크로초씩 " \

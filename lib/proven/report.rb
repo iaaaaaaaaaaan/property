@@ -134,6 +134,9 @@ module Proven
           if stats.redrawn.to_i.positive?
             lines << "                 브라우저의 세션 id·CSRF 토큰은 새로 뽑은 것으로 바꿔서 실행(상태 #{number(stats.redrawn)}개) → 같은 결과"
           end
+          if stats.walked.to_i.positive?
+            lines << "                 시계가 읽을 때마다 #{number(stats.pace)}마이크로초씩 흐르게 하고 상태 #{number(stats.walked)}개까지 빈 데이터베이스에서 다시 걸어가 봄(#{number(stats.walked_runs.to_i)}걸음) → 같은 결과"
+          end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
         end
@@ -291,6 +294,9 @@ module Proven
             "fresh_starts" => stats.fresh_starts,
             "fresh_runs" => stats.fresh_runs,
             "redrawn" => stats.redrawn,
+            "walked" => stats.walked,
+            "walked_runs" => stats.walked_runs,
+            "pace" => stats.pace,
             "pursuit" => stats.pursuit && { "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted },
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,

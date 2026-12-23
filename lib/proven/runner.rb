@@ -15,8 +15,10 @@ module Proven
     # Things the developer should be told that are not about any one proof.
     attr_reader :notes
 
-    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false)
+    # +boot+: what the app did to the database while it booted, if anything (see CLI).
+    def initialize(paths: [], budget: {}, only: nil, progress: nil, keep_going: false, boot: nil)
       @keep_going = keep_going
+      @boot = boot
       @paths = paths
       @budget = budget
       @only = only
@@ -96,7 +98,9 @@ module Proven
         proofs.map do |proof|
           proof.definition.validate!(proof.label)
           database.settle_schema
-          Explorer.new(proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going).run
+          Explorer.new(
+            proof, database: database, instant: instant, budget: @budget, progress: @progress, keep_going: @keep_going, boot: @boot
+          ).run
         end
       end
 

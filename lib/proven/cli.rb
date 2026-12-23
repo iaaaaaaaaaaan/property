@@ -39,7 +39,9 @@ module Proven
 
       prepare_json
       boot
-      runner = Runner.new(paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going)
+      runner = Runner.new(
+        paths: @argv, budget: @budget, only: @only, progress: progress, keep_going: @keep_going, boot: boot_note
+      )
       results = runner.run
       clear_progress
       report = Report.new(results, color: @out.tty?, notes: runner.notes)
@@ -120,11 +122,55 @@ module Proven
         environment = File.expand_path("config/environment.rb", Dir.pwd)
         raise Unsupported, "Rails 앱의 루트에서 실행해 주세요(config/environment.rb가 없습니다)." unless File.exist?(environment)
 
-        require environment
+        watch_boot { require environment }
         ActiveRecord::Migration.maintain_test_schema! if Rails.env.test?
         keep_tests_from_running
       rescue ActiveRecord::PendingMigrationError => error
         raise Unsupported, error.message.strip
+      end
+
+      # Listens to the SQL the app runs while it boots: its initializers, and with
+      # eager loading the body of every class. Rows read then were read from the
+      # test database as it was found, which is no state of any proof, and what was
+      # made of them stays in the process where no state holds it.
+      #
+      # The app is loaded in the two steps every `rails` command takes - the
+      # application first, then its environment - because only between the two is
+      # there something to listen to.
+      def watch_boot
+        @boot_statements = []
+        application = File.expand_path("config/application.rb", Dir.pwd)
+        require File.realpath(application) if File.exist?(application)
+        return yield unless defined?(ActiveSupport::Notifications)
+
+        root = "#{Dir.pwd}/"
+        listener = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+          next if %w[SCHEMA TRANSACTION].include?(payload[:name]) || payload[:cached] || @boot_statements.size >= 20
+
+          place = caller_locations.find { |frame| frame.path.start_with?(root) && !frame.path.include?("/vendor/") }
+          @boot_statements << [payload[:sql].to_s, place && "#{place.path.delete_prefix(root)}:#{place.lineno}"]
+        end
+        begin
+          yield
+        ensure
+          ActiveSupport::Notifications.unsubscribe(listener)
+        end
+      end
+
+      # What the app did to the database while it booted, for the report of every
+      # proof; nil if it did nothing. (Rails' own bookkeeping is not the app's doing.)
+      def boot_note
+        internal = [ActiveRecord::Base.schema_migrations_table_name, ActiveRecord::Base.internal_metadata_table_name]
+        statements = @boot_statements.to_a.reject { |sql, _| internal.any? { |table| sql.include?(table) } }
+        return nil if statements.empty?
+
+        sql, place = statements.first
+        more = statements.size > 1 ? " (그리고 #{statements.size - 1}개 더)" : ""
+        "앱이 부팅하는 동안(초기화 코드를 실행하거나 클래스를 읽어 들이면서) 데이터베이스의 내용을 읽거나 썼습니다: " \
+          "#{sql.length > 160 ? "#{sql[0, 160]}…" : sql}#{" — #{place}" if place}#{more}. 그때 읽은 것은 테스트 DB에 원래 있던 내용이고 " \
+          "이 증명의 세계(빈 데이터베이스에서 setup이 만든 상태)에는 없는 것입니다. 그 값이 상수나 클래스 변수에 남아 있다면 Proven이 " \
+          "따라가는 상태 밖에 있고, 실제 앱에서도 데이터가 바뀐 뒤에 옛 값 그대로 남습니다. 부팅할 때가 아니라 쓸 때마다 읽도록 고치면 " \
+          "판정할 수 있습니다."
       end
 
       # A proof file may begin with `require "test_helper"`, as a test would. That

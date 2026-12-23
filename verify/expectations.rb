@@ -344,6 +344,21 @@ CONDITIONAL_GET = [
   }
 ].freeze
 
+# 관리자의 id를 클래스가 읽힐 때 한 번 읽어 상수에 담아 둔다. 그 뒤에 관리자가 바뀌어도 상수는 그대로다.
+BOOT_READ = [
+  {
+    file: "app/controllers/application_controller.rb",
+    change: [
+      "  before_action :set_current_user\n",
+      "  before_action :set_current_user\n\n  ADMIN_IDS = User.where(admin: true).ids.freeze\n"
+    ]
+  },
+  {
+    file: "app/controllers/application_controller.rb",
+    change: ["head :forbidden unless current_user&.admin?", "head :forbidden unless current_user && ADMIN_IDS.include?(current_user.id)"]
+  }
+].freeze
+
 # 보낸 시각을 초 단위로만 적는 표.
 NOTICES = {
   add: {
@@ -536,6 +551,23 @@ TRAPS = [
     **NOTICES, truth: ["coarse_truth.rb", false],
     proofs: ["coarse_travel_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "가장 최근 알림은 가장 나중에 보낸 알림이다" => "proved" }
+  },
+  # ---- 부팅할 때 읽은 데이터 -------------------------------------------------------------
+  {
+    # 테스트 환경이 클래스를 미리 다 읽으면(eager_load, 이 앱에서는 CI=1) 상수는 Proven이 테스트 DB를 비우기도 전에,
+    # 거기 남아 있던 내용으로 채워진다. 어느 증명의 세계에도 없는 값이다.
+    name: "클래스가 읽힐 때 관리자 목록을 상수에 담는 앱, 부팅하면서 클래스를 다 읽는 설정(CI=1): 부팅 중에 DB를 읽었다고 알리고 판정하지 않는다",
+    changes: BOOT_READ, env: { "CI" => "1" }, truth: ["boot_read_truth.rb", true],
+    proofs: ["boot_read_proof.rb"], exit: 2,
+    verdicts: { "주문은 하나다" => "unknown" },
+    says: ["앱이 부팅하는 동안", "app/controllers/application_controller.rb:7"]
+  },
+  {
+    # 클래스는 첫 요청 때 읽힌다. 관리자가 한 번 요청한 뒤 물러나면 상수가 낡는다: 실제 실행을 하나씩 해 보다가 찾아낸다.
+    name: "같은 앱, 클래스를 쓸 때 읽는 기본 설정: 낡은 상수 때문에 깨지는 실제 실행을 찾아낸다",
+    changes: BOOT_READ, proofs: ["boot_read_proof.rb"], exit: 1,
+    verdicts: { "행동 ship 안의 단언은 언제나 통과한다" => "refuted" },
+    reenact: "boot_read_trace.rb", refutes: "행동 ship 안의 단언은 언제나 통과한다"
   },
   {
     name: "만료되는 세션 쿠키(expire_after): 올바른 앱을 Proven 탓으로 모름이라고 하지 않는다",
@@ -1055,6 +1087,17 @@ SCENARIOS = [
     file: "freeze_time_proof.rb", exit: 2,
     why: "freeze_time은 받아 주지 않고 까닭과 대신 쓸 것을 알려 준다(멈춘 시계에서는 나중에 쓴 행이 먼저 쓴 행과 같은 시각을 갖는다)",
     verdicts: unknown.("계좌가 있다"), says: ["freeze_time은 쓸 수 없습니다", "변수에 담아 쓰고"]
+  },
+  {
+    file: "pace_walk_proof.rb", exit: 2,
+    why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 참인 성질: 시각들을 멀리 떨어뜨려 같은 상태까지 다시 걸어가 보고, 증명됐다고 하지 않는다",
+    verdicts: unknown.("고친 시각과 만든 시각은 같은 밀리초에 있다"), says: ["다시 걸어왔더니", "두 시각 사이의 거리"]
+  },
+  {
+    file: "pace_counterexample_proof.rb", exit: 2,
+    why: "한 걸음이 몇 마이크로초 만에 끝나는 시계에서만 깨지는 성질: 타이밍에 달린 일을 반례라고 하지 않는다",
+    verdicts: unknown.("고친 문서의 고친 시각은 만든 시각과 다른 밀리초에 있다"),
+    says: ["얼마나 빨리 이어지느냐에 따라", "반례로 삼지 않습니다"]
   },
   {
     file: "stride_proof.rb", exit: 2,
