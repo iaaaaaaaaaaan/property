@@ -69,7 +69,7 @@ module Proven
 
     # Puts every database back as it was found, and makes sure of it by reading it.
     # Nothing the engine remembers is trusted here: it may have been interrupted.
-    def put_back
+    def put_back(keep_copy: false)
       return unless @original
 
       @current = nil
@@ -90,7 +90,7 @@ module Proven
         end
       end
 
-      @stores.each(&:release_original)
+      @stores.each(&:release_original) unless keep_copy
       @original = nil
     end
 

@@ -308,6 +308,15 @@ TRAPS = [
     reenact: "stale_admin_trace.rb", refutes: SHIP_CLAIM
   },
   {
+    # 탐색도 재확인도 메모를 같은 값으로 채우고, 틀린 메모가 바꾸는 것은 응답 코드뿐인 세계.
+    name: "클래스 수준 메모이제이션, 조용한 경우(DB는 같고 응답 코드만 다르다)",
+    changes: MEMO, proofs: ["quiet_memo_proof.rb"], exit: 1,
+    hidden: "stale_admin.rb", leaks_on: %w[8.0 8.1],
+    verdicts: { SHIP_CLAIM => "refuted" },
+    says: ["새 프로세스를 이 상태에서 시작했더니", "요청이 받은 응답이 달랐습니다", "실제 실행에서 찾았습니다"],
+    reenact: "current_memo_trace.rb", refutes: SHIP_CLAIM
+  },
+  {
     name: "같은 앱, 관리자가 바뀌지 않는 두 세계: 앞 파일의 증명이 남긴 메모가 뒤 파일의 증명으로 넘어가지 않는다",
     changes: MEMO, proofs: ["contamination"], exit: 0, proved_ok: true,
     tally: { "proved" => 2 }
@@ -395,6 +404,70 @@ TRAPS = [
     },
     proofs: ["timeout_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "행동 list 안의 단언은 언제나 통과한다" => "proved" }
+  },
+  {
+    # 세션 id 는 Rails 가 무작위로 뽑는다. Proven 은 "어느 값이든 같은 것"으로 보고 상태를 합치는데,
+    # 이 앱은 그 값을 표에 적어 두고 나중에 비교한다.
+    name: "세션 id 를 표에 적어 두는 앱(신뢰한 브라우저)",
+    add: {
+      "app/controllers/devices_controller.rb" => <<~RUBY,
+        # "Remember this browser": a signed-in user can mark the browser they are using as trusted.
+        # The browser is recognised by its session id.
+        class DevicesController < ApplicationController
+          before_action :require_login
+
+          def show
+            render json: { trusted: TrustedDevice.exists?(user_id: current_user.id, token: session.id.to_s) }
+          end
+
+          def trust
+            TrustedDevice.find_or_create_by!(user_id: current_user.id, token: session.id.to_s)
+            head :no_content
+          end
+        end
+      RUBY
+      "app/models/trusted_device.rb" => "class TrustedDevice < ApplicationRecord\nend\n"
+    },
+    changes: [
+      {
+        file: "config/routes.rb",
+        change: [
+          %(  resource :session, only: %i[ create destroy ]\n),
+          %(  resource :session, only: %i[ create destroy ]\n  resource :device, only: :show do\n    post :trust\n  end\n)
+        ]
+      },
+      {
+        file: "db/schema.rb",
+        change: [
+          %(  create_table "transfers", force: :cascade do |t|\n),
+          %(  create_table "trusted_devices", force: :cascade do |t|\n    t.integer "user_id", null: false\n) +
+            %(    t.string "token", null: false\n  end\n\n  create_table "transfers", force: :cascade do |t|\n)
+        ]
+      }
+    ],
+    prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["device_proof.rb"], exit: 1,
+    hidden: "device.rb", leaks_on: %w[8.0 8.1],
+    verdicts: { "행동 look 안의 단언은 언제나 통과한다" => "refuted", "행동 log_in 안의 단언은 언제나 통과한다" => "unknown" },
+    says: ["세션 id·CSRF 토큰만 새로 뽑은 것으로 바꿔서", "실제 실행에서 찾았습니다", "새로 뽑혔습니다"],
+    reenact: "device_trace.rb", refutes: "행동 look 안의 단언은 언제나 통과한다", only_here: true
+  },
+  {
+    # 앱이 띄운 스레드는 블록이 끝난 뒤에도 일한다. 얼마나 걸리든(LOYALTY_DELAY) 판정하지 않고, 멈춰 서지도 않는다.
+    name: "결제 뒤의 일을 스레드에서 하는 앱(Thread.new)",
+    changes: [
+      {
+        file: "app/models/order.rb",
+        change: [
+          %(    AwardPointsJob.perform_later(self)\n),
+          %(    Thread.new do\n      sleep 0.05 # the loyalty service\n      user.increment!(:points, quantity)\n) +
+            %(      update!(points_awarded_at: Time.current)\n    end\n)
+        ]
+      }
+    ],
+    proofs: ["thread_proof.rb"], exit: 2,
+    verdicts: { "취소된 주문은 포인트를 남기지 않는다" => "unknown" },
+    says: ["다른 스레드에서 일을 했습니다", "app/models/order.rb"]
   },
   {
     name: "setup 에서 로그인해 둔 브라우저: 권한 검사가 빠진 앱의 버그가 행동에서 보인다",
@@ -558,6 +631,11 @@ SCENARIOS = [
     file: "sql_clock_subsec_proof.rb", exit: 2,
     why: "SQL이 'subsec'이나 값으로 받은 'now'로 DB의 시계를 읽어도 모름이라고 한다",
     tally: { "unknown" => 2 }, says: "데이터베이스에게 지금 시각을 물었습니다"
+  },
+  {
+    file: "thread_joined_proof.rb", exit: 2,
+    why: "행동이 띄운 스레드는, 블록 안에서 끝나더라도(join) 따라갈 수 없는 것으로 본다",
+    verdicts: unknown.("사용자는 한 명이다"), says: ["다른 스레드에서 일을 했습니다", "thread_joined_proof.rb:7"]
   },
   {
     file: "hash_default_proof.rb", exit: 2,

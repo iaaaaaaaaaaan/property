@@ -189,6 +189,19 @@ class Verification
       check("#{name}: DB는 원래대로, 남은 프로세스 없음", problems.empty?, "#{problems.join("; ")}\n#{out}")
     end
 
+    # 주 프로세스만 신호를 받는다. 탐색하던 프로세스는 몇 초짜리 SQL 문장 안에 있어서 곧바로 끝나지 못하고,
+    # 그 문장은 끝나면서 행을 쓴다. 주 프로세스는 그 프로세스가 사라진 것을 본 뒤에 DB를 되돌려야 한다.
+    stubborn = File.join(VERIFY, "interrupts", "stubborn_proof.rb")
+    status, out, alive, living = interrupted(directory, stubborn, "INT", :main)
+    problems = []
+    problems << "종료 코드 #{status.exitstatus.inspect} (기대 130)" unless status.exitstatus == 130
+    problems << "주 프로세스가 끝났을 때 살아 있는 프로세스가 있었다(#{living.join(", ")})" unless living.empty?
+    problems << "프로세스가 남았다(#{alive.join(", ")})" unless alive.empty?
+    problems << "테스트 DB가 실행 전과 다르다" unless database_fingerprint(directory) == before
+    problems << "임시 파일이 남았다(#{leftovers(directory).join(", ")})" unless leftovers(directory).empty?
+    check("주 프로세스에만 SIGINT, 탐색하던 프로세스는 느린 SQL 문장 안: 그 프로세스가 끝난 뒤에 DB를 되돌린다",
+      problems.empty?, "#{problems.join("; ")}\n#{out}")
+
     # 주 프로세스가 손쓸 틈 없이 죽으면 DB에는 탐색하던 내용이 남는다. 다음 실행이 먼저 그것을 되돌려야 한다.
     status, out, alive = interrupted(directory, proof, "KILL", :main)
     kept = leftovers(directory).count { |file| file.end_with?(".proven-original") }
@@ -284,6 +297,8 @@ class Verification
       File.write(trace_file, JSON.generate(trace))
       violated = reenact(mutant, bug[:reenact], trace_file, bug[:refutes], env: env)
       check("#{label}: Proven 없이 앱 코드만으로 같은 걸음을 밟아도 깨진다", violated == true, violated.inspect)
+      return if bug[:only_here] # the app without the change has no such feature to run the steps against
+
       healthy = reenact(pristine(slot), bug[:reenact], trace_file, bug[:refutes], env: env)
       check("#{label}: 버그를 심지 않은 앱에서는 같은 걸음으로 깨지지 않는다", healthy == false, healthy.inspect)
     end
@@ -358,8 +373,10 @@ class Verification
         whole_rounds = runs.positive? && (search["rechecked"] % runs).zero? && search["rechecked"] >= 64
         check("#{proof["proof"]}: 닫혔고, 실행 #{runs}번을 새 프로세스에서 전부 다시 실행했다(재실행 #{search["rechecked"]}번)",
           search["closed"] && search["audited"] && whole_rounds)
-        check("#{proof["proof"]}: 그중 #{search["fresh_starts"]}걸음은 걸음마다 새로 띄운 프로세스에서 한 번 더 실행했다",
-          search["fresh_starts"].to_i.between?(1, 12))
+        states = search["states"]
+        wanted = [states, 24].min + ([states - 24, 0].max / 50)
+        check("#{proof["proof"]}: 상태 #{states}개 가운데 #{wanted}개를, 저마다 새로 띄운 프로세스에서 한 번 더 지나갔다(실행 #{search["fresh_runs"]}번)",
+          search["fresh_starts"] == wanted && (runs.zero? || search["fresh_runs"].to_i.positive?))
       end
     end
 
@@ -428,14 +445,17 @@ class Verification
       when :child then Process.kill(signal, (group(pid) - [pid]).max)
       end
       _, status = Process.wait2(pid)
+      # Who is still running at the moment the main process is gone? (A process that
+      # has ended but was not collected yet - a zombie - does nothing any more.)
+      living = group(pid).reject { |member| `ps -o stat= -p #{member}`.strip.then { |state| state.empty? || state.start_with?("Z") } }
       alive = group(pid)
-      20.times do
+      40.times do
         break if alive.empty?
 
         sleep 0.5
         alive = group(pid)
       end
-      [status, File.read(log), alive]
+      [status, File.read(log), alive, living]
     end
 
     # Starts proven (in a process group of its own) and returns once it is exploring.

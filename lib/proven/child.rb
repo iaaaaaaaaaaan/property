@@ -13,8 +13,24 @@ module Proven
   #
   # The parent keeps what must survive anything: the copy of the test database as
   # it was found, and the duty to put it back.
+  #
+  # A child may start children of its own. The process at the top must not put the
+  # database back while any of them still lives - one that is in the middle of a
+  # step would write after that. Stopping its own child does not stop the ones
+  # further down; those leave by themselves once their parent is gone (see work),
+  # which takes a moment. So the top process holds the reading end of a pipe whose
+  # writing end every process below it keeps open for as long as it lives, and
+  # waits for that pipe to close.
   module Child
     SIGNALS = %w[INT TERM HUP].freeze
+    # How long the top process waits for everything below it to be gone.
+    PATIENCE = 10.0
+
+    class << self
+      # True once processes started for a piece of work could not be seen to end.
+      # The database may then still be written to after it was put back.
+      attr_reader :lingering
+    end
 
     # Yields in a forked child and returns what the block returned (anything that
     # Marshal can carry). An error of Proven's own is raised again here.
@@ -27,6 +43,8 @@ module Proven
       reader.binmode
       writer.binmode
       parent_gone, lifeline = IO.pipe
+      # Only the top process counts heads; what it starts carries the pipe on.
+      census, presence = IO.pipe unless @presence
       $stdout.flush
       $stderr.flush
       # A database connection must not be carried across a fork.
@@ -36,12 +54,15 @@ module Proven
       pid = Process.fork do
         reader.close
         lifeline.close
+        census&.close
+        @presence ||= presence # held, never written to, by this process and all it starts
         work(writer, parent_gone) { yield }
       ensure
         exit!(1)
       end
       writer.close
       parent_gone.close
+      presence&.close
 
       payload =
         begin
@@ -53,15 +74,29 @@ module Proven
       pid = nil
       receive(what, payload, status)
     ensure
-      [reader, writer, parent_gone, lifeline].each { |io| io.close if io && !io.closed? }
+      [reader, writer, parent_gone, lifeline, presence].each { |io| io.close if io && !io.closed? }
       stop(pid) if pid
+      wait_for_all(census) if census
     end
+
+    # Returns once no process that was started below this one is left, or sets
+    # +lingering+ if that could not be seen within PATIENCE (or the wait was cut
+    # short by another signal).
+    def self.wait_for_all(census)
+      gone = false
+      gone = !IO.select([census], nil, nil, PATIENCE).nil?
+    ensure
+      @lingering = true unless gone
+      census.close unless census.closed?
+    end
+    private_class_method :wait_for_all
 
     def self.work(writer, parent_gone)
       # The parent puts the database back; a child has nothing to tidy up. Leaving
       # at once also means no code of the app can catch the signal and carry on.
       SIGNALS.each { |signal| Signal.trap(signal) { exit!(1) } }
       Thread.new do
+        Thread.current.name = "proven lifeline"
         Thread.current.report_on_exception = false
         parent_gone.read # returns when the parent is no more
         exit!(1)

@@ -283,6 +283,21 @@ module Proven
       ::Rails.application
     end
 
+    # Every request of every browser of a proof goes through its session's
+    # #process. What the app answered is noted there, as part of how the step went
+    # (see Runtime::Outcome#seen). Only Proven's own session object is touched.
+    module Watched
+      def process(...)
+        status = super
+        Runtime.current&.observe(response)
+        status
+      end
+    end
+
+    def create_session(app)
+      super.extend(Watched)
+    end
+
     # Rails' block assertions (assert_difference, assert_changes, ...) reach for
     # these two when their block raises, to log a hint. There is no test log here.
     def name

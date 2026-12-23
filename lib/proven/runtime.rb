@@ -67,8 +67,10 @@ module Proven
 
     # What lasts from one request to the next in an integration session. +key+
     # tells two browsers apart by what the app would see in them; +shown+ is the
-    # same for a person to read.
-    Browser = Struct.new(:settings, :cookies, :key, :shown)
+    # same for a person to read. +tokens+ are the values Rails drew at random and
+    # keeps in the session (see DRAWN): the key leaves them out, but a browser
+    # only stays the one it was while they stay the ones they were.
+    Browser = Struct.new(:settings, :cookies, :key, :shown, :tokens)
 
     # How one step ended:
     #   :ok       the block ran to its end
@@ -78,9 +80,14 @@ module Proven
     #             or a record it was to be given does not exist)
     # After :failed and :raised the block was cut short, so the state it left
     # behind is not a state the app was shown to reach on its own.
-    Outcome = Struct.new(:kind, :error, :message, :location, :assertions) do
+    #
+    # +seen+ is what the block was answered by the app on the way: for every
+    # request it made, the status and where it was sent on to. Two runs of a step
+    # that got different answers were not the same run, even if both ran to their
+    # end and left the same state behind.
+    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen) do
       def signature
-        [kind, error, message]
+        [kind, error, message, assertions, seen]
       end
 
       def completed?
@@ -353,10 +360,12 @@ module Proven
       clock_defaults = @database.clock_defaults
       # An app runs the same few statements over and over; each text is judged once.
       judged = {}
+      home = Thread.current
       subscribers << ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
         next if payload[:name] == "SCHEMA"
 
         sql = payload[:sql].to_s
+        @elsewhere ||= "SQL: #{sql}" unless Thread.current == home
         judged.clear if judged.size > 10_000
         kind, ordered, written, removed, timed = judged.fetch(sql) do
           write = sql.match(WRITE)
@@ -400,8 +409,12 @@ module Proven
         @refused ||= point.raised_exception if @looking && point.raised_exception.is_a?(ActiveRecord::ReadOnlyError)
       end
       @refusals.enable
+      # Every thread that begins while a block runs (see other_thread).
+      @births = TracePoint.new(:thread_begin) { @begun&.push(Thread.current) }
+      @births.enable
       yield
     ensure
+      @births&.disable
       @refusals&.disable
       subscribers&.each { |subscriber| ActiveSupport::Notifications.unsubscribe(subscriber) }
     end
@@ -409,6 +422,16 @@ module Proven
     # True once the run has done something that rules out a proof.
     def troubled?
       @unseen.any? || @unexplorable_jobs.any?
+    end
+
+    # Called by the proof's request helpers (get, post, ...) after each request.
+    def observe(response)
+      return unless @observed && response
+
+      location = response.headers["Location"].to_s
+      @observed << [response.status, location.empty? ? nil : location.sub(/\?.*\z/m, "")]
+    rescue StandardError
+      nil
     end
 
     # Called by Proof#assert. An assertion that failed counts even if something
@@ -536,16 +559,16 @@ module Proven
       def finish(doing, assertions, block)
         unit(doing) { yield }
         if (failure = @noted.first)
-          return Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call)
+          return Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call, seen)
         end
 
-        Outcome.new(:ok, nil, nil, nil, assertions.call)
+        Outcome.new(:ok, nil, nil, nil, assertions.call, seen)
       rescue Proven::Error
         raise
       rescue Minitest::Skip => skip
         Outcome.new(:raised, "skip",
           "행동 안에서는 skip을 쓸 수 없습니다(#{skip.message}). 이 상태에서 할 일이 없으면 next로 블록을 끝내세요",
-          location(skip, block), assertions.call)
+          location(skip, block), assertions.call, seen)
       rescue Minitest::UnexpectedError => wrapped
         # Rails' block assertions (assert_difference, assert_nothing_raised, ...) hand
         # on what their block raised wrapped like this. It is an exception, not a
@@ -555,15 +578,20 @@ module Proven
 
         Outcome.new(:raised, error.class.name,
           "#{error.message} (assert_difference 같은 블록 단언 안에서 난 예외입니다. 예상한 예외라면 assert_raises를 예외가 나는 코드 바로 둘레에 쓰세요)",
-          location(error, block), assertions.call)
+          location(error, block), assertions.call, seen)
       rescue *@failures => failure
-        Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call)
+        Outcome.new(:failed, failure.class.name, failure.message, location(failure, block), assertions.call, seen)
       rescue Exception => error # rubocop:disable Lint/RescueException
         raise if passes_through?(error)
 
-        Outcome.new(:raised, error.class.name, error.message, location(error, block), assertions.call)
+        Outcome.new(:raised, error.class.name, error.message, location(error, block), assertions.call, seen)
       ensure
         @waiting = @arrived if @arrived
+      end
+
+      # The answers the block got to its requests, in order (see Outcome).
+      def seen
+        (@observed || NOTHING).dup.freeze
       end
 
       def passes_through?(error)
@@ -659,6 +687,9 @@ module Proven
         @written = {}
         @busy_with = doing
         @expected = []
+        @observed = []
+        @begun = []
+        @elsewhere = nil
         load_queues
         guarded = -> { Thread.handle_interrupt(Stuck => :immediate, &block) }
         body = read_only ? -> { ActiveRecord::Base.while_preventing_writes(true, &guarded) } : guarded
@@ -675,12 +706,56 @@ module Proven
           value
         ensure
           @busy_since = nil
+          # Before anything else is touched: a thread still at work may be using it,
+          # and then nothing after this block can be relied on, however it ended.
+          # If every such thread has ended, an assertion that failed (on whichever
+          # thread) or an exception the block ends with is still what gets reported:
+          # it happened, and it counts only if it happens again from the very start.
+          site, running = other_thread
+          if site && (running || (finished && @noted.empty?))
+            raise Unsupported,
+              "앱이 다른 스레드에서 일을 했습니다(#{site.to_s.delete_prefix("#{Rails.root}/").gsub(/\s+/, " ")[0, 160]}). 스레드가 하는 일은 " \
+              "그 블록이 끝난 뒤를 포함해 언제든 일어날 수 있는데, Proven은 블록 하나를 한 걸음으로 보기 때문에 그 사이사이를 따라갈 수 없습니다. " \
+              "스레드가 블록 안에서 끝났더라도 마찬가지입니다(늘 그 안에 끝난다고 확인할 방법이 없습니다). " \
+              "나중에 할 일을 Active Job으로 큐에 넣으면(perform_later) '나중에 실행되는 걸음'으로 확인할 수 있습니다."
+          end
           @arrived = take_jobs
           clear_mail unless @looking
           complaint = settle
           # If the block is already ending with an exception, that is what gets reported.
           raise Unsupported, complaint if complaint && finished
         end
+      end
+
+      # Where the app did something on a thread other than this one, if it did, and
+      # whether such a thread is still alive: a thread it started while the block
+      # ran (whether or not that thread has ended), a thread that is running the
+      # app's code right now, or SQL that came from another thread. Threads that
+      # libraries keep for themselves (a pool's idle workers, a timer) are not the app's.
+      def other_thread
+        root = "#{Rails.root}/"
+        vendor = "#{root}vendor/"
+        proof = "#{@proof.source_file}:"
+        ours = ->(place) { place && ((place.start_with?(root) && !place.start_with?(vendor)) || place.start_with?(proof)) }
+        begun = @begun || NOTHING
+        @begun = nil
+        elsewhere = @elsewhere
+        @elsewhere = nil
+
+        site = nil
+        running = false
+        (begun + Thread.list).uniq.each do |thread|
+          next if thread == Thread.current || thread.name.to_s.start_with?("proven")
+
+          born = thread.inspect[/\A#<Thread:0x\h+(?:@\S*)? (.+:\d+) [\w ]+>\z/, 1]
+          born = nil unless ours.call(born)
+          frame = thread.alive? ? thread.backtrace&.find(&ours) : nil
+          next unless born || frame
+
+          site ||= born || frame[/\A.+?:\d+/]
+          running ||= thread.alive?
+        end
+        [site || elsewhere, running]
       end
 
       # What Rails does around a test in an app that does not want its tests wrapped
@@ -745,6 +820,12 @@ module Proven
       # Returns what is wrong, if anything.
       def settle
         connections = ActiveRecord::Base.connection_handler.connection_pool_list(:writing).flat_map(&:connections)
+        # A connection in the hands of another living thread (a library's worker) is
+        # left alone: reaching into it could wait for that thread forever.
+        connections = connections.reject do |connection|
+          owner = connection.owner
+          owner && owner != Thread.current && owner.alive?
+        end
         open = connections.select { |connection| connection.transaction_open? || raw_transaction?(connection) }
         if open.any?
           # Rolled back, as a test's teardown would, so that nothing stays locked.
@@ -827,16 +908,22 @@ module Proven
         end
         return nil if cookies.empty? && settings == pristine_settings
 
-        meanings = cookies.map { |cookie| [cookie.name, cookie.to_h.reject { |name, _| name == "value" }, meaning(cookie, settings)] }
+        read = cookies.map { |cookie| meaning(cookie, settings) }
+        meanings = cookies.zip(read).map { |cookie, (meant, _)| [cookie.name, cookie.to_h.reject { |name, _| name == "value" }, meant] }
+        tokens = read.flat_map(&:last).freeze
         key =
           begin
             Values.exact([settings, meanings])
           rescue TypeError
             raise Unsupported, "통합 세션의 설정(default_url_options 등)에 상태로 담을 수 없는 값이 있습니다."
           end
-        return @browser if @browser && @browser.key == key
+        # The same browser as before only if the app would also find the same
+        # tokens in it. (After reset_session the session reads the same but its id
+        # is another one: the next block must be handed the new one, as the real
+        # browser would hold it.)
+        return @browser if @browser && @browser.key == key && @browser.tokens == tokens
 
-        Browser.new(settings, cookies.dup.freeze, key, shown_browser(settings, meanings))
+        Browser.new(settings, cookies.dup.freeze, key, shown_browser(settings, meanings), tokens)
       end
 
       def open_browser(instance)
@@ -862,35 +949,56 @@ module Proven
       # time it writes it, so the bytes differ even when nothing changed. The same
       # goes for the values Rails draws at random and keeps in the session (DRAWN):
       # that one is there is kept, which one it is is not. This rests on the app
-      # treating them as Rails does, as tokens that mean nothing in themselves.
+      # treating them as Rails does, as tokens that mean nothing in themselves -
+      # which the second run checks, by drawing other ones (see Explorer#derive).
       # Two browsers are the same browser when the app reads the same from both.
       DRAWN = %w[session_id _csrf_token].freeze
 
+      # [what the cookie means, the tokens drawn at random that it carries]
+      #
+      # A cookie past its expiry date is not sent any more, and Rails would not read
+      # it if it were. It still is the cookie it was: what it held is read as of the
+      # last second it was good for, and it is marked as lapsed. (Taking it by its
+      # raw text instead would tell apart two browsers that differ only in how
+      # their cookie happened to be encrypted.)
       def meaning(cookie, settings)
         @meanings.clear if @meanings.size > 50_000
         @meanings[[cookie.raw, @clock.reading]] ||=
-          begin
-            url = "#{settings[1] ? "https" : "http"}://#{settings[0]}/"
-            env = Rails.application.env_config.merge(Rack::MockRequest.env_for(url, "HTTP_COOKIE" => cookie.raw))
-            jar = ActionDispatch::Request.new(env).cookie_jar
-            kind = :encrypted
-            value = jar.encrypted[cookie.name]
-            if value.nil?
-              kind = :signed
-              value = jar.signed[cookie.name]
+          if (lapsed = cookie.expires) && lapsed < Time.now
+            now = @clock.reading
+            begin
+              @clock.set(lapsed - 1)
+              meant, tokens = read_cookie(cookie, settings)
+              [meant + [:lapsed], tokens]
+            ensure
+              @clock.set(Clock.time_at(now))
             end
-            if value.nil?
-              [:plain, cookie.value]
-            else
-              if value.is_a?(Hash) && cookie.name == session_cookie
-                value = value.to_h { |key, entry| [key, DRAWN.include?(key) ? :drawn : entry] }
-              end
-              Marshal.dump(value)
-              [kind, value]
-            end
-          rescue StandardError
-            [:plain, cookie.value]
+          else
+            read_cookie(cookie, settings)
           end
+      end
+
+      def read_cookie(cookie, settings)
+        url = "#{settings[1] ? "https" : "http"}://#{settings[0]}/"
+        env = Rails.application.env_config.merge(Rack::MockRequest.env_for(url, "HTTP_COOKIE" => cookie.raw))
+        jar = ActionDispatch::Request.new(env).cookie_jar
+        kind = :encrypted
+        value = jar.encrypted[cookie.name]
+        if value.nil?
+          kind = :signed
+          value = jar.signed[cookie.name]
+        end
+        return [[:plain, cookie.value], NOTHING] if value.nil?
+
+        tokens = NOTHING
+        if value.is_a?(Hash) && cookie.name == session_cookie
+          tokens = DRAWN.filter_map { |key| value[key].to_s if value.key?(key) }
+          value = value.to_h { |key, entry| [key, DRAWN.include?(key) ? :drawn : entry] }
+        end
+        Marshal.dump(value)
+        [[kind, value], tokens]
+      rescue StandardError
+        [[:plain, cookie.value], NOTHING]
       end
 
       # The name of the cookie that holds the whole session, if the app keeps its
@@ -911,9 +1019,10 @@ module Proven
         %w[host https remote_addr accept default_url_options].each_with_index do |name, position|
           shown[name] = settings[position].inspect unless settings[position] == pristine_settings[position]
         end
-        meanings.each do |name, _, (_, value)|
+        meanings.each do |name, _, (_, value, lapsed)|
           value = value.reject { |key, entry| key == "session_id" && entry == :drawn } if value.is_a?(Hash)
-          shown["쿠키 #{name}"] = value.is_a?(String) ? value[0, 60].inspect : value.inspect.gsub(":drawn", "(무작위 값)")
+          shown["쿠키 #{name}"] = (value.is_a?(String) ? value[0, 60].inspect : value.inspect.gsub(":drawn", "(무작위 값)")) +
+            (lapsed ? " (만료됨)" : "")
         end
         shown
       end
@@ -940,6 +1049,9 @@ module Proven
         to = after.browser&.shown || {}
         (from.keys | to.keys).each do |name|
           changes << note("브라우저", "#{name}: #{from.fetch(name, "(없음)")} → #{to.fetch(name, "(없음)")}") unless from[name] == to[name]
+        end
+        if before.browser && after.browser && before.browser.tokens.any? && before.browser.tokens != after.browser.tokens
+          changes << note("브라우저", "세션의 무작위 값(세션 id·CSRF 토큰)이 새로 뽑혔습니다")
         end
 
         unless before.ambient == after.ambient

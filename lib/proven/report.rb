@@ -121,7 +121,11 @@ module Proven
         if stats.audited
           lines << "         재확인: 새 프로세스에서 모든 실행을 다른 순서로 다시(#{number(stats.rechecked)}번), 모든 확인을 다시(#{number(stats.rechecked_checks)}번) → 모두 처음과 같은 결과"
           if stats.fresh_starts.to_i.positive?
-            lines << "                 그중 #{stats.fresh_starts}걸음은 걸음마다 새로 띄운 프로세스에서 한 번 더 → 같은 결과"
+            which = stats.fresh_starts >= stats.states ? "모든 상태(#{number(stats.states)}개)" : "상태 #{number(stats.states)}개 가운데 고르게 뽑은 #{number(stats.fresh_starts)}개"
+            lines << "                 #{which}에서, 저마다 새로 띄운 프로세스로 확인과 거기서 나가는 실행(#{number(stats.fresh_runs.to_i)}번)을 한 번 더 → 같은 결과"
+          end
+          if stats.redrawn.to_i.positive?
+            lines << "                 브라우저의 세션 id·CSRF 토큰은 새로 뽑은 것으로 바꿔서 실행(상태 #{number(stats.redrawn)}개) → 같은 결과"
           end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
@@ -276,6 +280,8 @@ module Proven
             "cut" => stats.cut,
             "audited" => stats.audited,
             "fresh_starts" => stats.fresh_starts,
+            "fresh_runs" => stats.fresh_runs,
+            "redrawn" => stats.redrawn,
             "pursuit" => stats.pursuit && { "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted },
             "rechecked" => stats.rechecked,
             "rechecked_checks" => stats.rechecked_checks,

@@ -25,8 +25,11 @@ module Proven
 
     DEFAULT_BUDGET = { states: 20_000, seconds: 300.0 }.freeze
     MINIMUM_RECHECKS = 64
-    # How many steps are each taken once more by a process that has done nothing else.
-    FRESH_STARTS = 12
+    # How many states are each gone through once more by a process that has done
+    # nothing else: every state of a world this small, and of a larger one this
+    # many and one in FRESH_SHARE of the rest.
+    FRESH_STARTS = 24
+    FRESH_SHARE = 50
     # Problems that mean the world did not run as the real app would: time did not
     # pass as real time does, or a store outside the process handed one run what
     # another had left there. What such a world shows is taken neither as a proof
@@ -74,6 +77,9 @@ module Proven
       @rechecked = 0
       @rechecked_checks = 0
       @fresh_starts = 0
+      @fresh_runs = 0
+      @redrawn = 0
+      @variants = nil
       @audited = false
       @initial_rows = nil
       @troubled = false
@@ -127,15 +133,44 @@ module Proven
         @index = {}
         @beyond = {}
         @action_stats = Hash.new { |hash, name| hash[name] = Result::ActionStats.new(0, 0, 0, 0, 0, 0) }
+        loaded = loading
         guarded { explore }
         note_unseen
         {
+          loaded: loaded.call,
           nodes: @nodes, outside: @beyond.values, transitions: @transitions, steps: @steps, problems: @problems,
           candidates: @candidates, witnesses: @witnesses, check_errors: @check_errors, cut: @cut,
           job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
           closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
           root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users
         }
+      end
+
+      # The constants the app's autoloaders load from here on, in the order they
+      # load them.
+      def loading
+        names = []
+        Rails.autoloaders.each { |loader| loader.on_load { |name, _value, _file| names << name } }
+        -> { names.dup.freeze }
+      end
+
+      # A process that is put into a state, rather than brought there step by step,
+      # has loaded less of the app than any process that got there by itself: a
+      # mail can wait on the queue in a process that has never loaded the mailer.
+      # No real process is ever like that, and code that asks what is loaded
+      # (descendants, subclasses - Rails' own assert_enqueued_emails does) answers
+      # differently there. So such a process first loads the classes the search had
+      # loaded by its end - by name, so that each brings along what it needs, and
+      # at the state the process starts from (a class body may read the database).
+      # The caller goes to its state again afterwards, in case loading wrote something.
+      #
+      # Only these processes do this. The ones that run a counterexample from the
+      # very start load code as any process of the app does: when it is first used.
+      def load_like_the_search
+        @loaded.each { |name| Object.const_get(name) }
+      rescue ::LoadError, ::NameError => error
+        raise Unsupported, "탐색 때 로드된 코드를 다른 프로세스에서 다시 로드하지 못했습니다(#{error.class}: #{error.message.to_s[0, 200]}). " \
+          "코드를 로드하는 일이 그때그때 다르게 끝나면, 같은 상태에서 다시 실행해 확인할 수 없습니다."
       end
 
       def explore
@@ -377,10 +412,16 @@ module Proven
       end
 
       # Puts the world back into +state+ (a Node or an Outside): rows, clock, scene.
+      # In the second run, the browser may be one whose tokens were drawn anew (see
+      # redraw_tokens).
       def go(state)
         @database.restore(state.snapshot)
         @clock.set(Clock.time_at(state.clock)) unless @clock.reading == state.clock
-        @runtime.scene = state.scene
+        scene = state.scene
+        if @variants && state.is_a?(Node) && @variants.key?(state.id)
+          scene = Runtime::Scene.new(scene.jobs, scene.variables, @variants[state.id], scene.ambient)
+        end
+        @runtime.scene = scene
       end
 
       def path_to(node)
@@ -413,6 +454,7 @@ module Proven
         main = Thread.current
         limit = @budget[:seconds]
         Thread.new do
+          Thread.current.name = "proven watchdog"
           Thread.current.report_on_exception = false
           loop do
             sleep((limit / 4.0).clamp(0.05, 1.0))
@@ -457,12 +499,84 @@ module Proven
         guarded { audit }
         note_unseen
         { rechecked: @rechecked, rechecked_checks: @rechecked_checks, audited: @audited, problems: @problems,
-          troubled: @runtime.troubled? }
+          troubled: @runtime.troubled?, redrawn: @redrawn }
       end
 
       def audit
         deadline = @budget[:seconds] * 2
-        @audited = audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline) && audit_setup
+        go(@nodes.first)
+        load_like_the_search
+        go(@nodes.first)
+        @audited = redraw_tokens(deadline) && audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline) &&
+          audit_setup
+      end
+
+      # Rails draws a session id and a CSRF token at random, and the search took two
+      # browsers that differ in nothing else for one and the same browser (see
+      # Runtime#meaning). That is right only if the app makes nothing of which
+      # token it is. So where browsers carry such tokens, the second run gives every
+      # state a browser whose tokens were drawn anew - by taking, from the start,
+      # the steps that first led to that state - and takes every step from those.
+      # An app that writes a token down somewhere (a row, another cookie), or
+      # compares it with one it kept, then ends some step differently.
+      def redraw_tokens(deadline)
+        return true unless @nodes.any? { |node| node.scene.browser&.tokens&.any? }
+
+        root = @nodes.first
+        variants = { root.id => root.scene.browser }
+        if root.scene.browser&.tokens&.any?
+          return false unless audit_setup # setup once more: the browser it leaves has new tokens
+
+          variants[root.id] = @runtime.scene.browser
+        end
+        @variants = variants
+        edges = @transitions.to_h { |transition| [[transition.from, transition.step.key], transition] }
+        @nodes.drop(1).each do |node|
+          return false if audit_out_of_time?(deadline)
+
+          parent = @nodes[node.parent]
+          transition = edges.fetch([parent.id, node.step.key])
+          go(parent)
+          outcome = @runtime.perform(node.step, fresh_job_id: true)
+          unless outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == node.key
+            unrepeatable(parent, transition, outcome)
+            return false
+          end
+          @variants[node.id] = @runtime.scene.browser
+        end
+        @redrawn = @nodes.count { |node| @variants[node.id]&.tokens != node.scene.browser&.tokens }
+        true
+      end
+
+      # The step ended differently the second time. Says so, and why if that can be told.
+      def unrepeatable(node, transition, outcome)
+        differently = unlike(transition, outcome)
+        if @variants && only_tokens_differ?(node, transition)
+          problem(:unrepeatable,
+            "브라우저의 세션 id·CSRF 토큰만 새로 뽑은 것으로 바꿔서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} " \
+            "앱이 세션 id(session.id)나 CSRF 토큰을 어딘가에 적어 두거나, 적어 둔 것과 비교하고 있습니다. Rails가 무작위로 뽑는 이 값들을 " \
+            "Proven은 '어느 값이든 상관없는 것'으로 보고 상태를 합치는데, 이 앱에서는 그렇지 않습니다. 그래서 탐색이 본 것을 믿을 수 없습니다.",
+            path_to(node) + [transition.step])
+        else
+          problem(:unrepeatable,
+            "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} " \
+            "실행할 때마다 달라지는 코드(무작위 값, 실제 시각)나 DB 밖에 남는 상태(메모이제이션, 클래스 변수, 캐시)가 있으면 " \
+            "모든 경우를 다 봤다고 말할 수 없습니다.",
+            path_to(node) + [transition.step])
+        end
+      end
+
+      # With the browser the search itself had, does the step end as it did then?
+      def only_tokens_differ?(node, transition)
+        return false if @variants[node.id].equal?(node.scene.browser)
+
+        variants = @variants
+        @variants = nil
+        go(node)
+        outcome = @runtime.perform(transition.step, fresh_job_id: true)
+        outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
+      ensure
+        @variants = variants
       end
 
       # Last of all, in a process that by now has been through the whole world.
@@ -475,14 +589,25 @@ module Proven
         false
       end
 
-      # The second run still has a single history. So a handful of steps, spread over
-      # the world, are each taken once more by a process that has done nothing else:
-      # as if the app had just been started in that state.
+      # The second run still has a single history: whatever the app keeps in memory,
+      # it worked out in whichever state came first. So states spread over the whole
+      # world (all of them, in a small one) are each gone through once more by a
+      # process that has done nothing else, as if the app had just been started in
+      # that state: the checks are asked, the steps listed, and every step that
+      # leads out of the state is taken - beginning with another one each time.
       def audit_fresh_starts
-        spread(@transitions, FRESH_STARTS).each do |transition|
-          found = in_child("재확인") { fresh_start(transition) }
+        outgoing = @transitions.group_by(&:from)
+        count = [@nodes.size, FRESH_STARTS].min + ([@nodes.size - FRESH_STARTS, 0].max / FRESH_SHARE)
+        spread(@nodes, count).each_with_index do |node, turn|
+          if audit_out_of_time?(@budget[:seconds] * 2)
+            @audited = false
+            break
+          end
+
+          found, runs = in_child("재확인") { fresh_start(node, (outgoing[node.id] || []).rotate(turn)) }
           if found.empty?
             @fresh_starts += 1
+            @fresh_runs += runs
           else
             found.each { |problem| problem(problem.kind, problem.message, problem.path) }
             @audited = false
@@ -491,36 +616,66 @@ module Proven
         end
       end
 
-      def fresh_start(transition)
+      FRESH = "아무것도 실행하지 않은 새 프로세스를 이 상태에서 시작했더니(코드는 탐색 때만큼 로드한 뒤), "
+      KEPT_IN_PROCESS = "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
+        "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요."
+
+      def fresh_start(node, transitions)
         before = @problems.size
+        runs = 0
         guarded do
-          node = @nodes[transition.from]
           go(node)
-          changed = changed_answer(node, properties(:bound))
+          load_like_the_search
           go(node)
-          outcome = @runtime.perform(transition.step, fresh_job_id: true) unless changed
-          if changed || outcome.signature != transition.outcome.signature || state_key(@database.snapshot) != transition.key
-            problem(changed&.kind == :bound ? :unsteady_bound : :unrepeatable,
-              "아무것도 실행하지 않은 새 프로세스를 이 상태에서 시작했더니, " \
-              "#{changed ? "확인 블록 #{changed.description.inspect}의 답이" : "걸음 #{transition.step}의 결과가"} 탐색 때와 달랐습니다." \
-              "#{unlike(transition, outcome) unless changed} " \
-              "프로세스 안에 남는 상태(메모이제이션, 클래스 변수, 전역 설정)에 따라 앱이 다르게 동작합니다. " \
-              "setup이 DB 밖의 것(ENV, 설정, 클래스 변수)을 바꾸고 있다면 증명 파일의 최상위에서 바꾸세요.",
-              path_to(node) + (changed ? [] : [transition.step]))
+          if (changed = changed_answer(node, properties(:bound)))
+            problem(changed.kind == :bound ? :unsteady_bound : :unrepeatable,
+              "#{FRESH}확인 블록 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
+            next
+          end
+
+          go(node)
+          unless @runtime.steps.map(&:key) == @steps[node.id].map(&:key)
+            problem(:unrepeatable, "#{FRESH}행동의 인자로 고를 값의 목록이 탐색 때와 달랐습니다. #{KEPT_IN_PROCESS}", path_to(node))
+            next
+          end
+
+          transitions.each do |transition|
+            go(node)
+            outcome = @runtime.perform(transition.step, fresh_job_id: true)
+            runs += 1
+            next if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
+
+            problem(:unrepeatable,
+              "#{FRESH}걸음 #{transition.step}의 결과가 탐색 때와 달랐습니다.#{unlike(transition, outcome)} #{KEPT_IN_PROCESS}",
+              path_to(node) + [transition.step])
+            break
           end
         end
         note_unseen
-        @problems.drop(before)
+        [@problems.drop(before), runs]
       end
 
       # What came out differently this time, for the developer who has to find out why.
       def unlike(transition, outcome)
-        unless outcome.signature == transition.outcome.signature
-          return " 탐색 때는 '#{ending(transition.outcome)}', 이번에는 '#{ending(outcome)}'."
+        first = transition.outcome
+        unless [outcome.kind, outcome.error, outcome.message] == [first.kind, first.error, first.message]
+          return " 탐색 때는 '#{ending(first)}', 이번에는 '#{ending(outcome)}'."
+        end
+        unless outcome.seen == first.seen
+          return " 요청이 받은 응답이 달랐습니다: 탐색 때는 #{answers(first.seen)}, 이번에는 #{answers(outcome.seen)}."
+        end
+        unless outcome.assertions == first.assertions
+          return " 실행된 단언의 수가 달랐습니다: 탐색 때는 #{first.assertions}개, 이번에는 #{outcome.assertions}개."
         end
 
         @arrivals ||= @nodes.to_h { |node| [node.key, node] }
         unlike_states(@arrivals[transition.key]&.snapshot, @database.snapshot)
+      end
+
+      def answers(seen)
+        return "(요청 없음)" if seen.nil? || seen.empty?
+
+        seen.map { |status, location| location ? "#{status}(→ #{location})" : status.to_s }.join(", ")
       end
 
       def unlike_states(expected, actual)
@@ -540,17 +695,12 @@ module Proven
         end
       end
 
-      # Up to +count+ of the transitions, some of every kind of step, and of each
-      # kind the ones taken latest first (those start furthest from the beginning).
-      def spread(transitions, count)
-        groups = transitions.group_by { |transition| transition.step.label }.values
-        return [] if groups.empty?
+      # +count+ of +items+, evenly apart, the first and the last among them.
+      def spread(items, count)
+        return items if count >= items.size
+        return items.last(count) if count < 2
 
-        each = [count / groups.size, 1].max
-        groups.flat_map do |group|
-          wanted = [each, group.size].min
-          Array.new(wanted) { |position| group[group.size - 1 - (wanted == 1 ? 0 : position * (group.size - 1) / (wanted - 1))] }.uniq
-        end
+        Array.new(count) { |position| items[position * (items.size - 1) / (count - 1)] }.uniq
       end
 
       def audit_steps(deadline)
@@ -568,11 +718,7 @@ module Proven
               next
             end
 
-            problem(:unrepeatable,
-              "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{unlike(transition, outcome)} " \
-              "실행할 때마다 달라지는 코드(무작위 값, 실제 시각)나 DB 밖에 남는 상태(메모이제이션, 클래스 변수, 캐시)가 있으면 " \
-              "모든 경우를 다 봤다고 말할 수 없습니다.",
-              path_to(node) + [transition.step])
+            unrepeatable(node, transition, outcome)
             return false
           end
         end
@@ -938,7 +1084,8 @@ module Proven
           ),
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
-            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit
+            @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit,
+            @fresh_runs, @redrawn
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },
@@ -1010,9 +1157,9 @@ module Proven
           ])
         elsif @hunted[key]
           verdict(kind, property, status, trace: trace, location: location, reasons: [
-            "이 #{what[1]}는 탐색이 아니라 실제 실행에서 찾았습니다. 이 세계에서는 같은 상태에서 같은 걸음을 실행해도 결과가 한결같지 않아서" \
-            "(데이터베이스 밖, 프로세스 안에 남는 상태가 있는 것으로 보입니다) 탐색이 본 것을 믿을 수 없었습니다. " \
-            "그래서 실제 실행을 짧은 것부터 하나씩, 각각 새 프로세스에서 빈 데이터베이스로 실행했습니다."
+            "이 #{what[1]}는 탐색이 아니라 실제 실행에서 찾았습니다. 이 세계에서는 '같은 상태에서 같은 걸음은 늘 같은 결과를 낸다'는 " \
+            "탐색의 전제가 맞지 않아서(데이터베이스 밖에 남는 상태가 있거나, 무작위로 뽑힌 값이 어느 값인지에 앱이 기대는 것으로 보입니다) " \
+            "탐색이 본 것을 믿을 수 없었습니다. 그래서 실제 실행을 짧은 것부터 하나씩, 각각 새 프로세스에서 빈 데이터베이스로 실행했습니다."
           ])
         else
           verdict(kind, property, status, trace: trace, location: location)
@@ -1050,16 +1197,18 @@ module Proven
       end
 
       # How far the search got before it stopped, said for one kind of property.
+      # What a search that stopped saw was not run a second time, and is said so.
       def reached(kind)
         scope = @cut.empty? ? "" : "범위 안의 "
+        once = " 여기까지 본 것도 한 번 실행해 본 결과일 뿐, 다시 실행해 확인(재확인)한 것은 아닙니다."
         if kind == :sometimes
           return "시작 상태에서는 참이 아니었고, 그 뒤는 확인하지 못했습니다." if @complete_depth.zero?
 
-          "#{scope}#{@complete_depth}걸음 이하의 실행에서는 한 번도 참이 되지 않았고, 그보다 긴 실행은 확인하지 못했습니다."
+          "탐색에서는 #{scope}#{@complete_depth}걸음 이하의 실행에서 한 번도 참이 되지 않았고, 그보다 긴 실행은 확인하지 못했습니다.#{once}"
         else
           return "이 성질은 시작 상태에서는 깨지지 않았지만, 그 뒤는 확인하지 못했습니다." if @complete_depth.zero?
 
-          "이 성질은 #{scope}#{@complete_depth}걸음 이하의 모든 실행에서 깨지지 않았지만, 그보다 긴 실행은 확인하지 못했습니다."
+          "탐색에서는 이 성질이 #{scope}#{@complete_depth}걸음 이하의 모든 실행에서 깨지지 않았지만, 그보다 긴 실행은 확인하지 못했습니다.#{once}"
         end
       end
 

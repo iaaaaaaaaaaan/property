@@ -44,8 +44,16 @@ module Proven
         end
       ensure
         without_interruption do
-          database.put_back
+          # If a process this run started may still be alive, it may still write. The
+          # databases are put back all the same, but the copy stays where it is: the
+          # next run starts by putting it back once more.
+          lingering = Child.lingering
+          database.put_back(keep_copy: lingering)
           database.close
+          if lingering
+            warn "proven: 이 실행이 띄운 프로세스가 아직 끝나지 않았을 수 있습니다. 테스트 DB는 실행 전 내용으로 되돌렸지만, 그 프로세스가 " \
+                 "이 뒤에 쓸 수도 있어서 실행 전의 복사본(*#{Store::Sqlite::ORIGINAL})을 남겨 둡니다. 다음 실행이 시작할 때 그것으로 한 번 더 되돌립니다."
+          end
         end
       end
     end

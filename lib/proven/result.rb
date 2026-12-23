@@ -6,7 +6,7 @@ module Proven
     World = Struct.new(:initial_rows, :actions, :bounds, :clock, :jobs, :scheduled_jobs)
     Stats = Struct.new(
       :states, :transitions, :cut, :longest_path, :closed, :stopped, :complete_depth,
-      :rechecked, :actions, :seconds, :rechecked_checks, :audited, :fresh_starts, :pursuit
+      :rechecked, :actions, :seconds, :rechecked_checks, :audited, :fresh_starts, :pursuit, :fresh_runs, :redrawn
     )
     # The search for a real execution (see Explorer#pursue): how many were run, up
     # to which length every one of them was run, and whether there were no more.
