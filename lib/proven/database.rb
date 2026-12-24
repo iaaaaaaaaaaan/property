@@ -49,6 +49,13 @@ module Proven
       @stores.each(&:suspend)
     end
 
+    # Drops the engine's connections without closing them: for a process that
+    # inherited them across a fork and must not touch them (see Child.aside).
+    def let_go
+      @current = nil
+      @stores.each(&:let_go)
+    end
+
     # Sets aside the databases as they were found. From here on put_back returns
     # them to exactly that, whatever happens in between.
     #
@@ -75,6 +82,9 @@ module Proven
       @stores.each(&:forget)
       begin
         raise Unsupported, "schema" if @stores.any?(&:schema_changed?)
+        # (A database with a full-text index or with triggers is the same again
+        # only as a file.)
+        raise Unsupported, "file" unless @stores.all?(&:put_back_by_rows?)
 
         restore(@original)
         raise Unsupported, "untracked" if @stores.any?(&:untracked_changed?)
@@ -166,6 +176,16 @@ module Proven
     # Tables whose columns the database itself fills with a random value.
     def chance_defaults
       @stores.map(&:chance_defaults).reduce({}, :merge)
+    end
+
+    # The tables that full-text indexes keep beside themselves (see Store::Sqlite).
+    def index_shadows
+      @stores.flat_map(&:shadows)
+    end
+
+    # Does a trigger or a view of any database call one of SQLite's date functions?
+    def time_functions?
+      @stores.any?(&:time_functions?)
     end
 
     def close

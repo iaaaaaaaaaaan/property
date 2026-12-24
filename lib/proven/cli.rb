@@ -132,7 +132,14 @@ module Proven
         Clock.stand
         @boot_ractors = []
         @boot_draws = Chance.overhear do
-          Clock.overhear(nil, [], @boot_clock) { Runtime.ractors_started(@boot_ractors) { watch_boot { require environment } } }
+          Clock.overhear(nil, [], @boot_clock) do
+            Runtime.ractors_started(@boot_ractors) do
+              watch_boot do
+                require environment
+                run_test_hooks
+              end
+            end
+          end
         end
         @boot_threads, @boot_strangers = Runtime.strangers(Rails.root.to_s)
         missing = Rails.env.test? && no_database?
@@ -158,6 +165,20 @@ module Proven
         keep_tests_from_running
       rescue ActiveRecord::PendingMigrationError => error
         raise Unsupported, error.message.strip
+      end
+
+      # Rails keeps hooks for the moment its test classes are loaded
+      # (ActiveSupport.on_load(:active_support_test_case)): there the app and its
+      # gems set themselves up for tests - a mail delivery that sends nothing, a
+      # debouncer that starts no thread. `rails test` runs them when test_helper
+      # is read, before any test. Proven runs them too (the proof class brings the
+      # test classes with it), and it runs them here, as the last thing of
+      # booting, rather than whenever the first proof file happens to name
+      # Proven::Proof: what a hook loads of the app, reads from the clock, draws
+      # or asks the database is part of how the app starts in the test
+      # environment, and nothing a proof file did.
+      def run_test_hooks
+        Proof
       end
 
       # True if no test database has anything in it yet (asked before anything

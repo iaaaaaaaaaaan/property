@@ -41,6 +41,7 @@ module Proven
   autoload :Doors, "proven/doors"
   autoload :Clock, "proven/clock"
   autoload :Chance, "proven/chance"
+  autoload :Tokens, "proven/tokens"
   autoload :Timeline, "proven/timeline"
   autoload :Database, "proven/database"
   autoload :Snapshot, "proven/snapshot"

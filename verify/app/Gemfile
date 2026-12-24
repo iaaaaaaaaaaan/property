@@ -20,4 +20,7 @@ group :test do
   # Not loaded by the app. Some checks of the harness load it, to see what Proven does next to a gem that
   # wraps the clock the day it is loaded (verify/expectations.rb).
   gem "timecop", require: false
+  # Not loaded by the app either. Some checks of the harness give a model has_secure_password, to see what
+  # Proven does with a password digest: its salt is drawn anew every time (verify/expectations.rb).
+  gem "bcrypt", require: false
 end

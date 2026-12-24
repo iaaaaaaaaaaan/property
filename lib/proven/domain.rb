@@ -58,11 +58,11 @@ module Proven
       @model || @relation&.klass
     end
 
-    # True if what this argument can take hangs on more than a value being there:
-    # on the conditions of a scope, or on whatever a block reads. (A value from a
-    # list is there in every state; a record of a model is there if it exists.)
-    def conditional?
-      !@fixed && !@model
+    # True if the values are taken from the world as it is when the step is
+    # listed - the records of a model, the rows of a scope, what a block reads -
+    # and not from a list the proof wrote down.
+    def chosen?
+      !@fixed
     end
 
     # +model+: every record of the class, asked for anew in every state - a default

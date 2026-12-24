@@ -495,6 +495,25 @@ WELCOME_BONUS = [
     RUBY
   }
 ].freeze
+# 환영 보너스를 줬는지를 Rails.cache가 아니라 앱이 따로 만든 저장소에 적어 두는 앱. test 환경의 config.cache_store는 null_store 그대로다.
+OWN_CACHE = [
+  {
+    file: "app/models/user.rb",
+    change: [NAME_VALIDATION, NAME_VALIDATION + <<~'RUBY'.gsub(/^(?=.)/, "  ")]
+
+      # What the app remembers of its users for a while, in a store of its own.
+      REMEMBERED = ActiveSupport::Cache::MemoryStore.new
+
+      # Everybody gets the welcome bonus, once.
+      def claim_welcome_bonus!
+        return if REMEMBERED.exist?("welcome-bonus/#{id}")
+
+        increment!(:points, 5)
+        REMEMBERED.write("welcome-bonus/#{id}", true)
+      end
+    RUBY
+  }
+].freeze
 SQLITE_CHECK = {
   "config/initializers/sqlite_check.rb" => <<~'RUBY'
     # Refuses to start on an SQLite that is too old. Reads no table.
@@ -1185,6 +1204,456 @@ DRAWN_IDS = {
     end
   RUBY
 }.freeze
+# 이용권에 도장을 찍은 적이 있는지를 프로세스가 기억한다(숨은 상태). 그 뒤에 본 이용권에는 late라고 적는다.
+STAMPED_PASSES = {
+  add: {
+    "app/models/pass.rb" => <<~RUBY
+      # A pass can be stamped once, and looked at. One that is looked at after a stamp is noted as late.
+      class Pass < ApplicationRecord
+        def self.stamp!(pass)
+          return unless pass.level.zero?
+
+          @stamped = true # remembered by the process, not read from the database
+          pass.update!(level: 1)
+        end
+
+        def self.look!(pass)
+          pass.update!(note: @stamped ? "late" : "seen")
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "passes", force: :cascade do |t|
+      t.integer "level", default: 0, null: false
+      t.string "note"
+      t.boolean "redeemed", default: false, null: false
+    end
+  RUBY
+}.freeze
+# 이용권에 도장을 찍은 적이 있는지를 프로세스가 기억하고, 증명의 블록이 그것을 직접 읽는다.
+MEMO_PASSES = {
+  add: {
+    "app/models/pass.rb" => <<~RUBY
+      # A pass can be stamped once, and looked at.
+      class Pass < ApplicationRecord
+        def self.stamp!(pass)
+          return unless pass.level.zero?
+
+          @stamped = true # remembered by the process, not read from the database
+          pass.update!(level: 1)
+        end
+
+        def self.stamped?
+          @stamped == true
+        end
+
+        def self.look!(pass)
+          pass.update!(note: "seen")
+        end
+      end
+    RUBY
+  },
+  tables: STAMPED_PASSES[:tables]
+}.freeze
+# 방마다 메시지가 몇 개인지를 데이터베이스의 트리거가 센다(once-campfire가 이렇게 한다). 앱의 코드는 그 열을 쓰지 않는다.
+COUNTED_ROOMS = {
+  add: {
+    "app/models/chat_room.rb" => <<~RUBY,
+      # A room. How many messages it holds is kept in messages_count - by triggers
+      # of the database (see db/schema.rb), not by this code.
+      class ChatRoom < ApplicationRecord
+        has_many :chat_messages
+      end
+    RUBY
+    "app/models/chat_message.rb" => <<~RUBY
+      class ChatMessage < ApplicationRecord
+        belongs_to :chat_room
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "chat_rooms", force: :cascade do |t|
+      t.integer "messages_count", default: 0, null: false
+    end
+
+    create_table "chat_messages", force: :cascade do |t|
+      t.integer "chat_room_id", null: false
+      t.string "body"
+    end
+
+    execute <<~SQL
+      CREATE TRIGGER chat_messages_after_insert AFTER INSERT ON chat_messages BEGIN
+        UPDATE chat_rooms SET messages_count = messages_count + 1 WHERE id = NEW.chat_room_id;
+      END
+    SQL
+    execute <<~SQL
+      CREATE TRIGGER chat_messages_after_delete AFTER DELETE ON chat_messages BEGIN
+        UPDATE chat_rooms SET messages_count = messages_count - 1 WHERE id = OLD.chat_room_id;
+      END
+    SQL
+    execute <<~SQL
+      CREATE TRIGGER chat_messages_after_move AFTER UPDATE OF chat_room_id ON chat_messages BEGIN
+        UPDATE chat_rooms SET messages_count = messages_count - 1 WHERE id = OLD.chat_room_id; UPDATE chat_rooms SET messages_count = messages_count + 1 WHERE id = NEW.chat_room_id;
+      END
+    SQL
+  RUBY
+}.freeze
+# 심은 버그: 메시지를 다른 방으로 옮길 때 떠난 방의 수를 줄이지 않는 트리거.
+COUNTED_ROOMS_MOVE_FORGETS = {
+  file: "db/schema.rb",
+  change: ["UPDATE chat_rooms SET messages_count = messages_count - 1 WHERE id = OLD.chat_room_id; UPDATE chat_rooms SET messages_count = messages_count + 1 WHERE id = NEW.chat_room_id;",
+           "UPDATE chat_rooms SET messages_count = messages_count + 1 WHERE id = NEW.chat_room_id;"]
+}.freeze
+# 장부의 금액이 바뀔 때마다 트리거가 기록을 남기고, 기록의 시각은 데이터베이스가 제 시계로 채운다(DEFAULT CURRENT_TIMESTAMP).
+AUDITED_LEDGERS = {
+  add: {
+    "app/models/ledger.rb" => <<~RUBY,
+      # A ledger. Every change of its amount is noted by a trigger of the database (see db/schema.rb).
+      class Ledger < ApplicationRecord
+        has_many :ledger_notes
+      end
+    RUBY
+    "app/models/ledger_note.rb" => <<~RUBY
+      class LedgerNote < ApplicationRecord
+        belongs_to :ledger
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "ledgers", force: :cascade do |t|
+      t.integer "amount", default: 0, null: false
+    end
+
+    create_table "ledger_notes", force: :cascade do |t|
+      t.integer "ledger_id", null: false
+      t.integer "amount", null: false
+      t.datetime "at", default: -> { "CURRENT_TIMESTAMP" }, null: false
+    end
+
+    execute <<~SQL
+      CREATE TRIGGER ledgers_after_update AFTER UPDATE OF amount ON ledgers BEGIN
+        INSERT INTO ledger_notes (ledger_id, amount) VALUES (NEW.id, NEW.amount);
+      END
+    SQL
+  RUBY
+}.freeze
+# 글과, 글을 낱말로 찾아 주는 전문 검색 색인(fts5). 색인은 앱의 코드가 글을 저장하고 지울 때마다 고친다(fizzy가 이렇게 한다).
+INDEXED_PAGES = {
+  add: {
+    "app/models/page.rb" => <<~RUBY
+      # A page, and the full-text index that finds it by its words. This code keeps
+      # the index: after every save and after every destroy.
+      class Page < ApplicationRecord
+        after_save :index
+        after_destroy :unindex
+
+        def self.search(words)
+          where("id IN (SELECT rowid FROM page_index WHERE page_index MATCH ?)", words)
+        end
+
+        # Lets the index tidy itself up (it merges the pieces it was written in).
+        # Changes nothing that a search can see.
+        def self.tidy
+          connection.execute("INSERT INTO page_index (page_index) VALUES ('optimize')")
+        end
+
+        # In how many pieces the index happens to be written just now.
+        def self.pieces
+          connection.select_value("SELECT count(*) FROM page_index_data")
+        end
+
+        private
+          def index
+            unindex
+            self.class.connection.execute("INSERT INTO page_index (rowid, body) VALUES (\#{id.to_i}, \#{self.class.connection.quote(body)})")
+          end
+
+          def unindex
+            self.class.connection.execute("DELETE FROM page_index WHERE rowid = \#{id.to_i}")
+          end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "pages", force: :cascade do |t|
+      t.string "body", null: false
+    end
+
+    create_virtual_table "page_index", "fts5", ["body"]
+  RUBY
+}.freeze
+# 심은 버그: 글을 처음 쓸 때만 색인하고, 고쳐 쓸 때는 색인을 고치지 않는다.
+INDEXED_PAGES_ONLY_ONCE = { file: "app/models/page.rb", change: ["after_save :index", "after_create :index"] }.freeze
+# 알림. 때(due)는 글로 적는다: 시각("2027-01-01 09:00:00")이거나, 곧바로 알릴 것이면 낱말 "now". 때가 됐는지는 SQLite의 날짜 함수로 가린다.
+DUE_REMINDERS = {
+  add: {
+    "app/models/reminder.rb" => <<~RUBY
+      # A reminder. +due+ holds a time as text ("2027-01-01 09:00:00") - or the
+      # word "now", for one that is to go out at once.
+      class Reminder < ApplicationRecord
+        # The reminders that are due (within the next five seconds).
+        def self.due
+          where("datetime(due) <= datetime(?)", 5.seconds.from_now.utc.strftime("%F %T"))
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "reminders", force: :cascade do |t|
+      t.string "due", null: false
+    end
+  RUBY
+}.freeze
+# 폴더의 id는 만든 시각을 앞에 담은 UUID(uuid_v7)다. 표에는 16바이트로 적고(blob), 앱에는 32글자로 내준다. 손님은 폴더마다
+# 한 번만 적는다(버그 없음).
+KEYED_FOLDERS = {
+  add: {
+    "app/models/hex_key.rb" => <<~RUBY,
+      # A key that is kept as sixteen bytes and handed out as thirty-two hex digits.
+      class HexKey < ActiveRecord::Type::Binary
+        def serialize(value)
+          value && super([value].pack("H*"))
+        end
+
+        def deserialize(value)
+          value && value.to_s.unpack1("H*")
+        end
+      end
+    RUBY
+    "app/models/folder.rb" => <<~RUBY,
+      # A folder. Its id is a UUID that begins with the time it was made at.
+      class Folder < ApplicationRecord
+        attribute :id, HexKey.new
+        has_many :guests, class_name: "FolderGuest"
+        before_create { self.id ||= SecureRandom.uuid_v7.delete("-") }
+
+        # Lets +name+ in. Somebody who is in already is not written down again.
+        def invite!(name)
+          guests.find_or_create_by!(name: name)
+        end
+      end
+    RUBY
+    "app/models/folder_guest.rb" => <<~RUBY
+      # Somebody who may look into a folder.
+      class FolderGuest < ApplicationRecord
+        attribute :folder_id, HexKey.new
+        belongs_to :folder
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "folders", id: :binary, force: :cascade do |t|
+      t.string "name", null: false
+    end
+
+    create_table "folder_guests", force: :cascade do |t|
+      t.binary "folder_id", null: false
+      t.string "name", null: false
+    end
+  RUBY
+}.freeze
+# 심은 버그: 이미 들어와 있는 손님을 또 적는다.
+KEYED_FOLDERS_TWICE = {
+  file: "app/models/folder.rb",
+  change: ["guests.find_or_create_by!(name: name)", "guests.create!(name: name) # BUG: written down again if already in"]
+}.freeze
+# 방문을 알리고(Rails.event, 8.1부터) 앱의 구독자가 그 이벤트에 찍힌 시각을 방문을 적은 시각과 견줘 두는 앱. 리포터가 없는
+# Rails(8.0)에서는 알리지도 견주지도 않는다. 이벤트에 찍히는 시각은 운영체제의 것이고, 방문을 적은 뒤에 찍힌다(버그 없음).
+STAMPED_VISITS = {
+  add: {
+    "app/models/visit.rb" => <<~RUBY,
+      # A visit to a page. The app announces it (Rails.event, from Rails 8.1 on), and
+      # a subscriber of its own checks the time the reporter stamped the event with
+      # against the time the visit was written down at.
+      class Visit < ApplicationRecord
+        def self.record!(page)
+          visit = create!(page: page, seen_at: Time.current)
+          Rails.event.notify("visit.recorded", id: visit.id) if Rails.respond_to?(:event)
+          visit
+        end
+      end
+    RUBY
+    "config/initializers/visit_stamps.rb" => <<~RUBY
+      # Marks a visit as announced - and as announced early, if the announcement is
+      # stamped with a time before the visit's own.
+      class VisitStamper
+        def emit(event)
+          return unless event[:name] == "visit.recorded"
+
+          visit = Visit.find(event[:payload][:id])
+          visit.update!(announced: true, early: Time.at(0, event[:timestamp], :nanosecond) < visit.seen_at)
+        end
+      end
+
+      Rails.application.config.after_initialize { Rails.event.subscribe(VisitStamper.new) if Rails.respond_to?(:event) }
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "visits", force: :cascade do |t|
+      t.string "page", null: false
+      t.datetime "seen_at", null: false
+      t.boolean "announced", default: false, null: false
+      t.boolean "early", default: false, null: false
+    end
+  RUBY
+}.freeze
+# 토큰의 내용으로 링크를 나눠 담는 앱(샤드 번호 = 토큰의 글자들을 더한 값을 251로 나눈 나머지). 링크는 한 번만 열린다(버그 없음).
+SHARDED_LINKS = {
+  add: {
+    "app/models/share_link.rb" => <<~RUBY
+      # A link that opens a document once. Links are spread over shards by what their token says.
+      class ShareLink < ApplicationRecord
+        has_secure_token
+        before_create { self.shard = token.sum % 251 }
+
+        def self.open!(token)
+          link = find_by!(token: token)
+          link.update!(uses: link.uses + 1) if link.uses.zero?
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "share_links", force: :cascade do |t|
+      t.string "token", null: false
+      t.integer "uses", default: 0, null: false
+      t.integer "shard"
+    end
+  RUBY
+}.freeze
+# 링크는 두 저장소 가운데 하나에 놓인다. 어느 쪽인지는 토큰의 글자들이 정하고, 저장소의 긴 이름이 행에 적힌다.
+STORED_LINKS = {
+  add: {
+    "app/models/share_link.rb" => <<~RUBY
+      # A link that opens a document once. Each link lives in one of two stores, by what its token says.
+      class ShareLink < ApplicationRecord
+        has_secure_token
+        before_create { self.store = token.sum.even? ? "eu-west-storage-cluster-a" : "us-east-storage-cluster-b" }
+
+        def self.open!(token)
+          link = find_by!(token: token)
+          link.update!(uses: link.uses + 1) if link.uses.zero?
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "share_links", force: :cascade do |t|
+      t.string "token", null: false
+      t.integer "uses", default: 0, null: false
+      t.string "store"
+    end
+  RUBY
+}.freeze
+# 링크를 만들면 미리보기를 가져오는 작업이 큐에 들어간다. 작업은 링크의 토큰을 받는다.
+PREVIEWED_LINKS = {
+  add: {
+    "app/models/share_link.rb" => <<~RUBY,
+      # A link that opens a document once. A preview of the document is fetched later, by a job that is told the token.
+      class ShareLink < ApplicationRecord
+        has_secure_token
+        after_create_commit { PreviewJob.perform_later(token) }
+
+        def self.open!(token)
+          link = find_by!(token: token)
+          link.update!(uses: link.uses + 1) if link.uses.zero?
+        end
+      end
+    RUBY
+    "app/jobs/preview_job.rb" => <<~RUBY
+      class PreviewJob < ApplicationJob
+        def perform(token)
+          link = ShareLink.find_by!(token: token)
+          link.update!(previewed: true)
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "share_links", force: :cascade do |t|
+      t.string "token", null: false
+      t.integer "uses", default: 0, null: false
+      t.boolean "previewed", default: false, null: false
+    end
+  RUBY
+}.freeze
+PREVIEW_COUNTED = {
+  file: "app/jobs/preview_job.rb",
+  change: ["    link.update!(previewed: true)\n",
+           "    link.update!(previewed: true, uses: link.uses + 1) # BUG: fetching the preview is counted as opening the link\n"]
+}.freeze
+# 짧은 코드(16진수 여섯 자리)로 쓰는 초대. 한 번만 쓰인다(버그 없음).
+SHORT_CODES = {
+  add: {
+    "app/models/invite.rb" => <<~RUBY
+      # An invitation is redeemed with a short code.
+      class Invite < ApplicationRecord
+        before_create { self.code = SecureRandom.hex(3) }
+
+        def self.redeem!(code)
+          invite = find_by!(code: code)
+          invite.update!(uses: invite.uses + 1) if invite.uses.zero?
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "invites", force: :cascade do |t|
+      t.string "code", null: false
+      t.integer "uses", default: 0, null: false
+    end
+  RUBY
+}.freeze
+# 같은 초대인데 코드를 다르게 만드는 앱들: 코드를 만드는 한 줄만 다르다.
+invites_with = lambda do |code|
+  { "app/models/invite.rb" => SHORT_CODES[:add].fetch("app/models/invite.rb").sub("SecureRandom.hex(3)", code).tap { |text| raise "no change" unless text.include?(code) } }
+end
+# 주소 끝에 붙은 여섯 글자(대소문자와 숫자): 주소의 글자는 값이 아니다.
+CODE_IN_A_PATH = invites_with.('"/join/#{SecureRandom.base58(6)}"')
+# 낱말에 붙여 쓴 여섯 글자(소문자와 숫자): 낱말은 값이 아니다.
+CODE_AFTER_A_WORD = invites_with.('"guest#{SecureRandom.base36(6)}"')
+# 16진수 열두 자리: 받는 길이의 맨 아래다. 두 값의 첫 자리나 끝자리가 우연히 같으면(여덟 번에 한 번) 달라진 부분은 열한 자리다.
+CODE_OF_TWELVE_DIGITS = invites_with.('SecureRandom.hex(6)')
+# 비밀번호로 들어오는 회원. Rails는 비밀번호의 다이제스트를 솔트와 함께 적어 둔다(has_secure_password, bcrypt).
+MEMBERS = {
+  add: {
+    "app/models/member.rb" => <<~RUBY
+      # A member signs in with a password. Rails keeps a salted digest of it.
+      class Member < ApplicationRecord
+        has_secure_password
+
+        # true if the password was right; the visit is counted.
+        def self.sign_in!(email, password)
+          member = find_by(email: email)
+          return false unless member&.authenticate(password)
+
+          member.increment!(:visits)
+          true
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "members", force: :cascade do |t|
+      t.string "email", null: false
+      t.string "password_digest", null: false
+      t.integer "visits", default: 0, null: false
+    end
+  RUBY
+}.freeze
+VISIT_COUNTED_EARLY = {
+  file: "app/models/member.rb",
+  change: ["    return false unless member&.authenticate(password)\n\n    member.increment!(:visits)\n    true\n",
+           "    return false unless member\n\n    member.increment!(:visits) # BUG: counted before the password is checked\n" \
+           "    member.authenticate(password) ? true : false\n"]
+}.freeze
+# 위의 두 버그를 고친 것.
+DRAWN_IDS_SOUND = [
+  { file: "app/models/invoice.rb", change: ["    update!(amount: amount - 60)\n", "    update!(amount: amount - 60) if amount >= 60\n"] },
+  { file: "app/models/share_link.rb",
+    change: ["    link.update!(uses: link.uses + 1)\n", "    link.update!(uses: link.uses + 1) if link.uses.zero?\n"] }
+].freeze
 SERVERS = {
   add: { "app/models/server.rb" => "# An app server a request can land on. One of them runs the new release.\nclass Server < ApplicationRecord\nend\n" },
   tables: tables.(<<~RUBY)
@@ -1978,6 +2447,16 @@ TRAPS = [
     says: ["ActiveSupport::Cache::FileStore", "welcome-bonus"]
   },
   {
+    # 남의 앱(once-campfire)에서 나온 것: test 환경의 Rails.cache는 이미 null_store인데 앱이 상수로 쥔 MemoryStore가 걸렸고,
+    # 보고서는 "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다"라고 했다. 듣지 않는 조언이다.
+    name: "앱이 따로 만든 캐시 저장소(Rails.cache가 아닌 MemoryStore)에 값을 두는 앱, 캐시와 상관없는 성질: 증명됐다고 하지 않고, 듣지 않는 조언(cache_store를 null_store로) 대신 그 저장소가 Rails.cache가 아니라고 알려 준다",
+    changes: OWN_CACHE,
+    proofs: ["own_cache_proof.rb"], exit: 2,
+    verdicts: { "사용자에게는 이름이 있다" => "unknown" },
+    says: ["ActiveSupport::Cache::MemoryStore", "welcome-bonus", "Rails.cache가 아니라(test 환경의 Rails.cache는 ActiveSupport::Cache::NullStore입니다)"],
+    unsaid: ["캐시 저장소가 :null_store이면"]
+  },
+  {
     name: "부팅할 때 행을 읽지 않는 SQL만 실행하는 앱(SELECT sqlite_version()): 부팅 중에 DB를 읽었다고 하지 않고 증명한다",
     add: SQLITE_CHECK,
     proofs: ["test/proofs/session_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 5 },
@@ -2641,16 +3120,218 @@ TRAPS = [
     reenact: "order.rb", refutes: "포인트는 적립이 기록된 주문의 수량을 합친 것과 같다"
   },
   {
-    # 알려진 한계를 적어 둔 것이다. 실행할 때마다 새로 뽑는 값(uuid인 id, has_secure_token의 토큰)이 DB에 들어가는 세계에서는 탐색이
-    # 본 것을 믿을 수 없고, 실제 실행도 그 값을 인자로 받는 걸음을 따라가지 못한다(한 실행이 뽑은 값은 다음 실행에 없다). 두 앱에는 버그가
-    # 있지만 잡지 못한다. 예전에는 그 걸음을 한 번도 실행하지 못하고도 "걸음을 이어 갈 수 있는 순서 전부를 한 번씩" 실행했다고 했다.
-    name: "id가 uuid인 청구서, 토큰이 있는 공유 링크(둘 다 버그가 있다): 뽑힌 값을 인자로 받는 걸음을 실행하지 못했다고 말하고, 순서 전부를 실행했다고 하지 않는다(알려진 한계)",
+    # 실행할 때마다 새로 뽑는 값(uuid인 id, has_secure_token의 토큰)이 DB에 들어가는 세계. 탐색이 본 것은 믿을 수 없다(같은 걸음이
+    # 매번 다른 값을 만든다). 예전에는 실제 실행도 그 값을 인자로 받는 걸음을 따라가지 못했다: 한 실행이 뽑은 값은 다음 실행에 없다
+    # (그때는 "적힌 순서대로 가지 못함"이라고 알리고 모름으로 끝났다 - 두 버그를 잡지 못했다). 이제는 그 값이 있던 자리(같은 행의 같은
+    # 열)에 이 실행에서 생긴 값을 넣고, 이 실행의 세계가 그 걸음을 내놓는지 확인한 뒤에 밟는다.
+    name: "id가 uuid인 청구서, 토큰이 있는 공유 링크(둘 다 버그가 있다): 뽑힌 값을 인자로 받는 걸음을 그 실행에서 뽑힌 값으로 밟아, 두 버그를 반례로 잡는다",
     add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables]], prepare: [%w[bin/rails db:schema:load]],
     truth: ["drawn_ids_truth.rb", true],
+    proofs: ["uuid_proof.rb", "token_proof.rb"], exit: 1,
+    verdicts: { "금액은 음수가 되지 않는다" => "refuted", "링크는 한 번만 열린다" => "refuted" },
+    reenact: "drawn_ids_trace.rb", refutes: ["금액은 음수가 되지 않는다", "링크는 한 번만 열린다"], only_here: true,
+    says: ["실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 invoices#1의 id에 있는 값을 넣습니다",
+           "따라 할 때는 그 실행에서 share_links#1의 token에 있는 값을 넣습니다"],
+    unsaid: ["적힌 순서대로 가지 못함"]
+  },
+  {
+    # 같은 두 앱을, 뽑힌 값은 '매번 새롭고 서로 다른 값'일 뿐이라고 적은 증명(opaque_tokens)으로. 탐색이 걸음마다 받은 무작위 바이트를
+    # 기억해 두고 같은 걸음에는 같은 바이트를 주므로 세계가 닫히고, 탐색이 찾은 반례를 새로 뽑은 값으로 처음부터 다시 실행해 확인한다.
+    name: "같은 두 앱, opaque_tokens를 적은 증명: 탐색이 버그를 찾고, 새로 뽑은 값으로 처음부터 다시 실행해 반례로 확인한다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["drawn_ids_truth.rb", true],
+    proofs: ["uuid_opaque_proof.rb", "token_opaque_proof.rb"], exit: 1,
+    verdicts: { "금액은 음수가 되지 않는다" => "refuted", "링크는 한 번만 열린다" => "refuted" },
+    reenact: "drawn_ids_trace.rb", refutes: ["금액은 음수가 되지 않는다", "링크는 한 번만 열린다"], only_here: true
+  },
+  {
+    name: "두 버그를 고친 앱, opaque_tokens를 적은 증명: 가정을 보고서에 적고, 무작위 바이트를 새로 뽑아 온 세계를 여러 번 더 실행해 본 뒤 그 가정 아래에서 증명한다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables], *DRAWN_IDS_SOUND], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["drawn_ids_truth.rb", false],
+    proofs: ["uuid_opaque_proof.rb", "token_opaque_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "금액은 음수가 되지 않는다" => "proved_within_bounds", "링크는 한 번만 열린다" => "proved_within_bounds",
+                "열린 링크가 있다" => "proved" },
+    says: ["가정 아래 범위 안에서 증명됨", "가정: 무작위로 만든 값", "무작위 바이트를 새로 뽑아서 온 세계를 7번 더"]
+  },
+  {
+    # 남의 앱(fizzy)에서 나온 것: 키가 UUID인 표의 세계가 한도에 닿자 보고서가 "Column.maximum(:id).to_i <= 3"을 권했다. 글자로 된 id의
+    # to_i는 언제나 같은 수라서 아무것도 묶지 않는 범위다.
+    name: "id가 uuid인 청구서를 내고 거두기를 되풀이하는 증명(건수는 묶었다), opaque_tokens: 닫히지 않는 까닭이 수가 아닌 id라고 알리고, id의 최댓값으로 묶으라고 하지 않는다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables], *DRAWN_IDS_SOUND], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["uuid_churn_proof.rb"], options: ["--max-states", "60"], exit: 2,
+    verdicts: { "금액은 음수가 되지 않는다" => "unknown" },
+    says: ["invoices 표의 id 열", "invoices 표의 id는 수가 아니라 행마다 새로 정해지는 값입니다", "@made = @made.to_i + 1", "do @made.to_i <= 3 end"],
+    unsaid: ["maximum(:id)"]
+  },
+  {
+    name: "같은 세계, 보고서가 알려 준 대로 낸 횟수를 증명의 변수로 세어 묶은 증명: 닫히고, 가정 아래 범위 안에서 증명한다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables], *DRAWN_IDS_SOUND], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["uuid_churn_counted_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "금액은 음수가 되지 않는다" => "proved_within_bounds", "낸 청구서를 모두 거둔다" => "proved" },
+    says: ["가정 아래 범위 안에서 증명됨"]
+  },
+  {
+    name: "두 버그를 고친 앱, 가정을 적지 않은 증명: 증명됐다고 하지 않고, 달라진 것이 무작위로 만든 값뿐이라고 알리며 opaque_tokens를 안내한다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables], *DRAWN_IDS_SOUND], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["drawn_ids_truth.rb", false],
     proofs: ["uuid_proof.rb", "token_proof.rb"], exit: 2,
     verdicts: { "금액은 음수가 되지 않는다" => "unknown", "링크는 한 번만 열린다" => "unknown" },
-    says: ["적힌 순서대로 가지 못함", "그래서 모든 순서를 실행해 본 것은 아닙니다"],
-    unsaid: ["순서 전부를 한 번씩"]
+    says: ["달라진 것은 무작위로 만든 긴 값", "opaque_tokens 한 줄"]
+  },
+  {
+    # 값의 내용 가운데 가장 흔히 기대게 되는 것은 크기 순서다: id가 uuid인 모델의 first는 '뽑힌 값이 가장 작은' 레코드다. 값을 그냥 새로
+    # 뽑으면 두 값의 순서가 탐색 때와 같을 때가 절반이라, 그런 코드는 두 번에 한 번 그냥 지나간다. 그래서 순서가 반대가 되게 뽑는다.
+    name: "두 버그를 고친 앱, 깎을 청구서를 Invoice.first(id 순서)로 고르는 증명, opaque_tokens: 값의 크기 순서를 뒤집어 뽑아 고르는 청구서가 달라지는 것을 알리고 증명됐다고 하지 않는다",
+    add: DRAWN_IDS[:add], changes: [DRAWN_IDS[:tables], *DRAWN_IDS_SOUND], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["drawn_ids_truth.rb", false],
+    proofs: ["uuid_first_proof.rb"], exit: 2,
+    verdicts: { "금액은 음수가 되지 않는다" => "unknown" },
+    says: ["거기서 할 수 있는 걸음의 목록이 탐색 때와 달랐습니다", "에 해당하는 걸음이 이번에는 없습니다", "내용에 기대지 않는 것으로 고르면 됩니다"],
+    unsaid: ["가정 아래 범위 안에서 증명됨"]
+  },
+  {
+    # opaque_tokens는 가정이다: 앱이 뽑힌 값의 내용에 따라 다르게 동작하지 않는다는. 이 앱은 토큰의 글자들로 샤드 번호를 정한다 - 값의
+    # 내용에 기댄다. 탐색은 걸음마다 뽑힌 값 하나씩만 봤으므로, 무작위 바이트를 새로 뽑아 온 세계를 다시 실행해 보고 달라진 것을 알린다.
+    name: "토큰의 내용으로 샤드 번호를 정하는 앱, opaque_tokens를 적은 증명: 값을 새로 뽑으면 토큰 말고 다른 것이 달라진다고 알리고 증명됐다고 하지 않는다",
+    add: SHARDED_LINKS[:add], changes: [SHARDED_LINKS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["link_truth.rb", false],
+    proofs: ["token_opaque_proof.rb"], exit: 2,
+    verdicts: { "링크는 한 번만 열린다" => "unknown", "열린 링크가 있다" => "proved" },
+    says: ["무작위로 만든 값 말고 다른 것이 달라졌습니다", "share_links#1의 shard"],
+    unsaid: ["가정 아래 범위 안에서 증명됨"]
+  },
+  {
+    # 값을 새로 뽑아 한 번 견주는 것만으로는, 앱이 토큰의 내용에 따라 고른 '긴 값 둘 가운데 하나'가 무작위로 만든 값처럼 보인다: 길고,
+    # 탐색 때와 다르고, 어디서나 같은 짝을 이룬다. 그래서 온 세계를 여러 번 다시 실행하고, 무작위로 만든 값으로 받아들인 값이 번번이
+    # 새 값이었는지를 본다. 예전(한 번만 실행하던 때)에는 이 앱이 "가정 아래 증명됨"이었다.
+    name: "토큰의 내용에 따라 두 저장소 가운데 하나의 긴 이름을 적는 앱, opaque_tokens를 적은 증명: 그 이름이 뽑을 때마다 새 값은 아니라고 알리고 증명됐다고 하지 않는다",
+    add: STORED_LINKS[:add], changes: [STORED_LINKS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["link_truth.rb", false],
+    proofs: ["token_opaque_proof.rb"], exit: 2,
+    verdicts: { "링크는 한 번만 열린다" => "unknown", "열린 링크가 있다" => "proved" },
+    says: ["의 store에 있던 값", "무작위 바이트로 만든 값이라면 뽑을 때마다 다른 값이 됩니다", "몇 가지 가운데 하나로 정해지는 값"],
+    unsaid: ["가정 아래 범위 안에서 증명됨"]
+  },
+  {
+    # 짧은 무작위 값은 '다른 어떤 값과도 다른 값'이 아니다: 실제 앱에서는 두 초대의 코드가 겹칠 수 있고, 그때 일어나는 일을 탐색은 보지 않았다.
+    name: "코드가 16진수 여섯 자리인 초대, opaque_tokens를 적은 증명: 값이 짧아서 서로 다르다고 볼 수 없다고 알리고 증명됐다고 하지 않는다",
+    add: SHORT_CODES[:add], changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"]
+  },
+  {
+    name: "코드가 주소 끝에 붙은 여섯 글자인 초대(/join/Ab3xY9), opaque_tokens를 적은 증명: 주소의 글자를 값의 길이에 보태지 않고, 짧다고 알리며 증명됐다고 하지 않는다",
+    add: CODE_IN_A_PATH, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+  },
+  {
+    name: "코드가 낱말에 붙여 쓴 여섯 글자인 초대(guestx7k2p9), opaque_tokens를 적은 증명: 끝이 우연히 같은 긴 값인지 다시 뽑아 가린 뒤, 짧다고 알리며 증명됐다고 하지 않는다",
+    add: CODE_AFTER_A_WORD, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+  },
+  {
+    name: "코드가 16진수 열두 자리인 초대(받는 길이의 맨 아래), opaque_tokens를 적은 증명: 두 값의 끝자리가 우연히 같아도 다시 뽑아 가려서, 번번이 가정 아래에서 증명한다",
+    add: CODE_OF_TWELVE_DIGITS, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "초대는 한 번만 쓰인다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "무작위 바이트를 새로 뽑아서 온 세계를 7번 더"], unsaid: ["? 모름", "너무 짧습니다"]
+  },
+  {
+    name: "같은 초대, 가정을 적지 않은 증명: 달라진 값이 짧으므로 opaque_tokens를 권하지 않는다",
+    add: SHORT_CODES[:add], changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    unsaid: ["opaque_tokens 한 줄"]
+  },
+  {
+    name: "비밀번호로 들어오는 회원(has_secure_password: 솔트는 실행할 때마다 다르다), 올바른 앱, opaque_tokens를 적은 증명: 가정 아래에서 증명한다",
+    add: MEMBERS[:add], changes: [MEMBERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["member_truth.rb", false],
+    proofs: ["member_opaque_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "방문 수는 맞는 비밀번호로 들어온 횟수다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "무작위 바이트를 새로 뽑아서 온 세계를 7번 더"]
+  },
+  {
+    name: "같은 앱, 가정을 적지 않은 증명: 증명됐다고 하지 않고, 달라진 것이 다이제스트뿐이라고 알리며 opaque_tokens를 안내한다",
+    add: MEMBERS[:add], changes: [MEMBERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["member_truth.rb", false],
+    proofs: ["member_proof.rb"], exit: 2,
+    verdicts: { "방문 수는 맞는 비밀번호로 들어온 횟수다" => "unknown" },
+    says: ["members#1의 password_digest", "opaque_tokens 한 줄"]
+  },
+  {
+    name: "비밀번호를 확인하기 전에 방문을 세는 버그, opaque_tokens를 적은 증명: 반례로 잡는다",
+    add: MEMBERS[:add], changes: [MEMBERS[:tables], VISIT_COUNTED_EARLY], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["member_truth.rb", true],
+    proofs: ["member_opaque_proof.rb"], exit: 1,
+    verdicts: { "방문 수는 맞는 비밀번호로 들어온 횟수다" => "refuted" },
+    reenact: "member_trace.rb", refutes: ["방문 수는 맞는 비밀번호로 들어온 횟수다"], only_here: true
+  },
+  {
+    name: "같은 버그, 가정을 적지 않은 증명: 실제 실행으로 반례를 찾는다",
+    add: MEMBERS[:add], changes: [MEMBERS[:tables], VISIT_COUNTED_EARLY], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["member_truth.rb", true],
+    proofs: ["member_proof.rb"], exit: 1,
+    verdicts: { "방문 수는 맞는 비밀번호로 들어온 횟수다" => "refuted" },
+    reenact: "member_trace.rb", refutes: ["방문 수는 맞는 비밀번호로 들어온 횟수다"], only_here: true
+  },
+  {
+    # 큐에서 기다리는 작업이 토큰을 받았다. 처음부터 다시 실행하면 토큰이 다르므로 작업도 '다른 작업'이다: 같은 자리의 값을 받은 작업을 찾아 실행한다.
+    name: "링크를 만들면 토큰을 받는 미리보기 작업이 큐에 들어간다, 미리보기를 '열었다'로 세는 버그, 가정을 적지 않은 증명: 그 실행의 토큰을 받은 작업을 실행해 반례로 잡는다",
+    add: PREVIEWED_LINKS[:add], changes: [PREVIEWED_LINKS[:tables], PREVIEW_COUNTED], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["link_truth.rb", true],
+    proofs: ["token_proof.rb"], exit: 1,
+    verdicts: { "링크는 한 번만 열린다" => "refuted" },
+    reenact: "link_trace.rb", refutes: ["링크는 한 번만 열린다"], only_here: true,
+    says: ["실행할 때마다 새로 뽑히는 값을 받은 작업입니다"]
+  },
+  {
+    name: "같은 버그, opaque_tokens를 적은 증명: 탐색이 찾고, 새로 뽑은 값으로 처음부터 다시 실행해 반례로 확인한다",
+    add: PREVIEWED_LINKS[:add], changes: [PREVIEWED_LINKS[:tables], PREVIEW_COUNTED], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["link_truth.rb", true],
+    proofs: ["token_opaque_proof.rb"], exit: 1,
+    verdicts: { "링크는 한 번만 열린다" => "refuted", "열린 링크가 있다" => "proved" },
+    reenact: "link_trace.rb", refutes: ["링크는 한 번만 열린다"], only_here: true
+  },
+  {
+    name: "미리보기 작업이 있는 올바른 앱, opaque_tokens를 적은 증명: 가정 아래에서 증명한다",
+    add: PREVIEWED_LINKS[:add], changes: [PREVIEWED_LINKS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["link_truth.rb", false],
+    proofs: ["token_opaque_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "링크는 한 번만 열린다" => "proved_within_bounds", "열린 링크가 있다" => "proved" },
+    says: ["가정 아래 범위 안에서 증명됨"]
+  },
+  {
+    # 예전에는 탐색이 찾은 순서를 처음부터 다시 실행할 때, 스코프가 고른 걸음을 그 세계가 지금도 내놓는지 보지 않고 밟았다. 숨은 상태가
+    # 있는 앱에서는 탐색이 본 세계와 실제 세계가 다르다: 탐색의 세계에서만 고를 수 있던 걸음(trade)을 실제 실행에 끼워 넣어, 일어날 수
+    # 없는 일을 "반례"라고 했다(레코드는 있으므로 걸음은 실행된다).
+    name: "도장을 찍은 적이 있는지를 프로세스가 기억하는 이용권(숨은 상태), 올바른 앱: 탐색의 세계에서만 고를 수 있던 걸음을 실제 실행에 끼워 넣지 않는다 - 반례라고 하지 않는다",
+    add: STAMPED_PASSES[:add], changes: [STAMPED_PASSES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["stamped_pass_truth.rb", false],
+    proofs: ["stamped_pass_proof.rb"], exit: 2,
+    verdicts: { "바꿔 준 이용권은 없다" => "unknown" },
+    unsaid: ["✘ 반례"]
+  },
+  {
+    # 예전에는 '찾은 실행'을 다시 걸을 때, 지금 상태가 그 걸음이 나열된 바로 그 상태(행·장면·시각이 같음)이면 그 걸음을 묻지 않고
+    # 밟았다. 고르는 블록이 데이터베이스 밖(프로세스에 남은 것)을 읽으면 그 세계는 그 걸음을 내놓지 않는데도 밟아서, 올바른 앱에
+    # "반례"를 냈다(F42). 지금은 다시 실행할 때 언제나 그 세계에 묻는다.
+    name: "인자를 고르는 블록이 프로세스에 남은 것을 직접 읽는 증명, 올바른 앱: 다시 실행할 때 그 세계가 내놓지 않는 걸음은 밟지 않는다 - 반례라고 하지 않는다",
+    add: MEMO_PASSES[:add], changes: [MEMO_PASSES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["memo_pass_truth.rb", false],
+    proofs: ["memo_pass_proof.rb"], exit: 2,
+    verdicts: { "바꿔 준 이용권은 없다" => "unknown" },
+    unsaid: ["✘ 반례"]
   },
   # ---- 일곱 번째 검토(앱의 프로세스에 거는 것) ------------------------------------------------------
   {
@@ -2800,7 +3481,107 @@ TRAPS = [
       verdicts: { "방금 신호를 보낸 것을 다시 띄우지 않는다" => "unknown" },
       says: [said]
     }
-  end
+  end,
+  # ---- 데이터베이스의 트리거와 전문 검색 색인 (남의 실제 앱에서 만난 것: once-campfire, fizzy) --------------
+  {
+    # 예전에는 트리거가 있으면 실행을 거부했다. 이제는 Proven이 행을 되돌릴 때 그 표의 트리거를 내렸다가 글자 그대로 다시 세운다
+    # (되돌리는 일이 트리거를 발동시키면 수가 어긋나 올바른 앱에 반례가 난다). 앱이 쓸 때는 실제처럼 발동한다.
+    name: "방의 메시지 수를 데이터베이스의 트리거가 세는 올바른 앱: 행을 되돌릴 때 트리거가 발동하지 않게 하고, 범위 안에서 증명한다",
+    add: COUNTED_ROOMS[:add], changes: [COUNTED_ROOMS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["counted_rooms_truth.rb", false],
+    proofs: ["counted_rooms_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "방마다 적힌 수가 그 방의 메시지 수와 같다" => "proved_within_bounds", "메시지가 둘인 방이 있다" => "proved" }
+  },
+  {
+    name: "메시지를 옮길 때 떠난 방의 수를 줄이지 않는 트리거(심은 버그): 반례로 잡는다",
+    add: COUNTED_ROOMS[:add], changes: [COUNTED_ROOMS[:tables], COUNTED_ROOMS_MOVE_FORGETS], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["counted_rooms_truth.rb", true],
+    proofs: ["counted_rooms_proof.rb"], exit: 1,
+    verdicts: { "방마다 적힌 수가 그 방의 메시지 수와 같다" => "refuted" },
+    reenact: "counted_rooms_trace.rb", refutes: ["방마다 적힌 수가 그 방의 메시지 수와 같다"], only_here: true
+  },
+  {
+    # 트리거가 하는 일은 앱의 SQL처럼 들리지 않는다. 트리거가 넣은 행의 시각을 데이터베이스가 제 시계로 채우면, Proven의 멈춘 시계와
+    # 어긋난 시각이 상태에 들어온다. 트리거를 받아들이기 시작한 엔진(스냅숏 h11)은 이 올바른 앱에 "✘ 반례"를 냈다.
+    name: "트리거가 기록을 남기고 그 시각을 데이터베이스가 제 시계로 채우는(DEFAULT CURRENT_TIMESTAMP) 올바른 앱: 실행하지 않고, 어느 트리거의 어느 열인지 알려 준다",
+    add: AUDITED_LEDGERS[:add], changes: [AUDITED_LEDGERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["ledger_truth.rb", false],
+    proofs: ["ledger_proof.rb"], exit: 3, proved_ok: true,
+    says: ["트리거(ledgers_after_update)가 표 ledger_notes에 행을 넣으면서 열(at)의 값을 주지 않아", "Proven이 멈춰 둔 시계를 따르지 않습니다"]
+  },
+  {
+    # 색인은 '색인이 내주는 행'으로 상태에 들어간다. 색인을 정리하는 걸음(optimize)은 색인에 딸린 표만 바꾸므로 상태를 바꾸지 않는다.
+    name: "글을 낱말로 찾는 전문 검색 색인(fts5)을 앱의 코드가 고치는 올바른 앱: 색인을 상태로 읽고 되돌려, 범위 안에서 증명한다",
+    add: INDEXED_PAGES[:add], changes: [INDEXED_PAGES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["page_index_truth.rb", false],
+    proofs: ["page_index_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "검색은 지금 그 낱말이 든 글을 빠짐없이, 그런 글만 찾는다" => "proved_within_bounds", "두 글이 서로 다른 낱말로 찾아진다" => "proved" }
+  },
+  {
+    name: "글을 고쳐 쓸 때 색인을 고치지 않는 버그(심은 버그): 반례로 잡는다",
+    add: INDEXED_PAGES[:add], changes: [INDEXED_PAGES[:tables], INDEXED_PAGES_ONLY_ONCE], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["page_index_truth.rb", true],
+    proofs: ["page_index_proof.rb"], exit: 1,
+    verdicts: { "검색은 지금 그 낱말이 든 글을 빠짐없이, 그런 글만 찾는다" => "refuted" },
+    reenact: "page_index_trace.rb", refutes: ["검색은 지금 그 낱말이 든 글을 빠짐없이, 그런 글만 찾는다"], only_here: true
+  },
+  {
+    # 색인에 딸린 표(조각들)는 같은 내용의 색인이라도 만들어진 경로마다 다르다. Proven은 그 표를 되돌리지 않으므로, 거기에 기대는
+    # 것은 실제와 다르게 탐색했을 수 있다.
+    name: "색인이 몇 조각으로 쓰였는지를 색인에 딸린 표에서 읽는 증명: 증명됐다고 하지 않고, 그 표는 상태가 아니라고 알려 준다",
+    add: INDEXED_PAGES[:add], changes: [INDEXED_PAGES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["page_pieces_proof.rb"], exit: 2,
+    verdicts: { "색인은 다섯 조각을 넘지 않는다" => "unknown" },
+    says: ["전문 검색 색인(fts5)에 딸린 표를 직접 읽거나 썼습니다", "page_index_data"],
+    unsaid: ["✘ 반례"]
+  },
+  {
+    # SQLite의 날짜 함수는 'now'라는 글자를 받으면 데이터베이스의 시계를 읽는다. 그 글자가 SQL의 글에 있거나 날짜 함수가 든 바로 그
+    # 문장에 값으로 건네지면 전부터 알아봤다. 행에 적어 두었다가 나중의 문장이 날짜 함수에 넘기는 것은 듣지 못했다.
+    name: "때를 'now'라는 글자로 적어 두고 SQLite의 날짜 함수로 가리는 올바른 앱: 반례를 내지 않고, 그 글자가 날짜 함수에 닿으면 데이터베이스의 시계를 읽는다고 알려 준다",
+    add: DUE_REMINDERS[:add], changes: [DUE_REMINDERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["reminder_truth.rb", false],
+    proofs: ["reminder_proof.rb"], exit: 2,
+    verdicts: { "'지금'이라고 적은 알림은 언제나 때가 된 알림이다" => "unknown" },
+    says: ["'now'라는 글자를 SQL에 값으로 건넸고", "그 뒤에 SQLite의 날짜 함수가 든 SQL이 실행됐습니다"],
+    unsaid: ["✘ 반례"]
+  },
+  {
+    # 모델이 id를 적는 꼴(16바이트)과 내주는 꼴(32글자)이 다르다. 걸음이 받는 레코드는 내주는 꼴로 적히고 행에는 적는 꼴이 있다.
+    # 무작위 값을 새로 뽑은 세계에서 '할 수 있는 걸음'을 견줄 때 두 꼴을 한 값으로 보지 못하면, 한 폴더의 걸음이 다른 폴더의 걸음과
+    # 짝이 되고("앱이 그 값의 내용에 따라 다르게 동작합니다"라는, 사실이 아닌 말과 함께) 모름으로 끝났다. 폴더를 만드는 걸음이 둘
+    # 이어지는 경로도 있다: 재확인이 걸음 사이에 끼워 넣은 초가 id에 담기면 같은 세계가 다른 세계로 보였다.
+    name: "id를 16바이트로 적고 32글자로 내주는 폴더(uuid_v7)와 그 손님, 올바른 앱: 레코드를 받는 걸음을 행에 적힌 id로 짝지어, 가정 아래에서 증명한다",
+    add: KEYED_FOLDERS[:add], changes: [KEYED_FOLDERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["folder_truth.rb", false],
+    proofs: ["folder_proof.rb", "folder_made_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "proved_within_bounds", "폴더의 이름은 겹치지 않는다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음"],
+    unsaid: ["앱이 그 값의 내용", "? 모름"]
+  },
+  {
+    name: "이미 들어온 손님을 또 적는 버그(심은 버그): 반례로 잡고, 16바이트로 적힌 id를 받는 걸음을 그 실행의 값으로 밟아 재현한다",
+    add: KEYED_FOLDERS[:add], changes: [KEYED_FOLDERS[:tables], KEYED_FOLDERS_TWICE], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["folder_truth.rb", true],
+    proofs: ["folder_proof.rb"], exit: 1,
+    verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "refuted" },
+    reenact: "folder_trace.rb", refutes: "손님은 폴더마다 한 번씩만 적힌다", only_here: true,
+    says: ["실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 folder_guests#1의 folder_id에 있는 값을 넣습니다"]
+  },
+  {
+    # Rails의 이벤트 리포터(8.1부터)는 이벤트마다 운영체제의 시각을 찍는다. 그 시각은 Proven의 시계도 travel도 따르지 않는다: 하루를
+    # 보낸 세계에서 적은 방문은 '적기 하루 전에 알려진' 것으로 보인다. 실제 앱에서는 일어나지 않는 일이고, 그 결과(참·거짓)는 몇 번을
+    # 다시 실행해도 같아서 다시 실행으로는 드러나지 않는다. 리포터가 없는 Rails(8.0)에서는 앱이 알리지 않으므로 범위 안에서 증명한다.
+    name: "방문을 Rails.event로 알리고 앱의 구독자가 이벤트에 찍힌 시각을 방문을 적은 시각과 견주는 올바른 앱: 그 시각은 운영체제의 것이라 반례를 내지 않고, 누가 받았는지 알려 준다",
+    add: STAMPED_VISITS[:add], changes: [STAMPED_VISITS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    hidden: "visit_stamp.rb", leaks_on: %w[8.1],
+    truth: ["visit_truth.rb", false],
+    proofs: ["visit_proof.rb"], exit: 2,
+    verdicts: { "적기도 전에 알려진 방문은 없다" => "unknown" },
+    says: ["Rails의 이벤트 리포터(Rails.event)가 이벤트에 운영체제의 시각을 찍어 넘겼습니다", "구독자 VisitStamper(config/initializers/visit_stamps.rb:"],
+    unsaid: ["✘ 반례"],
+    sound: { exit: 0, verdicts: { "적기도 전에 알려진 방문은 없다" => "proved_within_bounds" }, unsaid: ["✘ 반례", "이벤트 리포터"] }
+  }
 ].freeze
 
 # 정직함 시나리오. 올바른 앱을 상대로 일부러 곤란한 증명(verify/scenarios)을 돌린다.
@@ -2931,7 +3712,19 @@ SCENARIOS = [
   {
     file: "endless_proof.rb", exit: 2,
     why: "끝없이 늘어나는 세계는 한도에서 멈추고 모름이라고 한다",
-    verdicts: unknown.("잔액은 음수가 되지 않는다"), says: "한도에 닿았습니다"
+    verdicts: unknown.("잔액은 음수가 되지 않는다"),
+    says: ["한도에 닿았습니다", "걸음 수마다 새로 나온 상태(0걸음부터): 1 → ", "그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요"],
+    unsaid: ["범위(bound)가 있는데도"]
+  },
+  {
+    # 범위를 이미 정한 세계가 한도에 닿았을 때 "bound로 범위를 정하세요"라고 하면 엉뚱한 안내다. 범위가 묶지 않은 것이 있는지 보게 하고,
+    # 없으면 범위 안이 너무 넓은 것이라고 알린다. 걸음 수마다 새로 나온 상태의 수로, 늘고 있었는지 줄고 있었는지도 보인다.
+    file: "wide_bounded_proof.rb", exit: 2, options: ["--max-states", "60"],
+    why: "범위가 있는 세계가 한도에 닿으면, 범위를 정하라는 말 대신 범위를 좁히거나 가짓수를 줄이라고 안내한다",
+    verdicts: unknown.("재고는 음수가 되지 않는다"),
+    says: ["상태 60개 한도에 닿았습니다", "걸음 수마다 새로 나온 상태(0걸음부터): 1 → 3 → ", "다 보지 못한 수",
+           "범위(bound)가 있는데도 한도 안에 끝나지 않았습니다", "범위 안의 상태가 한도보다 많은 것입니다"],
+    unsaid: ["그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요"]
   },
   {
     file: "deep_bug_proof.rb", exit: 2, options: ["--max-states", "4"],
@@ -3049,6 +3842,13 @@ SCENARIOS = [
     says: ["을 읽는 동안 무작위로 수를 뽑았습니다(rand — ", "random_domain_proof.rb:3)"]
   },
   {
+    # 암호 라이브러리가 뽑는 IV(OpenSSL::Cipher#random_iv)도 OpenSSL::Random.random_bytes에서 나온다: 같은 문으로 듣고, 다시 준다.
+    file: "cipher_iv_proof.rb", exit: 0,
+    why: "암호 라이브러리가 뽑은 IV가 행에 남는 세계도, opaque_tokens를 적으면 그 바이트를 걸음과 함께 적어 두었다가 다시 주어 가정 아래에서 증명한다",
+    verdicts: { "이름이 있다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "무작위로 만든 긴 값 3개가 번번이 탐색 때의 값 하나와 일대일로 짝을 이루는 새 값이었고"]
+  },
+  {
     file: "random_setup_proof.rb", exit: 2,
     why: "실행할 때마다 달라지는 setup은 모름이라고 한다",
     verdicts: unknown.("사용자가 있다"), says: "달랐던 곳: users#1의 name"
@@ -3082,6 +3882,13 @@ SCENARIOS = [
     file: "insert_all_proof.rb", exit: 2,
     why: "insert_all이 DB의 시계로 시각을 채우면 모름이라고 한다",
     verdicts: unknown.("사용자는 세 명을 넘지 않는다"), says: "데이터베이스에게 지금 시각을 물었습니다"
+  },
+  {
+    file: "insert_all_setup_proof.rb", exit: 2,
+    why: "setup의 insert_all이 DB의 시계로 시각을 채우면, setup이 달라지는 까닭이 그 시계라고 말한다(무작위 값이나 Ruby의 시각을 정해 적으라고 하지 않는다)",
+    verdicts: unknown.("사용자는 두 명이다"),
+    says: ["setup이 실행할 때마다 다른 상태를 만듭니다", "setup에서 앱이 데이터베이스에게 지금 시각을 물었고", "데이터베이스에게 지금 시각을 물었습니다(INSERT INTO"],
+    unsaid: ["setup에서 정해진 값으로 적어 주세요"]
   },
   {
     file: "mail_in_check_proof.rb", exit: 2,

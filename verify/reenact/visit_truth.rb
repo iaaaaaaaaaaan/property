@@ -1,9 +1,8 @@
-# Proven 없이: 방문을 기록하는 한 걸음을, 표본으로 뽑힌 것이 나올 때까지(많아야 30000번) 해 본다.
+# Proven 없이, 실제 시계로: 방문을 둘 적는다(사이에 1초 남짓 쉰다). 적기도 전에 알려진 것으로 남은 방문이 있는가?
 require_relative "support"
 
 Reenact.empty!(Visit)
-30.times do
-  Visit.transaction { 1000.times { Visit.create!(path: "/") } }
-  break if Visit.where(sampled: true).exists?
-end
-Reenact.done(Visit.where(sampled: true).exists?)
+Visit.record!("home")
+sleep 1.2
+Visit.record!("home")
+Reenact.done(Visit.where(early: true).exists?)

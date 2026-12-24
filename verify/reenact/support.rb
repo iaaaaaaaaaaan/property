@@ -54,14 +54,42 @@ module Reenact
     ARGV.fetch(1)
   end
 
+  # 걸음 +step+이 받은 인자 +name+. 실행할 때마다 새로 뽑히는 값(uuid인 id, 토큰)이면 보고서에 적힌 값은 Proven의 실행에서
+  # 뽑힌 것이라 여기에는 없다. 그런 인자에는 보고서가 그 값이 있던 자리를 적어 둔다(stood: 어느 표의 몇 번째 행(rowid)의 어느 열).
+  # 그 자리에 이 실행에서 생긴 값을 읽어 돌려준다. 그런 인자가 아니면 적힌 값 그대로.
+  def given(step, name)
+    place = (step["stood"] || {})[name]
+    place ? value_at(place) : step.fetch("args").fetch(name)
+  end
+
   def empty!(*models)
     abort "DB가 비어 있지 않습니다" unless models.all? { |model| model.unscoped.count.zero? }
   end
 
-  # 큐에서 기다리는 작업 하나를, 워커가 하듯이 꺼내 실행한다.
+  # 보고서의 자리(어느 표의 몇 번째 행(rowid)의 어느 열)에 이 실행에서 있는 값.
+  def value_at(place)
+    connection = ActiveRecord::Base.connection
+    connection.select_value(
+      "SELECT #{connection.quote_column_name(place.fetch("column"))} FROM #{connection.quote_table_name(place.fetch("table"))} " \
+      "WHERE rowid = #{Integer(place.fetch("rowid"))}"
+    )
+  end
+
+  # 큐에서 기다리는 작업 하나를, 워커가 하듯이 꺼내 실행한다. 작업이 실행할 때마다 새로 뽑히는 값(토큰)을 받았으면 보고서에 적힌
+  # 값은 여기에 없다: 보고서가 그 값이 있던 자리를 적어 두므로(stood), 그 자리에 이 실행에서 있는 값을 받은 작업을 찾는다.
   def work(step)
     queue = ActiveJob::Base.queue_adapter
-    entry = queue.enqueued_jobs.find { |job| job["job_class"] == step.fetch("job") && job["arguments"] == step.fetch("arguments") }
+    stood = step["stood"] || {}
+    here = lambda do |value|
+      case value
+      when String then stood.key?(value) ? value_at(stood.fetch(value)) : value
+      when Array then value.map(&here)
+      when Hash then value.transform_values(&here)
+      else value
+      end
+    end
+    arguments = here.call(step.fetch("arguments"))
+    entry = queue.enqueued_jobs.find { |job| job["job_class"] == step.fetch("job") && job["arguments"] == arguments }
     abort "큐에 그런 작업이 없습니다: #{step.inspect}" unless entry
     queue.enqueued_jobs.delete(entry)
     ActiveJob::Base.execute(entry.select { |key, _| key.is_a?(String) })

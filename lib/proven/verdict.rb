@@ -18,8 +18,21 @@ module Proven
     # One step of a reproduced run: what was done, how it ended, what it changed,
     # and by how many seconds it moved the clock.
     Step = Struct.new(:step, :outcome, :changes, :clock_moved) do
+      # (A step that was given a value drawn anew in every run - a token, a
+      # random id - says where that value stood in this run: whoever takes the
+      # steps again has another value there. See Runtime#step_as_here.)
       def text
-        step.to_s
+        stood = step.respond_to?(:stood) ? step.stood : nil
+        return step.to_s if stood.nil? || stood.empty?
+
+        places = stood.map do |name, place|
+          "#{place["table"]}##{place["rowid"]}의 #{place["column"]}#{"(#{name})" if stood.size > 1 && step.respond_to?(:action)}"
+        end
+        if step.respond_to?(:action)
+          "#{step}  ← 실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 #{places.join(", ")}에 있는 값을 넣습니다"
+        else
+          "#{step}  ← 실행할 때마다 새로 뽑히는 값을 받은 작업입니다. 따라 할 때는 그 실행에서 #{places.uniq.join(", ")}에 있는 값을 받은 작업을 실행합니다"
+        end
       end
     end
 
@@ -61,9 +74,14 @@ module Proven
 
     # +suspect+: the trace shows the property broken (or, for "sometimes", true), and
     # it was reproduced, but the world it happened in is not one to draw from.
-    attr_reader :kind, :description, :status, :reasons, :trace, :location, :suspect
+    #
+    # +assumptions+: what the verdict rests on besides what was run - the names of
+    # the assumptions the proof makes (:opaque_tokens, see Tokens). Only a verdict
+    # about every case has any: a run that was found and made again rests on
+    # nothing but itself.
+    attr_reader :kind, :description, :status, :reasons, :trace, :location, :suspect, :assumptions
 
-    def initialize(kind:, description:, status:, reasons: [], trace: nil, location: nil, suspect: false)
+    def initialize(kind:, description:, status:, reasons: [], trace: nil, location: nil, suspect: false, assumptions: [])
       raise EngineError, "알 수 없는 판정: #{status.inspect}" unless STATUSES.include?(status)
 
       @kind = kind
@@ -73,6 +91,7 @@ module Proven
       @trace = trace
       @location = location
       @suspect = suspect
+      @assumptions = assumptions
     end
 
     def proved?

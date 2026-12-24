@@ -42,16 +42,18 @@ module Proven
     # What each kind of property is called where the developer wrote it.
     WORDS = { always: "always", sometimes: "sometimes", bound: "bound", step: "every_step" }.freeze
 
-    Definition = Struct.new(:setups, :actions, :properties, :budget, :clock) do
+    # +tokens+: the proof takes what the app makes of random bytes for values
+    # that are unlike any other and nothing more (see opaque_tokens).
+    Definition = Struct.new(:setups, :actions, :properties, :budget, :clock, :tokens) do
       def self.blank
-        new([], [], [], {}, nil)
+        new([], [], [], {}, nil, false)
       end
 
       # This definition, followed by what a subclass adds to it.
       def +(other)
         Definition.new(
           setups + other.setups, actions + other.actions, properties + other.properties,
-          budget.merge(other.budget), other.clock || clock
+          budget.merge(other.budget), other.clock || clock, other.tokens || tokens
         )
       end
 
@@ -65,7 +67,7 @@ module Proven
 
       # How much has been declared so far. Changes whenever something is added.
       def mark
-        [setups.size, actions.size, properties.size, budget.dup, clock]
+        [setups.size, actions.size, properties.size, budget.dup, clock, tokens]
       end
 
       # A subclass and its parent are written at different times, so two of them can
@@ -288,6 +290,20 @@ module Proven
         end
 
         own.clock = time.to_time.utc
+      end
+
+      # Says that the app makes nothing of which value it is when it draws a
+      # token at random (SecureRandom.hex, has_secure_token, a UUID), salts a
+      # password (has_secure_password) or encrypts something: each such value is
+      # a new one, unlike every other, and what it looks like decides nothing.
+      #
+      # Without this, a world in which such a value is kept cannot be proved: it
+      # is another world every time it is run. With it, Proven gives a step the
+      # same random bytes whenever it takes that step again, and checks what it
+      # can of the assumption by walking the world once more with other bytes
+      # (see Tokens). What is proved is proved under this assumption, and says so.
+      def opaque_tokens
+        own.tokens = true
       end
 
       def runnable?

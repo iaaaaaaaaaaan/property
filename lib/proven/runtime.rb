@@ -85,13 +85,26 @@ module Proven
       end
 
       def recipe
-        { "action" => action.to_s, "args" => args.transform_keys(&:to_s) }
+        recipe = { "action" => action.to_s, "args" => args.transform_keys(&:to_s) }
+        recipe["stood"] = stood if stood
+        recipe
       end
 
       # Tells two steps apart exactly (an argument 0.0 is not an argument -0.0).
       def key
         Values.exact([action, args.to_a])
       end
+
+      # The random bytes the step was given when the search took it, for a proof
+      # that has them kept (see Tokens): no part of what the step is, and given
+      # to it again whenever it is taken again.
+      attr_accessor :drawn
+
+      # For a step of another run as this run has it (see Runtime#step_as_here):
+      # where the values it is given here stood in this run's rows, by the name
+      # of the argument - { "token" => { "table" => "share_links", "rowid" => 1,
+      # "column" => "token" } }. nil for a step that is given what it was given.
+      attr_accessor :stood
     end
 
     # A step nobody declared but the app set in motion: a worker picks up one of
@@ -110,8 +123,20 @@ module Proven
       end
 
       def recipe
-        { "job" => job["job_class"], "arguments" => job["arguments"], "scheduled_at" => job["scheduled_at"] }
+        recipe = { "job" => job["job_class"], "arguments" => job["arguments"], "scheduled_at" => job["scheduled_at"] }
+        recipe["stood"] = stood if stood
+        recipe
       end
+
+      # (See Step#drawn.)
+      attr_accessor :drawn
+
+      # For a job of another run as this run has it (see Runtime#step_as_here):
+      # where the values it was given that are drawn anew in every run stand in
+      # this run's rows, by the value - { "Xy7...": { "table" => "share_links",
+      # "rowid" => 1, "column" => "token" } }. nil for a job that is given what it
+      # was given there.
+      attr_accessor :stood
     end
 
     # A job waiting on the queue. +shape+ is everything about it except the ids that
@@ -158,7 +183,11 @@ module Proven
     #
     # +own+: true for a step that ended in an exception of the proof's own making
     # - a name the proof does not know - which says nothing about the app.
-    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen, :held, :seeds, :own) do
+    #
+    # +drawn+: the random bytes the step was given, where the proof has them kept
+    # (see Tokens). Not part of how the step ended: a run with other bytes that
+    # ends the same way is the same run.
+    Outcome = Struct.new(:kind, :error, :message, :location, :assertions, :seen, :held, :seeds, :own, :drawn) do
       # (A time in a message is told to the second: the fraction below it only
       # says how often the clock had been read by then.)
       def signature
@@ -236,11 +265,9 @@ module Proven
     # belonging to one connection only. Neither can be followed.
     CHANCE = Store::Sqlite::CHANCE
     ELSEWHERE = /\A\s*ATTACH\b|\bCREATE\s+TEMP(?:ORARY)?\b/i
-    # An INSERT: 1 the table, 2 the columns it gives values for (if it lists them), 3 DEFAULT VALUES.
-    INSERT = /\A\s*(?:INSERT|REPLACE)\b.*?\bINTO\s+["`\[]?(\w+)["`\]]?\s*(?:\(([^)]*)\))?\s*(DEFAULT\s+VALUES\b)?/im
     # A date function of SQLite. Given the word 'now' (or 'subsec' alone) as a bound
     # value, it reads the database's clock just as it does when the word is in the text.
-    TIME_FUNCTION = /\b(?:unixepoch|julianday|datetime|date|time|strftime|timediff)\s*\(/i
+    TIME_FUNCTION = Store::Sqlite::TIME_FUNCTION
     CLOCK_WORD = /\A\s*(?:now|subsec|subsecond)\s*\z/i
     CACHE = /\Acache_(?:write|write_multi|delete|delete_multi|delete_matched|increment|decrement|clear|cleanup|prune|read|read_multi|fetch_hit|exist\?)\.active_support\z/
     NOTHING = [].freeze
@@ -293,6 +320,8 @@ module Proven
       @expected = []
       @unexplorable_jobs = Hash.new(0)
       @unseen = {}
+      # The first statement that handed the word 'now' to SQL as a value (see watching).
+      @clock_word = nil
       @cache_users = []
       @failures = [Minitest::Assertion]
       @failures << RSpec::Expectations::ExpectationNotMetError if defined?(RSpec::Expectations::ExpectationNotMetError)
@@ -316,17 +345,27 @@ module Proven
       @browser = nil
       self.ambient = @home
       instance = @proof.new
+      @drawing = [@fresh_tokens ? nil : @setup_script] if @definition.tokens
       unit("setup") do
         @definition.setups.each { |block| instance.instance_exec(&block) }
         refuse_leftovers(instance)
       end
+      # (What setup was given the first time, it is given every time after.)
+      @setup_script ||= @drawn if @definition.tokens && !@fresh_tokens
       raise @noted.first if @noted.any? # an assertion failed in setup and was swallowed
 
       @waiting = @arrived
       keep(instance, "setup")
     ensure
+      @drawing = nil
       @taken_stock = false
     end
+
+    # For a proof that has its random bytes kept (see Tokens): +setup_script+ is
+    # what setup was given when the world was first begun, and is given again;
+    # with +fresh_tokens+ nothing is given again - setup and every step draw their
+    # bytes anew, as the app does.
+    attr_accessor :setup_script, :fresh_tokens
 
     # ---- the scene ---------------------------------------------------------------
 
@@ -420,6 +459,76 @@ module Proven
     end
 
     COOKIE_TIMES = %w[expires max-age].freeze
+
+    # Where the world as it is now (+snapshot+ holds its rows) is not the state of
+    # the search with the rows +theirs+ and the scene +scene+ - leaving aside the
+    # values made of random bytes, which are other ones here (see Tokens.unlike):
+    # [why, which part, where in it, their value, our value], or nil if it is
+    # that state but for those. +pairs+ keeps which value stands for which.
+    #
+    # Times count as they do in the key of a state: by their second, and by the
+    # order their fractions come in (the times of the waiting jobs by their
+    # second alone).
+    #
+    # +cells+, if given, is told every such value in the rows, the proof's
+    # variables and the browser: [[database, table, column], theirs, ours, which
+    # part, where in it] - the two whole values, as they stand there (the column
+    # is nil for what is not in the rows).
+    def apart_from_tokens(snapshot, theirs, scene, pairs, cells = nil)
+      rows = ->(shot) { shot.images.map { |image| [image.tables.to_a, image.sequences, image.header] } }
+      browser = ->(one) { one && [one.settings, one.meanings] }
+      once = []
+      again = []
+      [
+        [:rows, rows.call(theirs), rows.call(snapshot)],
+        [:variables, scene.variables.to_a, @variables.to_a],
+        [:browser, browser.call(scene.browser), browser.call(@browser)],
+        [:ambient, scene.ambient, @ambient]
+      ].each do |part, one, other|
+        passed = cells && part != :ambient ? [] : nil
+        trouble = Tokens.unlike(Timeline.strip(one, once), Timeline.strip(other, again), pairs, [], passed)
+        return [trouble[0], part, *trouble.drop(1)] if trouble
+
+        # (Where a value stands in the rows: database, 0, table, 1, row, cell.)
+        passed&.each do |where, one_value, other_value|
+          column = part == :rows && where.size == 6 && where[1].zero? && where[3] == 1 ? [where[0], where[2], where[5]] : nil
+          cells << [column, one_value, other_value, part, where]
+        end
+      end
+      shapes = ->(jobs) { jobs.map { |job| Timeline.strip(job.shape, []) } }
+      trouble = Tokens.unlike_in_any_order(shapes.call(scene.jobs), shapes.call(@waiting), pairs)
+      return [trouble[0], :jobs, *trouble.drop(1)] if trouble
+
+      order = lambda do |fractions|
+        ranks = fractions.uniq.sort.each_with_index.to_h
+        fractions.map { |fraction| ranks.fetch(fraction) }
+      end
+      order.call(once) == order.call(again) ? nil : [:order, :times, [], nil, nil]
+    end
+
+    # (in words) The place apart_from_tokens told of: +part+ of the state, and
+    # +where+ in it. +snapshot+: rows of the same tables, for their names.
+    def token_place(part, where, snapshot = nil)
+      case part
+      when :rows
+        image, kind, table, _, row, cell = where
+        return "데이터베이스" unless image && snapshot
+        return kind == 1 ? "다음 id" : "데이터베이스의 #{Database::HEADER.join(", ")}" unless kind&.zero?
+
+        name, rows = snapshot.images[image].tables.to_a[table.to_i]
+        return "#{name} 표" unless row && rows && rows[row]
+
+        column = cell.to_i.positive? && @database.stores[image].tables.find { |known| known.name == name }&.columns&.at(cell - 1)
+        "#{name}##{rows[row].first}#{"의 #{column}" if column}"
+      when :variables then (name = @variables.to_a.dig(where.to_a.first.to_i, 0)) ? "증명의 변수 #{name}" : "증명의 변수"
+      when :browser then "브라우저(쿠키·세션)"
+      when :jobs then "큐에서 기다리는 작업"
+      when :ambient then "I18n.locale·Time.zone"
+      else ""
+      end
+    rescue StandardError
+      ""
+    end
 
     # The state with every time the clock gave out cut down to its second. States
     # that differ in nothing but the order those times come in have the same shape.
@@ -532,10 +641,14 @@ module Proven
 
     # Every step that can be taken from the current state: each action with each
     # choice of arguments, and each waiting job.
-    def steps
+    #
+    # +only+: the name of an action - then only the steps of that action.
+    def steps(only: nil)
       instance = context
       declared, disturbed = look("행동의 인자 고르기", instance) do
         @definition.actions.flat_map do |action|
+          next [] if only && action.name != only
+
           combinations = action.domains.reduce([{}]) do |chosen, (name, domain)|
             chosen.flat_map { |bound| domain.values(instance, bound).map { |value| bound.merge(name => value) } }
           end
@@ -543,6 +656,7 @@ module Proven
         end
       end
       raise DefinitionError, "행동의 인자를 고르는 블록은 읽기만 해야 하는데 #{disturbed}." if disturbed
+      return declared if only
 
       places = Hash.new(0)
       declared + waiting_keys.uniq(&:last).map do |job, key|
@@ -562,13 +676,137 @@ module Proven
 
       wanted = job_form(step.job)
       job, key = waiting_keys.uniq(&:last).select { |waiting, _| job_form(waiting.shape) == wanted }[step.place]
-      job ? JobStep.new(job.shape, key, step.place) : step
+      return step unless job
+
+      here = JobStep.new(job.shape, key, step.place)
+      here.drawn = step.drawn
+      here
+    end
+
+    # +encoded+ (what a step is given) with the id of every record in it in the
+    # form the record's table keeps it in (see kept_id). Two runs of a world have
+    # in common what stands in their rows: a record that two steps are given is
+    # the same record if the two ids are kept as the values that stand for each
+    # other there - whatever the model makes of them when it hands them out.
+    def as_kept(encoded)
+      case encoded
+      when Array then encoded.map { |item| as_kept(item) }
+      when Hash
+        if encoded.key?("record") then encoded.merge("id" => kept_id(encoded))
+        elsif encoded.key?("hash") then { "hash" => encoded["hash"].map { |key, item| [as_kept(key), as_kept(item)] } }
+        else encoded
+        end
+      else encoded
+      end
+    end
+
+    # The id of a record (+encoded+: what a step is given for the record) as its
+    # table keeps it, where the model keeps its ids in another form than it hands
+    # them out in - sixteen bytes for a UUID that it writes as twenty-five
+    # letters: the model's own type for its key says what is kept for an id.
+    # The id itself otherwise.
+    def kept_id(encoded)
+      id = encoded["id"]
+      return id unless id.is_a?(String)
+
+      model = encoded["record"].safe_constantize
+      key = model&.primary_key
+      return id unless key.is_a?(String)
+
+      kept = model.type_for_attribute(key).serialize(id)
+      kept = kept.to_s if defined?(ActiveModel::Type::Binary::Data) && kept.is_a?(ActiveModel::Type::Binary::Data)
+      kept.instance_of?(String) ? kept : id
+    rescue ::StandardError
+      id
     end
 
     # What a job is but for its times.
     def job_form(shape)
       Values.exact(Timeline.timeless(["job", shape]))
     end
+
+    # The world as it is now, for whoever lists steps in it and has another run
+    # take them (see #step_as_here): its rows, its scene, the second the clock
+    # stands at.
+    def world
+      [@database.snapshot, scene, @clock.base]
+    end
+
+    # The step +step+ of another run, as this run has it - or nil, if this run is
+    # not known to have that step. +world+ is the world the other run listed the
+    # step in (see #world; nil: not known).
+    #
+    # What a list in the proof gives a step is there in every world. What a
+    # model, a scope or a block chose for it was chosen from the world as it was
+    # then - and by the process that chose: a block may go by something that
+    # process keeps. So the world this run has come to is asked whether it offers
+    # the step here (see #offered?), after the step has been given, for every
+    # value that is drawn anew in every run (a token, the id of a record whose ids
+    # are drawn at random), the value that stands here where that one stood there:
+    # in the same column of the same row, if what stands there now differs from
+    # it as one such value differs from another (see Tokens.unlike).
+    #
+    # +trusted+: the run that listed the step was a run like this one - a process
+    # of its own that took the same steps from an empty database, and listed at
+    # the end. If this run has come to that very state (by what makes two states
+    # one state: see #state_key), it is where that one was, and is not asked. (A
+    # step the search listed is never taken on trust: the search's process has
+    # been down every other branch as well, and what it keeps of them is not in
+    # any state.)
+    #
+    # A waiting job is a step wherever it waits. One that was given such a value
+    # is, here, the job that was given the value standing in its place.
+    def step_as_here(step, world, trusted: false)
+      step = counterpart(step)
+      if step.is_a?(JobStep)
+        return world ? job_as_here(step, world[0], world[1]) : step
+      end
+
+      chosen = @definition.action(step.action).domains.select { |_, domain| domain.chosen? }.keys
+      return step if chosen.empty?
+      return (trusted || offered?(step) ? step : nil) unless world
+
+      rows, scene, second = world
+      now = @database.snapshot
+      that = that_state?(now, rows, scene, second)
+      return step if that && trusted
+
+      stood = {}
+      args = step.args.to_h do |name, encoded|
+        [name, !that && chosen.include?(name) ? standing(encoded, rows, now) { |place| stood[name.to_s] ||= place } : encoded]
+      end
+      here = step
+      unless stood.empty?
+        here = Step.new(step.action, args.freeze)
+        here.stood = stood.freeze
+        here.drawn = step.drawn
+      end
+      offered?(here) ? here : nil
+    end
+
+    # Does the world, as this run has it now, offer the step +step+: is it among
+    # what the proof's models, scopes and blocks choose for that action here?
+    #
+    # Asked in a process of its own, which is thrown away afterwards (see
+    # Child.aside): choosing runs the proof's blocks and with them code of the
+    # app, and this run is to be made of its steps and of nothing else. No answer
+    # (the choosing was refused, or did not end) is a no.
+    def offered?(step)
+      key = step.key
+      listed = Child.aside(database: @database, patience: @patience || PATIENCE) do
+        steps(only: step.action).any? { |candidate| candidate.key == key }
+      end
+      listed == true
+    end
+
+    # How long a look aside may take (see #offered?), in seconds, unless told
+    # otherwise: Explorer gives it the time the whole run may take.
+    PATIENCE = 60.0
+    attr_writer :patience
+
+    # What a step of another run that this run does not have is said to have
+    # ended with (see #replay).
+    NOT_OFFERED = "이 실행이 온 세계에서는 이 걸음이 나오지 않습니다. 이 걸음의 인자는 모델·스코프·블록이 고르는 값인데, 여기서는 그 값을 고르지 않습니다"
 
     # Takes one step. With +fresh_job_id+, a job is run under a newly drawn id, so
     # that a job whose effect depends on its id shows up as unrepeatable.
@@ -585,12 +823,22 @@ module Proven
       weigh &&= @across.any?
       sights ||= self.sights if weigh
       @performing = step
+      if @definition.tokens
+        @drawn = nil
+        @drawing = [@fresh_tokens ? nil : step.drawn]
+      end
       outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
       @performing = nil
+      if @definition.tokens
+        outcome.drawn = @drawn || NOTHING
+        # (The first time a step is taken is when the search takes it.)
+        step.drawn ||= outcome.drawn unless @fresh_tokens || step.frozen?
+      end
       outcome.held = compare(sights) if weigh && outcome.completed?
       outcome
     ensure
       @performing = nil
+      @drawing = nil
       @taken_stock = false
     end
 
@@ -649,7 +897,12 @@ module Proven
     #
     # The step properties look at the world before the last step, unless +look+
     # is false (see #looked).
-    def replay(instant, path, look: true)
+    #
+    # +worlds+: the worlds the steps were listed in by the run that found them,
+    # by their position (see #world), or nil where that is not known. A step
+    # this run does not have (see #step_as_here) is not taken, and nothing after
+    # it means anything.
+    def replay(instant, path, look: true, worlds: nil)
       start(instant)
       rows = @database.snapshot
       around = scene
@@ -667,8 +920,9 @@ module Proven
           end
         end
         before = @clock.base
-        step = counterpart(step)
-        outcome = perform(step, weigh: false)
+        here = step_as_here(step, worlds && worlds[position])
+        outcome = here ? perform(here, weigh: false) : Outcome.new(:missing, nil, NOT_OFFERED, nil, 0)
+        step = here || step
         now_rows = @database.snapshot
         now_around = scene
         changes = @database.changes(rows, now_rows) + scene_changes(around, now_around, step)
@@ -716,6 +970,11 @@ module Proven
       end
       clock_defaults = @database.clock_defaults
       chance_defaults = @database.chance_defaults
+      # (The tables a full-text index keeps beside itself, by name: see below.)
+      shadows = @database.index_shadows
+      beside = (/(?<![\w$])(?:#{shadows.map { |name| Regexp.escape(name) }.join("|")})(?![\w$])/i unless shadows.empty?)
+      # (Triggers and views that call a date function: see below.)
+      timed_schema = @database.time_functions?
       # An app runs the same few statements over and over; each text is judged once.
       judged = {}
       home = Thread.current
@@ -727,15 +986,32 @@ module Proven
         judged.clear if judged.size > 10_000
         kind, timed = judged.fetch(sql) do
           judged[sql] = [
-            if sql.match?(Store::Sqlite::CLOCK) || leaves_to_the_database?(sql, clock_defaults) then :database_clock
-            elsif sql.match?(CHANCE) || leaves_to_the_database?(sql, chance_defaults) then :database_chance
+            if sql.match?(Store::Sqlite::CLOCK) || Store::Sqlite.left_to_the_database(sql, clock_defaults) then :database_clock
+            elsif sql.match?(CHANCE) || Store::Sqlite.left_to_the_database(sql, chance_defaults) then :database_chance
             elsif sql.match?(ELSEWHERE) then :connection_storage
+            # What a full-text index gives out is state; how it is laid out in the
+            # tables beside it is not (see Store::Sqlite). SQL that goes to those
+            # tables itself sees, or changes, what no state holds.
+            elsif beside && sql.match?(beside) then :index_layout
             end,
             sql.match?(TIME_FUNCTION)
           ]
         end
-        kind = :database_clock if kind.nil? && timed && clock_word_bound?(payload)
-        @unseen[kind] ||= [sql] if kind
+        # The word 'now' handed to SQL as a value. In a statement that calls a date
+        # function, the function is what it is handed to (as far as can be told
+        # here), and the database's clock is read. Once handed over anywhere, it
+        # may be kept in a row and come to a date function later - one that
+        # another statement calls, or a trigger, or a view - and that nothing here
+        # can follow: from then on, date functions are not known to leave the
+        # database's clock alone.
+        word = !payload[:cached] && clock_word_bound?(payload)
+        @clock_word ||= sql if word
+        if kind.nil? && @clock_word
+          if timed && word then kind = :database_clock
+          elsif timed || timed_schema then kind = :clock_word
+          end
+        end
+        @unseen[kind] ||= (kind == :clock_word ? [sql, @clock_word, timed] : [sql]) if kind
       end
       subscribers << ActiveSupport::Notifications.monotonic_subscribe(CACHE) do |name, _start, _finish, _id, payload|
         store = payload[:store].to_s
@@ -748,7 +1024,9 @@ module Proven
         # A memory store dies with its process. Any other store keeps what one
         # process wrote for the next one to read.
         kind = store.end_with?("::MemoryStore") ? :cache : :lasting_cache
-        @unseen[kind] ||= [store, payload[:key].to_s]
+        # (What Rails.cache is here is told too: a store of the app's own is not
+        # switched off by the test environment's cache_store.)
+        @unseen[kind] ||= [store, payload[:key].to_s, (::Rails.cache.class.name if defined?(::Rails) && ::Rails.respond_to?(:cache) && ::Rails.cache)]
         @cache_users << @performing.key if @performing && @cache_users.size < 64 && !@cache_users.include?(@performing.key)
       end
       remember_default_queue
@@ -1335,6 +1613,9 @@ module Proven
       # Only while the block itself runs can the watchdog (see Explorer) interrupt.
       def unit(doing, read_only: false, &block)
         Chance.forget
+        # (A block that only looks is given nothing and keeps nothing: see Tokens.)
+        script = @drawing unless read_only
+        @drawing = nil if script
         @arrived = nil
         @noted = []
         @busy_with = doing
@@ -1349,6 +1630,7 @@ module Proven
         finished = false
         @busy_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @clock.worldly = true
+        Tokens.begin(script.first) if script
         begin
           value =
             if Rails.application.config.active_support.executor_around_test_case
@@ -1359,6 +1641,7 @@ module Proven
           finished = true
           value
         ensure
+          @drawn = Tokens.finish if script
           @clock.worldly = false
           @busy_since = nil
           # Before anything else is touched: a thread still at work may be using it,
@@ -1750,22 +2033,6 @@ module Proven
         false
       end
 
-      # An INSERT that leaves out a column the database then fills by itself: with
-      # its own clock, with a random value (+defaults+: those columns, by table).
-      # Only the list of columns the statement gives values for counts: the column's
-      # name also appears after RETURNING, where Rails asks for what the database put in.
-      def leaves_to_the_database?(sql, defaults)
-        return false if defaults.empty?
-
-        match = sql.match(INSERT) or return false
-        columns = defaults[match[1]] or return false
-        return true if match[3]       # DEFAULT VALUES: every column is left to the database
-        return false unless match[2]  # no list: every column is given a value
-
-        given = match[2].scan(/\w+/).map(&:downcase)
-        columns.any? { |column| !given.include?(column.downcase) }
-      end
-
       # ---- the queue -----------------------------------------------------------
 
       def waiting_key(jobs)
@@ -1813,6 +2080,148 @@ module Proven
       def browser_profile
         @browser_profile = [@browser, Timeline.of(@browser&.key)] unless @browser_profile && @browser_profile.first.equal?(@browser)
         @browser_profile.last
+      end
+
+      # Is the world as it is now (+now+ holds its rows) the state with the rows
+      # +rows+ and the scene +scene+, as it stood at the second +second+ - going
+      # by what makes two states one state (see #state_key): the times by their
+      # second and by the order they come in, and everything else as it is?
+      def that_state?(now, rows, scene, second)
+        pairs = [{}, {}]
+        (second.nil? || second == @clock.base) && apart_from_tokens(now, rows, scene, pairs).nil? && pairs.first.empty?
+      end
+
+      # The job step +step+ of a run that listed it in the world +rows+, +scene+,
+      # as this run has it (see #step_as_here), or +step+ itself if this run has
+      # no such job: the waiting job that was given, for every text the other
+      # one was given that stood in the rows, the text standing there now. If
+      # there is none (a job is not always given such a value whole: the id of a
+      # record is given inside a longer text), it is a waiting job that is the
+      # same but for values made of random bytes - the one at the same place in
+      # the queue if that is one, since two runs of the same steps put their jobs
+      # on the queue in the same order.
+      def job_as_here(step, rows, scene)
+        waiting = waiting_keys
+        return step if waiting.any? { |_, key| key == step.key }
+
+        now = @database.snapshot
+        moved = lambda do |value|
+          case value
+          when String then standing(value, rows, now) { nil }
+          when Array then value.map(&moved)
+          when Hash then value.transform_values(&moved)
+          else value
+          end
+        end
+        wanted = job_form(moved.call(step.job))
+        job, key = waiting.find { |candidate, _| job_form(candidate.shape) == wanted }
+        unless job
+          bare = ->(shape) { Timeline.timeless(["job", shape]) }
+          theirs = bare.call(step.job)
+          alike = waiting.each_with_index.select { |(candidate, _), _| Tokens.anew?(theirs, bare.call(candidate.shape)) }
+          place = scene.jobs.index { |known| Values.exact(known.shape) == Values.exact(step.job) }
+          (job, key), = alike.find { |_, index| index == place } || alike.first
+        end
+        return step unless job
+
+        here = JobStep.new(job.shape, key, step.place)
+        here.drawn = step.drawn
+        here.stood = drawn_places(job.shape["arguments"], rows)
+        here
+      end
+
+      # Where the texts in +given+ (what a waiting job of this run was given) stand
+      # in this run's rows - those of them that are other texts than the ones
+      # standing in the same places of the rows +rows+ of another run: the values
+      # that are drawn anew in every run. { text => place }, or nil if there is none.
+      def drawn_places(given, rows)
+        now = @database.snapshot
+        places = places_in(now)
+        found = {}
+        walk = lambda do |value|
+          case value
+          when String
+            image, table, rowid, cell = places[value]
+            next unless image
+
+            there = rows.images[image].tables[table]&.find { |row| row.first == rowid }&.at(cell)
+            next if there == value || !there.instance_of?(String)
+
+            column = @database.stores[image].tables.find { |known| known.name == table }&.columns&.at(cell - 1)
+            found[value] ||= { "table" => table, "rowid" => rowid, "column" => column.to_s }
+          when Array then value.each(&walk)
+          when Hash then value.each_value(&walk)
+          end
+        end
+        walk.call(given)
+        found.empty? ? nil : found.freeze
+      end
+
+      # +encoded+ (what a step was given) with every text in it that stood
+      # somewhere in the rows +rows+ replaced by the text that stands in the same
+      # place of the rows +now+ - where that is another text which differs from it
+      # as one value made of random bytes differs from another (as long, and
+      # different enough: see Tokens.unlike). The block is told each such place.
+      def standing(encoded, rows, now, &told)
+        case encoded
+        when String
+          place = places_in(rows)[encoded] or return encoded
+          image, table, rowid, cell = place
+          here = now.images[image].tables[table]&.find { |row| row.first == rowid }&.at(cell)
+          return encoded unless here.instance_of?(String) && here != encoded && Tokens.anew?(encoded, here)
+
+          column = @database.stores[image].tables.find { |known| known.name == table }&.columns&.at(cell - 1)
+          told.call({ "table" => table, "rowid" => rowid, "column" => column.to_s })
+          here.frozen? ? here : here.dup.freeze
+        when Array then encoded.map { |item| standing(item, rows, now, &told) }
+        when Hash
+          if encoded.key?("record") then encoded["id"].is_a?(String) ? encoded.merge("id" => standing_id(encoded, rows, now, &told)) : encoded
+          elsif encoded.key?("hash")
+            { "hash" => encoded["hash"].map { |key, item| [standing(key, rows, now, &told), standing(item, rows, now, &told)] } }
+          else encoded
+          end
+        else encoded
+        end
+      end
+
+      # The same for the id of a record (+encoded+: what a step was given for the
+      # record). A model may keep its ids in another form than it hands them out
+      # in - sixteen bytes for a UUID that it writes as twenty-five letters - and
+      # then it is the kept form that stands in the rows: the model's own type
+      # for its key says what is kept for an id, and what id is handed out for
+      # what is kept. (The record's class is loaded for that here, a moment
+      # before the step that was given the record would load it.)
+      def standing_id(encoded, rows, now, &told)
+        id = encoded["id"]
+        here = standing(id, rows, now, &told)
+        return here unless here == id && !places_in(rows).key?(id)
+
+        kept = kept_id(encoded)
+        return id unless !kept.equal?(id) && places_in(rows).key?(kept)
+
+        kept_here = standing(kept, rows, now, &told)
+        model = encoded["record"].safe_constantize
+        handed = kept_here.equal?(kept) ? id : model.type_for_attribute(model.primary_key).deserialize(kept_here)
+        handed.instance_of?(String) ? handed.dup.freeze : id
+      rescue ::StandardError
+        id
+      end
+
+      # Where each text of the rows +rows+ stands (the first place, for one that
+      # stands in several): { text => [database, table, rowid, cell] }.
+      def places_in(rows)
+        return @places.last if @places&.first.equal?(rows)
+
+        places = {}
+        rows.images.each_with_index do |image, index|
+          image.tables.each do |table, lines|
+            lines.each do |line|
+              line.each_with_index { |cell, position| places[cell] ||= [index, table, line.first, position] if position.positive? && cell.instance_of?(String) }
+            end
+          end
+        end
+        @places = [rows, places]
+        places
       end
 
       def test_queue?(adapter)

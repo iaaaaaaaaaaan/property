@@ -26,7 +26,9 @@ module Proven
     # +manner+: nil, or the other way in which the run was lived through (see MANNERS).
     # (+drew+: for one from a real execution - the first number the app drew at
     # random in that execution, [what, where]; nil if it drew none.)
-    Finding = Struct.new(:path, :message, :location, :pause, :manner, :drew)
+    # (+worlds+: for one from a real execution - the worlds its steps were listed
+    # in, by their position: see worlds_of.)
+    Finding = Struct.new(:path, :message, :location, :pause, :manner, :drew, :worlds)
 
     DEFAULT_BUDGET = { states: 20_000, seconds: 300.0 }.freeze
     MINIMUM_RECHECKS = 64
@@ -78,7 +80,11 @@ module Proven
     # +file_clock+: it read the time of a file. +nap+: it rested for a part of a
     # second. +load_clock+: a class read the clock while it was being loaded, at
     # another time than the world's beginning.)
-    DISTORTED = %i[time_ties database_clock lasting_cache rhythm boot real_clock file_clock nap load_clock deadline].freeze
+    # (+index_layout+: the app went to the tables a full-text index keeps beside
+    # itself, which are not put back from step to step.)
+    # (+clock_word+: the word 'now' was handed to SQL as a value, where a date
+    # function of the database may come to be given it.)
+    DISTORTED = %i[time_ties database_clock lasting_cache rhythm boot real_clock file_clock nap load_clock deadline index_layout clock_word].freeze
     # How far into its second (in microseconds) the clock is started for the walks
     # that are to show what the app makes of where in a second it is (see
     # audit_late_starts): past the half, where rounding goes up.
@@ -131,8 +137,9 @@ module Proven
       @budget = DEFAULT_BUDGET.merge(@definition.budget).merge(budget.compact)
       @progress = progress
       @clock = Clock.new
-      @clock.origin = @instant.to_i
+      @clock.origin = @clock.dawn = @instant.to_i
       @runtime = Runtime.new(proof, database: database, clock: @clock)
+      @runtime.patience = @budget[:seconds]
 
       @nodes = []
       @outside = []
@@ -154,6 +161,10 @@ module Proven
       @fresh_runs = 0
       @redrawn = 0
       @variants = nil
+      # (for a proof that says opaque_tokens) What going through the world with
+      # random bytes drawn anew came to: { passes:, states:, runs:, values:,
+      # redrawn:, unturned:, owed: } (see audit_tokens, in_reverse).
+      @anew = nil
       @audited = false
       @initial_rows = nil
       @troubled = false
@@ -193,6 +204,9 @@ module Proven
       @boot.each { |note| problem(:boot, note) }
       problem(:load_clock, loaded_by_another_clock) if @definition.clock && @load_clock.any?
       absorb(in_child("탐색") { explore_world })
+      # (What setup was given at random in the search, it is given in every
+      # process that begins the world again - see Tokens.)
+      @runtime.setup_script = @setup_drawn
       if @closed && @problems.empty? && !@troubled
         absorb(in_child("재확인") { audit_world })
         audit_loads if @audited
@@ -245,10 +259,11 @@ module Proven
           loaded: @loading.dup.freeze, setup_loads: @setup_loads, load_marks: @load_marks,
           nodes: @nodes, outside: @beyond.values, beyond: @beyond, transitions: @transitions, steps: @steps, problems: @problems,
           candidates: @candidates, witnesses: @witnesses, check_errors: @check_errors, cut: @cut,
-          job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, action_stats: {}.merge(@action_stats),
+          job_classes: @job_classes, scheduled_jobs: @scheduled_jobs, stamped_ids: @clock.ids, action_stats: {}.merge(@action_stats),
           closed: @closed, stopped: @stopped, complete_depth: @complete_depth, initial_rows: @initial_rows,
           root: @root, troubled: @runtime.troubled?, cache_users: @runtime.cache_users,
-          shape_count: @shapes&.size, limited: @limited, clock_peak: @clock.peak, least_written: @runtime.least_written
+          shape_count: @shapes&.size, limited: @limited, clock_peak: @clock.peak, least_written: @runtime.least_written,
+          setup_drawn: @runtime.setup_script
         }
       end
 
@@ -335,9 +350,17 @@ module Proven
         around = @runtime.scene
         second = build_initial_state
         unless first == second
+          # (Where setup asked the database for the time, that is what differs,
+          # and the problem that is noted for it says what can be done.)
+          advice =
+            if @runtime.unseen.key?(:database_clock)
+              "setup에서 앱이 데이터베이스에게 지금 시각을 물었고, 그 시각은 실행할 때마다 다릅니다(아래에 적힌 문제)."
+            else
+              "무작위 값(SecureRandom, has_secure_token, has_secure_password의 salt)이나 실제 시각에 기대는 값은 setup에서 정해진 값으로 적어 주세요."
+            end
           problem(:setup,
             "setup이 실행할 때마다 다른 상태를 만듭니다.#{unlike_states(earlier, @database.snapshot, around, @runtime.scene)} " \
-            "무작위 값(SecureRandom, has_secure_token, has_secure_password의 salt)이나 실제 시각에 기대는 값은 setup에서 정해진 값으로 적어 주세요.")
+            "#{advice}#{only_tokens(earlier, around)}")
           return nil
         end
 
@@ -691,7 +714,7 @@ module Proven
         guarded { audit }
         note_unseen
         { rechecked: @rechecked, rechecked_checks: @rechecked_checks, audited: @audited, problems: @problems,
-          troubled: @runtime.troubled?, redrawn: @redrawn }
+          troubled: @runtime.troubled?, redrawn: @redrawn, anew: @anew }
       end
 
       def audit
@@ -704,7 +727,7 @@ module Proven
         @clock.ties = :sleeper
         go(@nodes.first)
         @audited = redraw_tokens(deadline) && audit_steps(deadline) && audit_listings(deadline) && audit_answers(deadline) &&
-          audit_setup
+          audit_setup && audit_tokens(deadline)
       end
 
       # From here on the clock of this process moves on +stride+ microseconds at
@@ -811,9 +834,32 @@ module Proven
           problem(:unrepeatable,
             "같은 상태에서 같은 걸음을 다시 실행했더니 결과가 달랐습니다: #{transition.step}.#{differently} " \
             "실행할 때마다 달라지는 코드(무작위 값, 실제 시각)나 DB 밖에 남는 상태(메모이제이션, 클래스 변수, 캐시)가 있으면 " \
-            "모든 경우를 다 봤다고 말할 수 없습니다.#{written_by_hand(differently)}",
+            "모든 경우를 다 봤다고 말할 수 없습니다.#{written_by_hand(differently)}#{only_tokens_after(transition, left)}",
             path_to(node) + [transition.step])
         end
+      end
+
+      # A word for the developer whose world differs from one run to the next in
+      # nothing but values made of random bytes: there is a way to have it proved.
+      # +rows+ and +scene+: the world as it was the other time; the world as it
+      # stands is this time's. (Nothing is said where the proof says opaque_tokens
+      # already, or where anything else differs.)
+      def only_tokens(rows, scene)
+        return "" if @definition.tokens || rows.nil? || scene.nil?
+
+        pairs = [{}, {}]
+        return "" if @runtime.apart_from_tokens(@database.snapshot, rows, scene, pairs) || pairs.first.empty?
+
+        " 달라진 것은 무작위로 만든 긴 값(토큰, 비밀번호의 솔트 같은 것) #{Tokens.count(pairs)}개뿐입니다. 앱이 그런 값의 내용을 보고 다르게 동작하지 " \
+          "않는다면, 증명에 opaque_tokens 한 줄을 적어 그렇게 가정하고 증명할 수 있습니다(README의 '무작위로 만든 값')."
+      rescue StandardError
+        ""
+      end
+
+      # (+left+: the world the step led to the first time, where the caller has it.)
+      def only_tokens_after(transition, left)
+        left ||= (@arrivals ||= @nodes.to_h { |known| [known.key, known] })[transition.key] || @beyond[transition.key]
+        left ? only_tokens(left.snapshot, left.scene) : ""
       end
 
       # A word on the one case in which a world that keeps nothing hidden ends up
@@ -961,6 +1007,431 @@ module Proven
       # world, and of a larger one FRESH_STARTS and one in FRESH_SHARE of the rest.
       def sample_size
         [@nodes.size, FRESH_STARTS].min + ([@nodes.size - FRESH_STARTS, 0].max / FRESH_SHARE)
+      end
+
+      # ---- random bytes drawn anew -----------------------------------------------
+
+      # For a proof that says opaque_tokens. The search gave every step the same
+      # random bytes each time it took it, and so did everything above: that rests
+      # on the app making nothing of which bytes they are. Here the whole world is
+      # gone through again with bytes drawn anew (see world_anew) - a small world
+      # three times, a larger one twice, a very large one once (see ANEW_PASSES).
+      #
+      # What passes for a value made of random bytes must be another value every
+      # time: one that came out as in the search one time and otherwise the next,
+      # or the same both times, is one of a few values the app chooses between by
+      # what the bytes say.
+      #
+      # This tries a few other sets of bytes. An app that does something else for
+      # one value in a thousand is not found out by it, and one that goes one of
+      # two ways by a single value gets through one time in two for each pass:
+      # what is proved in such a world is proved on the proof's word that there
+      # is no such thing, and is reported as that.
+      def audit_tokens(deadline)
+        return true unless @definition.tokens
+
+        @runtime.fresh_tokens = true
+        wanted = ANEW_PASSES.find { |size, _| @transitions.size <= size }&.last || ANEW_BEYOND
+        counts = nil
+        redrawn = 0
+        became = []
+        took = 0
+        @sighted = {}
+        @owed = {}
+        wanted.times do |pass|
+          # (Beyond the first two, the world is gone through only while that
+          # leaves the rest of what is still to be done its half of the time.)
+          break if pass >= ANEW_AT_LEAST && elapsed + took > deadline / 2
+
+          began = elapsed
+          pairs = [{}, {}]
+          @images = {}
+          counted = world_anew(deadline, pairs, pass.zero?) or return false
+          took = elapsed - began
+          counts ||= counted.merge(values: Tokens.count(pairs))
+          redrawn += counted[:redrawn]
+          became << @images
+        end
+        return false unless new_each_time?(became)
+
+        @anew = counts.merge(passes: became.size, redrawn: redrawn, owed: @owed.size)
+        true
+      ensure
+        @runtime.fresh_tokens = false
+        @images = @sighted = @cells = @owed = @placed = nil
+      end
+
+      # How often the world is gone through with bytes drawn anew, by the number of
+      # executions the search made: [up to this many, so often]; beyond those,
+      # ANEW_BEYOND times - and ANEW_AT_LEAST times whatever the time (the first
+      # turns the order of the values round, and it takes a second to tell a
+      # value that is new each time from one of a few). A pass takes about as
+      # long as the search took. Code that goes one of two ways by a single value
+      # drawn in the whole world gets through one pass in two.
+      ANEW_PASSES = [[1_000, 7], [5_000, 5]].freeze
+      ANEW_BEYOND = 3
+      ANEW_AT_LEAST = 2
+
+      # Did every value that passed for one made of random bytes come out as
+      # another value in every pass? +became+: for each pass, what the search's
+      # values were then - { the search's value => [it, this pass's] } (see
+      # keep_values). If not, a problem is noted.
+      def new_each_time?(became)
+        became.flat_map(&:keys).uniq.each do |value|
+          seen = became.filter_map { |images| images[value] }
+          again = seen.map { |_, ours| ours.b }.tally.find { |_, times| times > 1 }
+          next if seen.size == became.size && again.nil?
+
+          part, where, state = @sighted.fetch(value)
+          brief = ->(text) { text.to_s.size > 44 ? "#{text.to_s[0, 41]}...".inspect : text.to_s.inspect }
+          how =
+            if seen.size < became.size
+              "#{became.size}번 가운데 #{seen.size}번만 다른 값이 됐고 #{became.size - seen.size}번은 탐색 때와 같은 값이었습니다"
+            else
+              "#{became.size}번 가운데 #{again.last}번이 똑같은 값이었습니다(#{brief.call(seen.find { |_, ours| ours.b == again.first }.last)})"
+            end
+          problem(:tokens,
+            "무작위로 만든 값(토큰, 솔트)을 새로 뽑아서 온 세계를 #{became.size}번 더 실행했더니, 탐색 때 #{@runtime.token_place(part, where, state.snapshot)}에 " \
+            "있던 값 #{brief.call(seen.first.first)}이(가) #{how}. 무작위 바이트로 만든 값이라면 뽑을 때마다 다른 값이 됩니다: 이 값은 몇 가지 " \
+            "가운데 하나로 정해지는 값이고, 그 가운데 어느 것이 되는지가 뽑힌 바이트에 달려 있습니다. opaque_tokens의 가정(무작위로 만든 값의 " \
+            "내용에 따라 달라지는 것이 없다)이 이 앱에서는 성립하지 않아서, 걸음마다 뽑힌 값 하나씩만 본 탐색으로는 모든 경우를 봤다고 말할 수 없습니다.",
+            state.is_a?(Node) ? path_to(state) : [])
+          return false
+        end
+        true
+      end
+
+      # Keeps what the values of the state +state+ of the search were this time
+      # (the cells in_reverse left standing), for new_each_time?.
+      def keep_values(state)
+        (@cells || []).each do |_, theirs, ours, part, where|
+          @images[theirs.b] ||= [theirs, ours]
+          @sighted[theirs.b] ||= [part, where, state]
+        end
+        @cells = nil
+      end
+
+      # The whole world once more with bytes drawn anew - setup, and then state by
+      # state in the order the search found them, each one reached by the step
+      # that first led to it, taken from the new state of the one before.
+      #
+      #   * Each such state must be the search's state but for the values made of
+      #     those bytes, and each of those must stand for one value of the search
+      #     wherever it turns up, all through the world (see Tokens.unlike).
+      #   * A step that led to a state the search had seen before must lead to the
+      #     very state that was made anew for that one. (A value the two have in
+      #     common was drawn on the way to both, so here it is one value too.)
+      #   * Every step must end as it did, every check answer as it did, and the
+      #     steps that can be taken must be the ones they were.
+      #
+      # A step that comes out otherwise is taken once more as the search took it,
+      # with the bytes it was given then: if it comes out otherwise that way too,
+      # the bytes have nothing to do with it.
+      #
+      # +pairs+ is filled with which value stood for which (see Tokens.unlike).
+      # The first time (+first+), the values are drawn so that their order is the
+      # opposite of the search's; after that, so that those are which the first
+      # time left as they were (see in_reverse). Returns false if something
+      # differed (a problem is noted) or time ran out, and otherwise what was
+      # done: { states:, runs:, redrawn:, unturned: }.
+      def world_anew(deadline, pairs, first)
+        bounds = properties(:bound)
+        runs = 0
+        @turns = @unturned = 0
+        @placed = {}
+        @first = first
+        root = @nodes.first
+        made = {}
+        made[root.id] = in_reverse(pairs) do |tried, cells|
+          @runtime.start(@instant)
+          arrived_anew(root.snapshot, root.scene, root.key, tried, cells) do |text|
+            return token_problem("setup이 만든 시작 상태가 #{text}", [])
+          end
+        end
+        keep_values(root)
+
+        outgoing = @transitions.group_by(&:from)
+        @arrivals ||= @nodes.to_h { |known| [known.key, known] }
+        # What a step is, with the fractions of its times left out: those are the
+        # clock's and not what is looked at here. (Which second they lie in stays.)
+        # A record it is given is written with its id as the rows keep it: that is
+        # the value which stands for another one here, whatever the model makes of
+        # it when it hands it out (see Runtime#as_kept).
+        form = lambda do |step|
+          Timeline.strip(step.is_a?(Runtime::JobStep) ? ["job", step.job] : [step.action.to_s, @runtime.as_kept(step.args.to_a)], [])
+        end
+        @nodes.each do |node|
+          return false if audit_out_of_time?(deadline)
+
+          here, = made.fetch(node.id)
+          path = path_to(node)
+          go(here)
+          if (changed = changed_answer(node, bounds))
+            return token_problem("확인 블록 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다. #{OPAQUE_BROKEN}", path)
+          end
+
+          go(here)
+          listed = @runtime.steps
+          known = @steps[node.id]
+          # (In any order: the records of a model are listed by their ids, and ids
+          # that are drawn anew come in another order.)
+          if (trouble = Tokens.unlike_in_any_order(known.map(&form), listed.map(&form), pairs))
+            gone = known.find { |step| form.call(step) == trouble[2] }
+            told =
+              if known.size != listed.size then "탐색 때는 #{known.size}개, 이번에는 #{listed.size}개입니다."
+              elsif gone then "탐색 때 나온 걸음 #{gone}에 해당하는 걸음이 이번에는 없습니다."
+              else token_trouble([trouble[0], nil, *trouble.drop(1)])
+              end
+            return token_problem("거기서 할 수 있는 걸음의 목록이 탐색 때와 달랐습니다: #{told} #{CHOSEN_BY_CONTENT}", path)
+          end
+
+          (outgoing[node.id] || []).each do |transition|
+            # (A step that is given a value made of random bytes is, here, the one
+            # that is given the value that stands for it.)
+            wanted = form.call(transition.step)
+            mine = listed.find { |step| Tokens.unlike(wanted, form.call(step), [pairs[0].dup, pairs[1].dup]).nil? }
+            taken = path + [transition.step]
+            target = nil
+            arrived = in_reverse(pairs) do |tried, cells|
+              go(here)
+              outcome = @runtime.perform(mine, fresh_job_id: true, weigh: !transition.outcome.held.nil?)
+              if (text = ended_otherwise(transition, outcome, tried))
+                return false if not_the_bytes?(node, transition)
+
+                return token_problem("걸음 #{transition.step}의 결과가 탐색 때와 달랐습니다.#{text}", taken)
+              end
+              next nil unless outcome.completed?
+
+              target = @arrivals[transition.key] || @beyond[transition.key] or next nil
+              if target.is_a?(Node) && made.key?(target.id)
+                before, key = made[target.id]
+                next nil if state_key(@database.snapshot) == key
+
+                text = unlike_states(before.snapshot, @database.snapshot, before.scene, @runtime.scene)
+                return false if not_the_bytes?(node, transition)
+
+                return token_problem("걸음 #{transition.step}은(는) 탐색 때 이미 본 상태로 이어졌는데, 이번에는 그 상태(를 새 값으로 다시 만든 것)가 " \
+                                     "아니었습니다.#{text} #{OPAQUE_BROKEN}", taken)
+              end
+
+              arrived_anew(target.snapshot, target.scene, transition.key, tried, cells) do |text|
+                return false if not_the_bytes?(node, transition)
+
+                return token_problem("걸음 #{transition.step}이(가) 이른 상태가 #{text}", taken)
+              end
+            end
+            runs += 1
+            next unless arrived
+
+            keep_values(target)
+            if target.is_a?(Node) then made[target.id] = arrived
+            elsif (changed = changed_answer(target, bounds))
+              return token_problem("걸음 #{transition.step} 뒤에 범위 #{changed.description.inspect}의 답이 탐색 때와 달랐습니다. #{OPAQUE_BROKEN}", taken)
+            end
+          end
+        end
+        { states: made.size, runs: runs, redrawn: @turns, unturned: @unturned }
+      end
+
+      # How often setup, or a step, is taken with bytes drawn anew before its
+      # values are left standing in whatever order they came (see in_reverse).
+      TURNS = 120
+
+      # Random values differ from one run to the next in more than what they are:
+      # which of two is the greater differs too, and with it everything that goes
+      # by their order - the first of the records whose ids are drawn at random,
+      # the order find_each takes them in, a list sorted by token. Bytes that are
+      # simply drawn anew put two values in the search's order every other time,
+      # and code that goes by the order would then pass every other time.
+      #
+      # So what is run here - setup, or a step: the block, which is given the
+      # pairs to go by (+tried+) and a list to put the values in that it finds in
+      # the rows (+cells+, see Runtime#apart_from_tokens) - is run again, with
+      # other bytes, until the values that stand together in one column of the
+      # state it leads to stand in the opposite order to the search's, each pair
+      # of them. A new value falls into the right place among those that are there
+      # about one time in as many as there are, plus one. After TURNS times it is
+      # left as it came out (a step that makes many such values at once does
+      # that). Values that stood in the world before this was run stay what they
+      # are however often it is run: if two of those have come to stand together
+      # in the search's order (one was moved in beside the other), it is run once.
+      #
+      # Two values that were left in the search's order are owed (@owed): the
+      # world is gone through again after this, with other values in every place,
+      # and there the same is done for those two alone - what comes out there is
+      # otherwise left as it comes. In the end the report says how many are still
+      # owed: two values that have never been seen in the other order.
+      #
+      # It is run again as well - up to EDGES times in a row - where a value
+      # differs in too little to be unlike every other and would differ in enough
+      # if the two did not happen to begin or end alike (see Tokens.values):
+      # other bytes tell which it is. A token that is just long enough comes out
+      # a letter short one time in a few; a short code in the middle of a word
+      # every time.
+      #
+      # Returns what the block returned the last time, and leaves the values it
+      # found then in @cells.
+      def in_reverse(pairs)
+        turn = edges = 0
+        loop do
+          tried = [pairs[0].dup, pairs[1].dup]
+          cells = []
+          @edges_left = edges < EDGES
+          result = catch(:other_bytes) { yield(tried, cells) }
+          if result.equal?(:other_bytes)
+            edges += 1
+            next
+          end
+          edges = 0
+          wrong = unturned(cells)
+          before = cells.select { |column, theirs, _| @placed.key?([column, theirs.b]) }
+          if wrong.any? && unturned(before).empty? && turn < TURNS - 1
+            turn += 1
+            next
+          end
+
+          pairs[0].replace(tried[0])
+          pairs[1].replace(tried[1])
+          cells.each { |column, theirs, _| @placed[[column, theirs.b]] = true if column }
+          @cells = cells
+          @turns += turn
+          if @first
+            wrong.each { |pair| @owed[pair] = true }
+            @unturned += 1 if wrong.any?
+          else
+            neighbours(cells).each { |pair, turned| @owed.delete(pair) if turned }
+          end
+          return result
+        end
+      ensure
+        @edges_left = false
+      end
+
+      # How often in a row setup, or a step, is taken with other bytes because a
+      # value came out too short at its edges (see in_reverse). Two digits are the
+      # same one time in ten: twelve times in a row is once in a million million.
+      EDGES = 12
+
+      # (inside in_reverse) Has +trouble+ - what Tokens.unlike found - to do with
+      # nothing but the edges of two values? Then this is run again with other
+      # bytes, while it may.
+      def other_bytes?(trouble)
+        throw :other_bytes, :other_bytes if trouble && trouble.first == :edge && @edges_left
+      end
+
+      # Those of +cells+ that should stand the other way round and do not: the
+      # first time through the world, every two that are neighbours (see there);
+      # after that, the ones that are owed. [[column, one, the other], ...].
+      def unturned(cells)
+        wrong = neighbours(cells).reject(&:last).map(&:first)
+        @first ? wrong : wrong.select { |pair| @owed.key?(pair) }
+      end
+
+      # The values of +cells+ ([[database, table, column], the search's value,
+      # this time's, ...]) that stand in one column of the rows, next to each
+      # other by the search's values: [[[column, one, the other], do the two stand
+      # the other way round this time?], ...].
+      def neighbours(cells)
+        cells.select(&:first).group_by(&:first).flat_map do |place, column|
+          values = column.map { |_, theirs, ours| [theirs.b, ours.b] }.uniq.sort
+          values.each_cons(2).map { |(first, one), (second, other)| [[place, first, second], (one <=> other) == 1] }
+        end
+      end
+
+      ANEW = "무작위로 만든 값(토큰, 솔트)을 새로 뽑아서 온 세계를 다시 실행했더니, "
+      OPAQUE_BROKEN = "무작위로 만든 값 말고 다른 것이 달라졌습니다: 앱이 그 값의 내용(어떤 글자로 시작하는지, 크기 비교, 정렬 순서, 잘라 쓴 일부)에 " \
+        "따라 다르게 동작합니다. opaque_tokens의 가정이 이 앱에서는 성립하지 않아서, 걸음마다 뽑힌 값 하나씩만 본 탐색으로는 모든 경우를 " \
+        "봤다고 말할 수 없습니다."
+      SHORT_TOKEN = "달라진 부분이 너무 짧습니다(숫자로만 된 값은 15자리, 16진수는 12자리, 소문자나 대문자 한 가지와 숫자로 된 값은 10자리, " \
+        "대소문자가 섞인 값은 8자리부터 받습니다). " \
+        "짧은 무작위 값(인증 코드, 토큰의 앞 몇 글자)은 실제 앱에서 서로 겹칠 수 있어서 '매번 새롭고 다른 어떤 값과도 다른 값'으로 칠 수 " \
+        "없고, 겹쳤을 때 일어나는 일은 이 탐색이 보지 않았습니다."
+      PAIRED_TOKEN = "탐색 때 한 값이던 것이 이번에는 서로 다른 두 값이거나, 그 반대입니다. 같은 값이 어디에 적히는지가 값의 내용에 따라 " \
+        "달라졌다는 뜻이어서, opaque_tokens의 가정이 이 앱에서는 성립하지 않습니다."
+      PLAIN_TEXT = "달라진 글이 무작위로 만든 값의 꼴이 아닙니다(그런 값은 숫자와 영문자, + / = _ . $ - 로 적힌 것만 알아봅니다). 앱이 무작위 값의 " \
+        "내용에 따라 다른 글을 적었거나, 이런 꼴이 아닌 글자로 적은 무작위 값입니다. 어느 쪽인지 Proven이 가릴 수 없어서 opaque_tokens의 " \
+        "가정을 확인하지 못했고, 걸음마다 뽑힌 값 하나씩만 본 탐색으로는 모든 경우를 봤다고 말할 수 없습니다."
+      CHOSEN_BY_CONTENT = "걸음의 인자를 고르는 모델·스코프·블록이, 또는 그것이 읽는 앱의 코드가, 무작위로 만든 값의 내용에 따라 다른 것을 " \
+        "고릅니다(흔한 것은 크기 순서입니다: id가 무작위인 모델의 first·last, order(:token)). opaque_tokens의 가정이 성립하지 않아서, " \
+        "걸음마다 뽑힌 값 하나씩만 본 탐색으로는 모든 경우를 봤다고 말할 수 없습니다. 내용에 기대지 않는 것으로 고르면 됩니다(모델 전체, " \
+        "where 조건, order(:created_at))."
+      private_constant :ANEW, :OPAQUE_BROKEN, :SHORT_TOKEN, :PAIRED_TOKEN, :PLAIN_TEXT, :CHOSEN_BY_CONTENT
+
+      def token_problem(text, path)
+        problem(:tokens, "#{ANEW}#{text}", path)
+        false
+      end
+
+      # The world as it stands - [the state, its key] - if it is the state of the
+      # search with the rows +rows+, the scene +scene+ and the key +key+ but for
+      # the values made of random bytes. If not, the block is told what differs.
+      def arrived_anew(rows, scene, key, pairs, cells = nil)
+        snapshot = @database.snapshot
+        mine = state_key(snapshot)
+        trouble =
+          if mine == key then nil
+          elsif mine.first != key.first then [:clock]
+          else @runtime.apart_from_tokens(snapshot, rows, scene, pairs, cells)
+          end
+        other_bytes?(trouble)
+        yield "탐색 때와 달랐습니다. #{token_trouble(trouble, snapshot)}" if trouble
+        [Outside.new(snapshot, @clock.reading, @runtime.scene, nil), mine]
+      end
+
+      # How the step of +transition+ ended otherwise this time than in the search,
+      # in words - leaving aside values made of random bytes in what it said and
+      # in where its requests were sent on to. nil if it ended the same way.
+      def ended_otherwise(transition, outcome, pairs)
+        first = transition.outcome
+        told = lambda do |one|
+          [one.kind, one.error, one.assertions, one.seeds, one.held&.map { |answer| answer.first(2) }, one.seen&.map(&:first)]
+        end
+        said = ->(one) { [one.message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), one.seen&.map { |_, location| location }] }
+        if told.call(first) == told.call(outcome)
+          trouble = Tokens.unlike(said.call(first), said.call(outcome), pairs) or return nil
+          other_bytes?(trouble)
+          return " 걸음이 남긴 말(단언의 메시지, 요청이 보내진 곳)이 달랐습니다. #{token_trouble([trouble[0], nil, *trouble.drop(1)])}"
+        end
+
+        whole = [first.kind, first.error, first.message] == [outcome.kind, outcome.error, outcome.message]
+        "#{whole ? unlike(transition, outcome).split(" 달랐던 곳:").first : " 탐색 때는 '#{ending(first)}', 이번에는 '#{ending(outcome)}'."} #{OPAQUE_BROKEN}"
+      end
+
+      # The step of +transition+ came out otherwise with bytes drawn anew. Does it
+      # with the bytes it was given in the search as well? Then that is the
+      # problem, and it is noted as that.
+      def not_the_bytes?(node, transition)
+        @runtime.fresh_tokens = false
+        go(node)
+        outcome = again(transition, sights_at(node))
+        return false if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
+
+        unrepeatable(node, transition, outcome)
+        true
+      ensure
+        @runtime.fresh_tokens = true
+      end
+
+      # (in words) What Tokens.unlike or Runtime#apart_from_tokens found:
+      # [why, which part of the state, where in it, the search's value, this time's].
+      # +snapshot+: the rows the place is in, where it is in the rows.
+      def token_trouble(trouble, snapshot = nil)
+        why, part, where, theirs, ours = trouble
+        brief = lambda do |value|
+          text = value.inspect
+          text.size > 44 ? "#{text[0, 41]}..." : text
+        end
+        place = @runtime.token_place(part, where, snapshot)
+        values = theirs.nil? && ours.nil? ? "" : "(탐색 때 #{brief.call(theirs)} / 이번 #{brief.call(ours)})"
+        told = place.empty? && values.empty? ? "" : "달랐던 곳: #{place}#{values}. "
+        case why
+        when :clock then "시계가 선 초가 달랐습니다. #{OPAQUE_BROKEN}"
+        when :order then "같은 초 안에 있는 시각들의 앞뒤 순서가 달랐습니다. #{OPAQUE_BROKEN}"
+        when :short, :edge then "#{told}#{SHORT_TOKEN}"
+        when :paired then "#{told}#{PAIRED_TOKEN}"
+        when :plain then "#{told}#{PLAIN_TEXT}"
+        else "#{told}#{OPAQUE_BROKEN}"
+        end
       end
 
       # ---- what a process had loaded -------------------------------------------
@@ -1517,7 +1988,10 @@ module Proven
         wanted = timeless.call(step)
         alike = ->(other) { other.is_a?(Runtime::JobStep) && timeless.call(other) == wanted }
         place = @steps[node.id].select(&alike).index { |other| other.key == step.key }
-        (listed || @runtime.steps).select(&alike)[place.to_i] || step
+        here = (listed || @runtime.steps).select(&alike)[place.to_i] || step
+        # (It is given the random bytes the search's step was given - see Tokens.)
+        here.drawn ||= step.drawn unless here.equal?(step)
+        here
       end
 
       # Walks to +node+ from an empty database and does there what the search did
@@ -1852,7 +2326,7 @@ module Proven
               "받아 둔 작업만 '나중에 실행되는 걸음'으로 탐색합니다. 그 밖의 어댑터로 간 작업이 나중에 하는 일은 확인하지 못했습니다."
             end)
         end
-        @runtime.unseen[:real_clock] ||= [@clock.wall] if @clock.wall
+        @runtime.unseen[:real_clock] ||= [@clock.wall, *(@clock.reached ? [:stamp, @clock.reached] : [])] if @clock.wall
         @runtime.unseen[:real_clock] ||= [@clock.steady, :steady] if @clock.steady && @clock.travelled?
         @runtime.unseen[:real_clock] ||= [@clock.program[0], @clock.program[2], @clock.program[1]] if @clock.program
         @runtime.unseen[:file_clock] ||= @clock.files if @clock.files
@@ -1884,6 +2358,20 @@ module Proven
                 "보지 못합니다: 거기서 읽는 시각(date 같은 명령)은 운영체제의 시계이고 travel로 움직이지도 않습니다. 그 프로그램이 시각을 " \
                 "읽는지, 무엇을 남기는지 Proven이 알 수 없어서, 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 시각이 필요한 " \
                 "것이면 Time.current를 쓰면 확인할 수 있습니다."
+              elsif more.first == :stamp
+                kind, name, place = more.last
+                who =
+                  case kind
+                  when :subscriber then "구독자 #{name}#{"(#{relative(place)})" if place}"
+                  when :patched then "Rails의 로그 구독자 #{name}에 다른 코드가 얹은 메서드#{"(#{relative(place)})" if place}"
+                  when :filter then "구독자를 등록할 때 준 블록#{"(#{relative(place)})" if place}"
+                  else "앱이나 gem이 Rails.event.subscribe로 등록한 구독자, 또는 Rails의 로그 구독자에 얹은 메서드"
+                  end
+                "Rails의 이벤트 리포터(Rails.event)가 이벤트에 운영체제의 시각을 찍어 넘겼습니다(#{relative(shown)}: " \
+                "Process.clock_gettime(Process::CLOCK_REALTIME)). 그 이벤트를 받는 것이 Rails에 딸린 로그 구독자뿐이면 그 시각은 로그 한 줄에만 " \
+                "닿으므로 넘어가지만, 이 이벤트는 다른 코드도 받았습니다: #{who}. 그 코드가 받은 시각은 Proven의 시계를 따르지 않고 travel로 " \
+                "움직이지도 않으며, 그 코드가 그 시각을 쓰는지를 Proven은 알 수 없습니다. 그래서 이런 세계에서 나온 결과는 증명으로도 반례로도 " \
+                "삼지 않습니다. 테스트 환경에서 그 코드가 이벤트를 받지 않게 하면(예: unless Rails.env.test?) 확인할 수 있습니다."
               else
                 "앱이 운영체제의 시계를 직접 읽었습니다(#{relative(shown)}: Process.clock_gettime(Process::CLOCK_REALTIME)). 그 시계는 Proven의 " \
                 "시계를 따르지 않고(Rails의 travel_to도 그 시계는 움직이지 못합니다) travel로 움직이지도 않습니다. 시각에 따라 달라지는 일을 " \
@@ -1946,11 +2434,22 @@ module Proven
             when :cache
               "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{cache_key(more[0])}). 캐시의 값은 데이터베이스 밖의 " \
               "상태라서 Proven이 걸음마다 되돌리지 못하고, 언제 채워졌는지에 따라 결과가 달라집니다. " \
-              "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
+              "#{without_cache(what, more[1])}"
             when :lasting_cache
               "앱이 캐시에 값을 쓰거나, 캐시에 남아 있던 값을 읽었습니다(#{shown}, 키 #{cache_key(more[0])}). 이 캐시 저장소의 값은 " \
               "프로세스가 끝나도 남아서, 한 실행이 남긴 값을 다른 실행이 읽습니다. Proven은 앱의 캐시를 비우지도 되돌리지도 않으므로, " \
-              "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다."
+              "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. #{without_cache(what, more[1])}"
+            when :clock_word
+              "앱이 'now'라는 글자를 SQL에 값으로 건넸고(#{more[0].to_s.gsub(/\s+/, " ").strip[0, 120]}), " \
+              "#{more[1] ? "그 뒤에 SQLite의 날짜 함수가 든 SQL이 실행됐습니다(#{shown})" : "이 데이터베이스에는 SQLite의 날짜 함수를 부르는 트리거나 뷰가 있습니다"}. " \
+              "SQLite의 날짜 함수는 그 글자를 받으면 데이터베이스의 시계를 읽는데, 그 시계는 Proven이 멈춰 둔 시계를 따르지 않습니다. " \
+              "행에 남은 그 글자가 날짜 함수에 닿았는지를 Proven은 알 수 없어서, 이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. " \
+              "시각은 Ruby에서 만들어(Time.current) SQL에 넘기면 확인할 수 있습니다."
+            when :index_layout
+              "앱이 전문 검색 색인(fts5)에 딸린 표를 직접 읽거나 썼습니다(#{shown}). Proven은 색인을 '색인이 내주는 행'으로 상태에 넣고, " \
+              "딸린 표(_data, _idx, _content, _docsize, _config)는 읽지도 되돌리지도 않습니다: 거기에는 색인이 어떤 조각들로 쓰였는지가 담기고, " \
+              "그것은 같은 내용의 색인이라도 만들어진 경로마다 다릅니다. 그 표에 기대는 일을 실제와 다르게 탐색했을 수 있어서, " \
+              "이런 세계에서 나온 결과는 증명으로도 반례로도 삼지 않습니다. 색인 자체에 묻도록(SELECT … FROM 색인 WHERE 색인 MATCH …) 적으면 확인할 수 있습니다."
             else
               "앱이 연결 하나에만 속한 저장소를 만들었습니다(#{shown}). 임시 테이블과 ATTACH한 데이터베이스의 내용은 Proven이 상태로 보지 못합니다."
             end)
@@ -2121,6 +2620,10 @@ module Proven
         missing = trace.steps.index { |step| step.outcome.kind == :missing }
         return [false, nil] unless missing
 
+        unless trace.steps[missing].step.is_a?(Runtime::JobStep)
+          return [nil, "#{missing + 1}번째 걸음을 실행할 수 없었습니다(#{trace.steps[missing].outcome.message})"]
+        end
+
         [nil, "#{missing + 1}번째 걸음의 작업을 큐에서 찾지 못했습니다(그때는 그 작업이 큐에 들어가지 않았거나, 작업의 인자에 시각으로 만든 값이 있어서 " \
               "다른 작업이 되었습니다)"]
       rescue Unsupported, DefinitionError => error
@@ -2159,11 +2662,14 @@ module Proven
       # looking, and is told what the first one saw there; it is that one's run
       # that counts.
       def from_scratch(finding, ending, expected, &pace)
+        worlds = worlds_of(finding)
         run = lambda do |seen|
           in_child("재현") do
             noted = @problems.size
+            # (What is reported as found is found with bytes nobody chose - see Tokens.)
+            @runtime.fresh_tokens = true
             pace&.call
-            trace = reproduce(finding, ending, expected, seen)
+            trace = reproduce(finding, ending, expected, seen, worlds)
             note_unseen
             # A run in which the app drew from a generator this process was handed
             # shows nothing by coming out the same: the process that found it was
@@ -2223,8 +2729,10 @@ module Proven
       # process that made this run, and the state they read it in (see
       # from_scratch). This process then does not look there itself; what it was
       # told counts only if it came to the very same state.
-      def reproduce(finding, ending, expected, seen = nil)
-        steps = @runtime.replay(@began || @instant, finding.path, look: seen.nil?)
+      #
+      # +worlds+: the worlds the steps were listed in (see worlds_of).
+      def reproduce(finding, ending, expected, seen = nil, worlds = nil)
+        steps = @runtime.replay(@began || @instant, finding.path, look: seen.nil?, worlds: worlds)
         kinds = steps.map { |step| step.outcome.kind }
         same_run =
           if ending.nil? then kinds.none?(:missing)
@@ -2257,6 +2765,26 @@ module Proven
         raise if Runtime.passes_through?(error)
 
         Verdict::Trace.new([], "다시 실행하는 중에 실패했습니다: #{error.class}: #{error.message}", nil, false)
+      end
+
+      # The world each step of +finding+ was listed in (see Runtime#world), by the
+      # step's position; nil where it is not known. For what the search found,
+      # those are the states of the search on the way; a real execution brings
+      # its own (see visit). A run that is made again from scratch has other
+      # values wherever one is drawn anew in every run, and a step that was given
+      # such a value is given the one standing in its place (Runtime#step_as_here).
+      def worlds_of(finding)
+        return finding.worlds if finding.worlds
+
+        @edges ||= @transitions.to_h { |transition| [[transition.from, transition.step.key], transition] }
+        arrivals = (@reached ||= @nodes.to_h { |known| [known.key, known] })
+        node = @nodes.first
+        finding.path.map do |step|
+          world = node && [node.snapshot, node.scene, node.key.first]
+          transition = node && @edges[[node.id, step.key]]
+          node = transition && arrivals[transition.key]
+          world
+        end
       end
 
       # ---- looking for a real execution --------------------------------------
@@ -2364,6 +2892,7 @@ module Proven
           found.each_value do |finding|
             finding.pause = @pausing
             finding.manner = manner_for(finding.path)
+            finding.worlds = listed.first(finding.path.size)
           end
           @pursuit.paths += 1
           caught = found.select { |property, finding| @unsettled.include?(property) && adopt(property, finding) }
@@ -2379,17 +2908,12 @@ module Proven
       # told whether the app drew a number at random on the way.
       def real_run(path, seen = nil, listed = nil)
         in_child("실제 실행") do
+          @runtime.fresh_tokens = true
           found, onward, world = follow(path, @unsettled, seen, listed)
           drew = @runtime.unseen[:chance]
           found.each_value { |finding| finding.drew = [drew[0].to_s, relative(drew[1].to_s)] } if drew && found.is_a?(Hash)
           [found, onward, world]
         end
-      end
-
-      # Does the step take an argument that a scope or a block chose for it, from
-      # what the world held when the step was listed?
-      def chosen_from_the_world?(step)
-        step.is_a?(Runtime::Step) && @definition.action(step.action).domains.any? { |_, domain| domain.conditional? }
       end
 
       def suspicious_steps
@@ -2455,17 +2979,17 @@ module Proven
       # and does not look.
       #
       # Each step of +path+ was listed by another execution, in the world it had
-      # come to (+listed+: its rows and its scene, by the step's position). A step
-      # whose argument a scope or a block chose is a step of this execution only if
-      # this one has come to that world too (but for its times): where an id or a
-      # token is drawn anew in every process it has not, and what was chosen there
-      # is not what there is to choose from here. Such an execution is not the one
-      # that was asked for (:broken), like one whose step did not end as before.
+      # come to (+listed+: see Runtime#world, by the step's position). A step
+      # whose argument a model, a scope or a block chose is a step of this
+      # execution if this one has come to that very state too, or if the world it
+      # has come to offers the step all the same - with the values that are drawn
+      # anew in every process (an id, a token) being the ones this process drew
+      # (see Runtime#step_as_here). Otherwise this execution is not the one that
+      # was asked for (:broken), like one whose step did not end as before.
       #
       # Returns, with the steps that can come next, the world they were listed in.
       def follow(path, wanted, seen = nil, listed = nil)
         found = {}
-        pairs = {}
         keep_pace(USUAL_PACE, @pausing) if @pausing
         keep_manner(manner_for(path)) if @manner
         @runtime.start(@began || @instant)
@@ -2481,11 +3005,10 @@ module Proven
               return [:looked, [sights, state_key(@database.snapshot)]] if @runtime.autoloads > loaded
             end
           end
-          if (world = listed && listed[position]) && chosen_from_the_world?(step) &&
-             !@runtime.same_but_for_times?(@database.snapshot, world[0], world[1], pairs)
-            return [found, :broken]
-          end
-          last = @runtime.perform(@runtime.counterpart(step), weigh: false)
+          here = @runtime.step_as_here(step, listed && listed[position], trusted: true)
+          return [found, :broken] unless here
+
+          last = @runtime.perform(here, weigh: false)
           next if last.completed?
 
           # An assertion that failed is found for the steps that were taken, as far
@@ -2519,7 +3042,7 @@ module Proven
             found[key] = Finding.new(path, nil, nil)
           end
         end
-        [found, @runtime.steps, [@database.snapshot, @runtime.scene]]
+        [found, @runtime.steps, @runtime.world]
       end
 
       # A finding from a real execution counts once it has been run from scratch
@@ -2603,13 +3126,16 @@ module Proven
             properties(:bound).map { |bound, _| bound.description },
             @instant,
             @job_classes.dup,
-            @scheduled_jobs ? true : false
+            @scheduled_jobs ? true : false,
+            @definition.tokens ? true : false,
+            @stamped_ids ? true : false
           ),
           stats: Result::Stats.new(
             @nodes.size, @transitions.size, @cut.dup, @nodes.map(&:depth).max || 0, @closed, @stopped,
             @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit,
             @fresh_runs, @redrawn, @shape_count, (varied if @limited), @walked, @walked_runs, @pace&.first, @pace&.last,
-            @unloaded, @unloaded_groups, @load_walks, @stood_in, @apart, @apart_runs, @late, @aligned, @waits
+            @unloaded, @unloaded_groups, @load_walks, @stood_in, @apart, @apart_runs, @late, @aligned, @waits, @anew,
+            (@nodes.group_by(&:depth).sort.map { |_, found| found.size } if @limited)
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },
@@ -2886,10 +3412,17 @@ module Proven
           end
 
           # (Where the app draws numbers, a step taken once is one of the runs it
-          # has from that state - not all of them.)
-          if @problems.any? { |problem| problem.kind == :chance }
-            return "탐색이 실행해 본 #{scope}#{@complete_depth}걸음 이하의 실행에서는 이 성질이 깨지지 않았지만(수를 뽑는 걸음은 그때 뽑힌 수로 " \
-                   "실행한 결과만 봤습니다), 그보다 긴 실행은 확인하지 못했습니다.#{once}"
+          # has from that state - not all of them. So it is where a step comes out
+          # otherwise each time it is taken, and where it makes values of random
+          # bytes: the search took it with the bytes it drew that once.)
+          seen_once =
+            if @problems.any? { |problem| problem.kind == :chance } then "수를 뽑는 걸음은 그때 뽑힌 수로 실행한 결과만 봤습니다"
+            elsif @definition.tokens then "무작위로 만든 값은 걸음마다 그때 뽑힌 값 하나로만 봤습니다"
+            elsif @problems.any? { |problem| problem.kind == :unrepeatable } then "다시 실행하면 달라지는 걸음은 그때의 결과 하나만 봤습니다"
+            end
+          if seen_once
+            return "탐색이 실행해 본 #{scope}#{@complete_depth}걸음 이하의 실행에서는 이 성질이 깨지지 않았지만(#{seen_once}), " \
+                   "그보다 긴 실행은 확인하지 못했습니다.#{once}"
           end
 
           "탐색에서는 이 성질이 #{scope}#{@complete_depth}걸음 이하의 모든 실행에서 깨지지 않았지만, 그보다 긴 실행은 확인하지 못했습니다.#{once}"
@@ -2897,9 +3430,12 @@ module Proven
       end
 
       def verdict(kind, property, status, reasons: [], trace: nil, location: nil, suspect: false)
+        # (What is said of every case of a world whose random bytes were kept is
+        # said on the proof's word that the app makes nothing of them: see Tokens.)
+        assumed = @definition.tokens && trace.nil? && status != :unknown
         Verdict.new(
           kind: kind, description: property.description, status: status, reasons: reasons, trace: trace, location: location,
-          suspect: suspect
+          suspect: suspect, assumptions: assumed ? [:opaque_tokens] : []
         )
       end
 
@@ -2985,6 +3521,18 @@ module Proven
       def cache_key(key)
         text = relative(key)
         text.size > 80 ? "…#{text[-79..]}" : text
+      end
+
+      # (in words) How a world can be had in which the cache store +store+ (the
+      # name of its class) keeps nothing. +rails+: what Rails.cache is here. A
+      # store that is not Rails.cache - one the app made for itself - goes on
+      # keeping whatever the test environment's cache_store says.
+      def without_cache(store, rails)
+        return "test 환경의 캐시 저장소가 :null_store이면 확인할 수 있습니다." if rails.nil? || rails.to_s == store.to_s
+
+        "이 저장소는 Rails.cache가 아니라(test 환경의 Rails.cache는 #{rails}입니다) 앱이 따로 만들어 쓰는 캐시 저장소여서, " \
+          "config.cache_store를 바꿔도 그대로 남습니다. test 환경에서 앱이 그 저장소에 아무것도 두지 않게 하면 - 앱에 그 캐시를 끄는 설정이 있으면 " \
+          "그것으로 - 확인할 수 있습니다."
       end
 
       def guarded

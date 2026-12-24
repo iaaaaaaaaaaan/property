@@ -40,7 +40,10 @@ module Proven
     def summary
       counts = Hash.new(0)
       @results.each do |result|
-        result.verdicts.each { |verdict| counts[verdict.status] += 1 }
+        result.verdicts.each do |verdict|
+          counts[verdict.status] += 1
+          counts[:assumed] += 1 if verdict.assumptions.any?
+        end
         counts[:problems] += result.problems.size
         counts[:nothing_to_verify] += 1 if result.verdicts.empty?
       end
@@ -103,7 +106,35 @@ module Proven
         if world.scheduled_jobs
           lines << "               예약된 작업을 실행할 때는 시계를 그 예약 시각을 막 지난 때로 옮김(그 전의 중간 시각에 일어나는 일은 보지 않음)"
         end
+        if world.stamped_ids
+          lines << "               시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음: 시간이 흐른 뒤(travel)에 만든 id는 더 뒤에 오고, " \
+                   "같은 초에 만든 id들의 순서는 무작위 부분이 정한다고 봄(실제로는 같은 밀리초에 만든 id들이 그렇습니다)"
+        end
+        if world.tokens
+          lines << "         가정: 무작위로 만든 값(토큰, 비밀번호의 솔트)은 매번 새롭고 서로 다른 값일 뿐, 앱이 그 내용에 따라 다르게 동작하지 않는다(opaque_tokens)"
+          lines << "               그래서 같은 걸음을 다시 실행할 때는 그 걸음이 처음 받은 무작위 바이트를 그대로 줌. 찾은 실행을 처음부터 다시 할 때는 새로 뽑음"
+        end
         lines
+      end
+
+      # How many of the numbers of #levels_line are shown at most.
+      LEVELS = 12
+
+      # For a search that ran into a limit: how many new states each number of
+      # steps led to. Whether those numbers were still growing tells a world that
+      # has no end, or one far too wide, from one that was nearly done.
+      def levels_line(stats)
+        counts = stats.levels.map { |count| number(count) }
+        shown = counts.size > LEVELS ? ["…", *counts.last(LEVELS)] : counts
+        partial = stats.levels.size - 1 > stats.complete_depth
+        whole = stats.levels.first(stats.complete_depth + 1)
+        trend =
+          if whole.size < 3 || whole[-1] == whole[-2] then ""
+          elsif whole[-1] > whole[-2] then " - 다 본 데까지는 걸음이 늘수록 새 상태가 더 많이 나왔습니다"
+          else " - 다 본 데까지는 새로 나오는 상태가 줄어들고 있었습니다"
+          end
+        "         걸음 수마다 새로 나온 상태(0걸음부터): #{shown.join(" → ")}" \
+          "#{"(마지막 #{stats.levels.size - 1}걸음째는 다 보지 못한 수)" if partial}#{trend}"
       end
 
       def search_lines(result)
@@ -120,15 +151,37 @@ module Proven
         if stats.shapes && stats.shapes < stats.states
           lines << "         (시각의 앞뒤 순서만 다른 상태를 하나로 치면 #{number(stats.shapes)}개입니다. 어느 일이 먼저 일어났는지가 시각에 남는 한, 그 순서도 상태입니다)"
         end
+        lines << levels_line(stats) if stats.levels && stats.levels.size >= 3
+        bounded = result.world.bounds.any?
         if stats.varied && !stats.varied.empty?
           parts = stats.varied.map { |part, count, span| "#{part}(#{number(count)}가지#{": #{span}" if span})" }
           lines << "         상태마다 값이 가장 여러 가지였던 것: #{parts.join(", ")}"
-          lines << "         무언가가 전에 없던 값을 계속 갖는 동안에는 세계가 닫히지 않습니다. 그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요."
+          lines <<
+            if bounded
+              "         범위(bound)가 있는데도 한도 안에 끝나지 않았습니다. 위의 것 가운데 범위가 묶지 않는 것이 전에 없던 값을 계속 갖는다면, 그것에도 범위를 정하세요."
+            else
+              "         무언가가 전에 없던 값을 계속 갖는 동안에는 세계가 닫히지 않습니다. 그런 것이 있으면 bound로 범위를 정해 그 안에서 증명하세요."
+            end
+        end
+        if stats.levels && bounded
+          lines << "         #{stats.varied && !stats.varied.empty? ? "모두 묶여 있다면" : "범위(bound)가 있는데도 한도 안에 끝나지 않았습니다:"} 범위 안의 상태가 " \
+                   "한도보다 많은 것입니다. 범위를 더 좁히거나, 행동의 인자가 가질 수 있는 값을 줄이거나, 성질마다 필요한 행동만 남긴 증명으로 나누거나, " \
+                   "한도를 늘리세요(--max-states, --max-seconds)."
+        end
+        if stats.varied && !stats.varied.empty?
           # The examples name the table the report has just named (and the model a
           # table of that name usually belongs to), so that they can be pasted.
-          if (made = stats.varied.filter_map { |part, *| part[/\A(\w+) 표의 (?:다음 id|id 열)\z/, 1] }.first)
+          # (An id that is a number counts the rows that were ever made. One that is
+          # not - a UUID - counts nothing: the largest of them says nothing about
+          # how many there have been.)
+          made, counted = stats.varied.filter_map { |part, _, span| (table = part[/\A(\w+) 표의 (?:다음 id|id 열)\z/, 1]) && [table, !span.nil?] }.first
+          if made && counted
             lines << "         (행을 만들었다 지우기를 되풀이하면 행의 수는 그대로여도 id는 계속 새 값이 됩니다. 행의 수가 아니라 만든 횟수로 범위를 정하세요. " \
                      "예: bound \"#{made} 행은 세 번까지 만든다\" do #{made.classify}.maximum(:id).to_i <= 3 end)"
+          elsif made
+            lines << "         (#{made} 표의 id는 수가 아니라 행마다 새로 정해지는 값입니다. 행을 만들었다 지우기를 되풀이하면 행의 수는 그대로여도 전에 없던 id가 " \
+                     "계속 생깁니다. 행의 수가 아니라 만든 횟수로 범위를 정하되, 그 횟수는 id로 셀 수 없으니 증명의 변수로 세세요. " \
+                     "예: 만드는 행동 안에서 @made = @made.to_i + 1, 그리고 bound \"#{made} 행은 세 번까지 만든다\" do @made.to_i <= 3 end)"
           end
           if (table, column = stats.varied.filter_map { |part, *| part.match(/\A(\w+) 표의 (lock_version|\w+_count|\w*version) 열\z/)&.captures }.first)
             lines << "         (고칠 때마다 올라가는 수 - lock_version, 카운터 - 도 상태입니다. 그 값에도 범위를 정하세요. " \
@@ -152,6 +205,35 @@ module Proven
           end
           if stats.redrawn.to_i.positive?
             lines << "                 브라우저의 세션 id·CSRF 토큰은 새로 뽑은 것으로 바꿔서 실행(상태 #{number(stats.redrawn)}개) → 같은 결과"
+          end
+          if (anew = stats.anew)
+            times = anew[:passes].to_i > 1 ? "#{anew[:passes]}번" : "한 번"
+            each = anew[:passes].to_i > 1 ? "번번이 " : ""
+            came =
+              if anew[:values].zero? then "같은 결과(상태에 남은 무작위 값이 없어, 달라진 값도 없음)"
+              else
+                "무작위로 만든 긴 값 #{number(anew[:values])}개가 #{each}탐색 때의 값 하나와 일대일로 짝을 이루는 새 값이었고, 그 밖에는 같은 결과"
+              end
+            lines << "                 무작위 바이트를 새로 뽑아서 온 세계를 #{times} 더: #{each}상태 #{number(anew[:states])}개를 다시 만들고 실행 " \
+                     "#{number(anew[:runs])}번과 모든 확인을 다시 → #{came}"
+            unless anew[:values].zero?
+              again = anew[:redrawn].to_i.zero? ? "" : "(그러느라 #{number(anew[:redrawn])}번 다시 뽑음)"
+              shown = "id가 무작위인 레코드의 first, find_each의 순서처럼 값의 크기 순서에 기대는 코드는 여기서 드러납니다."
+              order =
+                if anew[:unturned].to_i.zero?
+                  "첫 번째에는 같은 열에 함께 있는 값들의 크기 순서가 탐색 때와 반대가 되게 뽑았습니다#{again}: #{shown}"
+                elsif anew[:owed].to_i.zero?
+                  "첫 번째에는 같은 열에 함께 있는 값들의 크기 순서가 탐색 때와 반대가 되게 뽑았고, 그때 그러지 못한 값의 쌍(상태 " \
+                    "#{number(anew[:unturned])}개에서)은 그 뒤의 실행에서 뒤바꿔 뽑았습니다#{again}: #{shown}"
+                else
+                  "첫 번째에는 같은 열에 함께 있는 값들의 크기 순서가 탐색 때와 반대가 되게 뽑으려 했고, 그때 그러지 못한 값의 쌍은 그 뒤의 " \
+                    "실행에서 뒤바꿔 뽑으려 했지만, 이웃한 값의 쌍 #{number(anew[:owed])}개는 끝내 뒤바뀐 순서로 실행해 보지 못했습니다(한 걸음이 그런 " \
+                    "값을 여럿 만들거나, 값이 다른 열로 옮겨졌습니다)#{again}: #{shown.sub("여기서 드러납니다.", "그 쌍들 말고는 여기서 드러납니다.")}"
+                end
+              lines << "                 (#{order}"
+              lines << "                  그 밖에는 다른 값으로 #{times} 해 본 것입니다. 값의 다른 성질 - 어떤 글자로 시작하는지, 셋 이상의 값이 놓이는 다른 순서 - 에 " \
+                       "기대는 코드는 드러나지 않을 수 있고, 그런 코드가 없다는 것은 증명에 적은 가정입니다)"
+            end
           end
           if stats.walked.to_i.positive?
             which = stats.walked >= stats.states ? "모든 상태(#{number(stats.states)}개)" : "상태 #{number(stats.states)}개 가운데 고르게 뽑은 #{number(stats.walked)}개"
@@ -209,11 +291,14 @@ module Proven
 
       # +told+ are the problems, which are printed in full once, below the verdicts.
       def verdict_lines(verdict, told = [])
-        label = "#{MARKS[verdict.status]} #{LABELS[verdict.status]}"
+        # (A verdict that rests on an assumption of the proof says so where it
+        # says what it is.)
+        assumed = verdict.assumptions.any? ? "가정 아래 " : ""
+        label = "#{MARKS[verdict.status]} #{assumed}#{LABELS[verdict.status]}"
         prefix = PREFIXES.fetch(verdict.kind, "")
         lines = ["  #{paint(label, COLORS[verdict.status])}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"]
         if verdict.kind == :sometimes && verdict.status == :refuted
-          lines[0] = "  #{paint("✘ 거짓", 31)}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"
+          lines[0] = "  #{paint("✘ #{assumed}거짓", 31)}  #{prefix}#{verdict.description}  #{dim(verdict.location)}"
         end
         # A bounded proof's limits are spelled out once, in the search summary above.
         unless verdict.status == :proved_within_bounds
@@ -389,6 +474,7 @@ module Proven
           "반례 #{counts[:refuted]}",
           "모름 #{counts[:unknown]}"
         ]
+        parts << "(가정 아래의 판정 #{counts[:assumed]})" if counts[:assumed].positive?
         parts << "문제 #{counts[:problems]}" if counts[:problems].positive?
         parts << "판정 없는 증명 #{counts[:nothing_to_verify]}" if counts[:nothing_to_verify].positive?
         bold("요약: #{parts.join(", ")}")
@@ -405,12 +491,14 @@ module Proven
             "bounds" => result.world.bounds,
             "clock" => result.world.clock.utc.iso8601,
             "jobs" => result.world.jobs,
-            "scheduled_jobs" => result.world.scheduled_jobs ? true : false
+            "scheduled_jobs" => result.world.scheduled_jobs ? true : false,
+            "assumptions" => result.world.tokens ? ["opaque_tokens"] : []
           },
           "search" => {
             "states" => stats.states,
             "shapes" => stats.shapes,
             "varied" => stats.varied,
+            "levels" => stats.levels,
             "transitions" => stats.transitions,
             "longest_path" => stats.longest_path,
             "closed" => stats.closed,
@@ -421,6 +509,7 @@ module Proven
             "fresh_starts" => stats.fresh_starts,
             "fresh_runs" => stats.fresh_runs,
             "redrawn" => stats.redrawn,
+            "anew" => stats.anew&.transform_keys(&:to_s),
             "walked" => stats.walked,
             "walked_runs" => stats.walked_runs,
             "pace" => stats.pace,
@@ -458,6 +547,7 @@ module Proven
           "location" => verdict.location,
           "reasons" => verdict.reasons,
           "suspect" => verdict.suspect ? true : false,
+          "assumptions" => verdict.assumptions.map(&:to_s),
           "trace" => verdict.trace && trace_hash(verdict.trace)
         }
       end

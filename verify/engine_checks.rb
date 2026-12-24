@@ -459,15 +459,31 @@ Dir.mktmpdir("proven-engine") do |directory|
         program, returned = through.call(-> { ProvenDoors.public_send(door) })
         program && program[0].start_with?("#{doors}:") && program[1] == words && program[2] == :program && returned == value
       }
-    roads = {
-      kernel_backtick: ["echo hi", "hi\n"], open_pipe: ["echo hi", "hi\n"], io_read_pipe: ["echo hi", "hi\n"],
-      io_readlines_pipe: ["echo hi", ["hi\n"]], io_foreach_pipe: ["echo hi", ["hi\n"]], pty: ["echo hi", "hi"]
-    }
-    check.call "다른 길로 실행해도 알아챈다: Kernel.`, open(\"|…\"), IO.read·readlines·foreach(\"|…\"), PTY.spawn",
-      roads.all? { |door, (words, value)|
-        program, returned = through.call(-> { ProvenDoors.public_send(door) })
-        program && program[0].start_with?("#{doors}:") && program[1] == words && program[2] == :program && returned == value
-      }
+    roads = { kernel_backtick: ["echo hi", "hi\n"], pty: ["echo hi", "hi"] }
+    pipes = { open_pipe: ["echo hi", "hi\n"], io_read_pipe: ["echo hi", "hi\n"], io_readlines_pipe: ["echo hi", ["hi\n"]], io_foreach_pipe: ["echo hi", ["hi\n"]] }
+    noticed = lambda do |door, words, value|
+      program, returned = through.call(-> { ProvenDoors.public_send(door) })
+      program && program[0].start_with?("#{doors}:") && program[1] == words && program[2] == :program && returned == value
+    end
+    if RUBY_VERSION.to_i < 4
+      check.call "다른 길로 실행해도 알아챈다: Kernel.`, open(\"|…\"), IO.read·readlines·foreach(\"|…\"), PTY.spawn",
+        roads.merge(pipes).all? { |door, (words, value)| noticed.call(door, words, value) }
+    else
+      # Ruby 4.0부터 "|…"는 프로그램을 실행하지 않는다: 그 이름의 파일을 찾다가 실패한다.
+      check.call "다른 길로 실행해도 알아챈다: Kernel.`, PTY.spawn. 이 Ruby에서 open(\"|…\"), IO.read·readlines·foreach(\"|…\")는 프로그램을 실행하지 않고, 실행했다고 적지도 않는다",
+        roads.all? { |door, (words, value)| noticed.call(door, words, value) } &&
+        pipes.each_key.all? { |door|
+          program, failed = through.call(lambda {
+            begin
+              ProvenDoors.public_send(door)
+              false
+            rescue SystemCallError
+              true
+            end
+          })
+          program.nil? && failed
+        }
+    end
     forked, born = through.call(-> { ProvenDoors.forked })
     check.call "앱의 코드가 프로세스를 가르면(fork) 알아챈다. Proven이 가른 것은 적지 않는다",
       forked && forked[0].start_with?("#{doors}:") && forked[2] == :fork && born == true &&
@@ -520,7 +536,111 @@ Dir.mktmpdir("proven-engine") do |directory|
       clock.release
     end
     check.call "세계 안에서는 쥔 문도 그 세계의 시계로 답한다(읽을 때마다 흐른다)", in_world && quiet
+
+    # 시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담는다. 재확인이 걸음 사이에 끼워 넣은 초(wait)는 그 세계의 시간이 아니므로
+    # 빼고, 얼마나 기다렸는지는 시계가 선 자리에 속한다: 떠났던 상태로 돌아가면(put) 그 뒤에 기다린 초도 함께 돌아간다.
+    stamp = -> { SecureRandom.uuid_v7.delete("-")[0, 12].to_i(16) }
+    clock = Proven::Clock.new
+    clock.origin = clock.dawn = Time.utc(2030, 1, 1).to_i
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      world = Time.utc(2030, 1, 1).to_i * 1000
+      first = [stamp.call, stamp.call]
+      here = clock.reading
+      clock.wait(1)
+      waited_once = stamp.call
+      clock.wait(1)
+      waited_twice = stamp.call
+      clock.put(here)
+      back = stamp.call
+      clock.wait(1)
+      again = stamp.call
+      clock.rest(3, nil)
+      later = stamp.call
+      clock.set(Time.utc(2030, 1, 1))
+      anew = stamp.call
+      id_clock = clock.ids && !clock.wall
+    ensure
+      clock.release
+    end
+    check.call "uuid_v7의 앞부분에는 그 세계의 초가 담긴다(같은 초의 id는 앞부분이 같다). 재확인이 끼워 넣은 초는 담기지 않고, 떠났던 상태로 돌아가도 그대로다",
+      first == [world, world] && waited_once == world && waited_twice == world && back == world && again == world && anew == world && id_clock
+    check.call "세계에서 흐른 시간(travel, sleep)은 uuid_v7에 담긴다: 3초 뒤에 만든 id는 3초 뒤의 것이다", later == world + 3000
     check.call "세계가 끝나면 쥔 문은 다시 운영체제의 시계로 답한다", near.call(held[:now].call) && near.call(Time.proven_check_alias)
+
+    # Rails의 이벤트 리포터(Rails.event, 8.1부터)는 넘기는 이벤트마다 운영체제의 시각을 찍는다. 그 이벤트를 받는 코드가 없으면 그 시각은
+    # 어디에도 닿지 않으므로 넘어가고, 앱이나 gem의 구독자가 받으면 적는다. 누가 받는지는 지금 이벤트를 넘기는 바로 그 리포터에게 묻는다.
+    if defined?(ActiveSupport::EventReporter)
+      listener = Class.new do
+        attr_reader :got
+
+        def emit(event)
+          (@got ||= []) << event[:timestamp]
+        end
+      end
+      stamped = %r{/active_support/event_reporter\.rb:\d+\z}
+      quiet = ActiveSupport::EventReporter.new
+      heard = ActiveSupport::EventReporter.new
+      ear = listener.new
+      heard.subscribe(ear)
+      # 이름을 물을 때 다른 리포터로 이벤트를 넘기는 이벤트: 안쪽 이벤트가 끝난 뒤에 바깥 이벤트의 시각이 찍힌다.
+      through = lambda do |inner|
+        Class.new do
+          define_singleton_method(:name) do
+            inner.notify("proven.inner")
+            "ProvenOuter"
+          end
+        end.new
+      end
+
+      clock = Proven::Clock.new
+      clock.set(Time.utc(2030, 1, 1))
+      begin
+        quiet.notify("proven.check", n: 1)
+        Rails.event.notify("proven.check", n: 1)
+        unheard = clock.wall.nil? && clock.reached.nil?
+        heard.notify("proven.check", n: 1)
+        noted = clock.wall.to_s.match?(stamped) && clock.reached&.first == :subscriber && clock.reached.last.to_s.start_with?("#{__FILE__}:") &&
+                ear.got.size == 1 && ear.got.first > Time.utc(2020, 1, 1).to_i * 1_000_000_000 && ear.got.first < Time.utc(2029, 1, 1).to_i * 1_000_000_000
+      ensure
+        clock.release
+      end
+      check.call "이벤트 리포터가 찍는 운영체제의 시각: 받는 구독자가 없는 리포터의 이벤트는 넘어가고(다른 리포터에 구독자가 있어도), " \
+                 "앱의 구독자가 받으면 누가 받았는지와 함께 적는다. 찍힌 시각은 바꾸지 않는다", unheard && noted
+
+      clock = Proven::Clock.new
+      clock.set(Time.utc(2030, 1, 1))
+      begin
+        quiet.notify(through.call(quiet))
+        still = clock.wall.nil?
+        heard.notify(through.call(quiet))
+        outer = clock.wall.to_s.match?(stamped) && clock.reached&.first == :subscriber
+      ensure
+        clock.release
+      end
+      clock = Proven::Clock.new
+      clock.set(Time.utc(2030, 1, 1))
+      begin
+        quiet.notify(through.call(heard))
+        inner = clock.wall.to_s.match?(stamped) && clock.reached&.first == :subscriber
+      ensure
+        clock.release
+      end
+      check.call "이벤트를 넘기는 중에 다른 이벤트가 넘어가도, 시각이 찍히는 이벤트를 넘기고 있는 리포터에게 묻는다", still && outer && inner
+
+      filtered = ActiveSupport::EventReporter.new
+      filtered.subscribe(listener.new) { |event| event[:name] == "proven.never" }
+      clock = Proven::Clock.new
+      clock.set(Time.utc(2030, 1, 1))
+      begin
+        filtered.notify("proven.check")
+        chosen = clock.wall.to_s.match?(stamped)
+      ensure
+        clock.release
+      end
+      check.call "찍힌 시각을 먼저 받는 것이 구독자를 고르는 블록인 Rails에서는(8.1) 블록이 이벤트를 걸러 내도 적는다",
+        chosen || Rails.gem_version >= Gem::Version.new("8.2.0.alpha")
+    end
 
     # 시계를 감싸는 도구가 하는 일: 문을 다른 이름으로 쥐고 그 위에 제 메서드를 얹는다. 멈춰 둔 시각이 있으면 그것을 답한다.
     stopped = nil
@@ -928,10 +1048,243 @@ Dir.mktmpdir("proven-engine") do |directory|
       true
     end
   end
-  check.call "트리거가 있으면 거부한다", unsupported.call("trigger", [
-    %(CREATE TABLE "a" ("id" INTEGER PRIMARY KEY, "n" integer)),
-    %(CREATE TRIGGER "bump" AFTER INSERT ON "a" BEGIN UPDATE "a" SET "n" = 1; END)
+  # ---- 트리거: 앱이 쓸 때는 실제처럼 발동하고, Proven이 행을 되돌릴 때는 발동하지 않는다.
+  schema_of = ->(handle) { handle.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name") }
+  entries_of = ->(handle) { handle.execute("SELECT rowid, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid") }
+  fired = lambda do |handle|
+    last = handle.get_first_value(%(SELECT COALESCE(MAX("id"), 0) FROM "log"))
+    handle.execute(%(INSERT INTO "messages" ("room_id", "body") VALUES (1, 'x')))
+    handle.execute(%(SELECT "what" FROM "log" WHERE "id" > ? ORDER BY "id"), [last]).flatten
+  end
+  triggered, triggered_config = scratch(directory, "triggered", [
+    %(CREATE TABLE "rooms" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "messages_count" integer NOT NULL DEFAULT 0)),
+    %(CREATE TABLE "messages" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "room_id" integer NOT NULL, "body" text)),
+    %(CREATE TABLE "log" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "what" text)),
+    %(CREATE TABLE "other" ("id" INTEGER PRIMARY KEY, "n" integer)),
+    %(CREATE TRIGGER "count_up" AFTER INSERT ON "messages" BEGIN UPDATE "rooms" SET "messages_count" = "messages_count" + 1 WHERE "id" = NEW."room_id"; END),
+    %(CREATE TRIGGER "count_down" AFTER DELETE ON "messages" BEGIN UPDATE "rooms" SET "messages_count" = "messages_count" - 1 WHERE "id" = OLD."room_id"; END),
+    %(CREATE TRIGGER "first" AFTER INSERT ON "messages" BEGIN INSERT INTO "log" ("what") VALUES ('first'); END),
+    %(CREATE INDEX "by_room" ON "messages" ("room_id")),
+    %(CREATE TRIGGER "second" AFTER INSERT ON "messages" BEGIN INSERT INTO "log" ("what") VALUES ('second'); END),
+    %(CREATE TRIGGER "elsewhere" AFTER INSERT ON "other" BEGIN INSERT INTO "log" ("what") VALUES ('other'); END),
+    %(CREATE TRIGGER "third" AFTER INSERT ON "messages" BEGIN INSERT INTO "log" ("what") VALUES ('third'); END),
+    %(CREATE TRIGGER "refuse" BEFORE INSERT ON "rooms" WHEN NEW."messages_count" < 0 BEGIN SELECT RAISE(ABORT, 'no'); END)
   ])
+  triggered_store = Proven::Store::Sqlite.new(triggered_config, internal_tables: [])
+  triggered_database = Proven::Database.new([triggered_store])
+  found = entries_of.call(triggered)
+  found_dump = dump(triggered)
+  triggered_database.keep_original
+  nothing = triggered_database.snapshot
+  triggered.execute(%(INSERT INTO "rooms" DEFAULT VALUES))
+  order = fired.call(triggered)
+  fired.call(triggered)
+  counted = triggered_database.snapshot
+  check.call "트리거가 있는 데이터베이스를 받는다. 앱이 쓰면 트리거는 실제처럼 발동한다(세 트리거가 모두, 정해진 차례로)",
+    order.sort == %w[first second third] && triggered.execute(%(SELECT "messages_count" FROM "rooms")) == [[2]]
+  # 트리거가 발동했다면 나올 수 없는 내용: 메시지는 둘인데 수는 -7이고(INSERT를 거절하는 트리거도 있다), 기록은 비어 있다.
+  triggered.execute(%(UPDATE "rooms" SET "messages_count" = -7))
+  triggered.execute(%(DELETE FROM "log"))
+  odd = triggered_database.snapshot
+  odd_dump = dump(triggered)
+  triggered_database.restore(nothing)
+  check.call "되돌릴 때 트리거는 발동하지 않는다: 비우면 모든 표가 비고(지우는 트리거가 수를 깎지 않는다)",
+    %w[rooms messages log other].all? { |table| triggered.execute(%(SELECT COUNT(*) FROM "#{table}")) == [[0]] }
+  triggered_database.restore(odd)
+  check.call "되돌릴 때 트리거는 발동하지 않는다: 트리거가 만들 수 없는 내용도 그대로 돌아온다(수를 올리지 않고, 기록하지 않고, 거절하지 않는다)",
+    dump(triggered) == odd_dump
+  check.call "되돌린 뒤에도 스키마는 글자 그대로이고, 한 표에 걸린 트리거들은 만들어진 차례 그대로다",
+    schema_of.call(triggered) == found.map { |entry| entry.drop(1) }.sort &&
+    entries_of.call(triggered).select { |_, type, _, table, _| type == "trigger" && table == "messages" }.map { |entry| entry[2] } ==
+      found.select { |_, type, _, table, _| type == "trigger" && table == "messages" }.map { |entry| entry[2] }
+  triggered_database.restore(counted)
+  check.call "되돌린 뒤에 앱이 쓰면 트리거는 전과 같은 차례로 발동한다(열려 있던 연결에서도, 새로 연 연결에서도)", begin
+    again = fired.call(triggered)
+    triggered_database.restore(counted)
+    fresh_handle = SQLite3::Database.new(triggered_config.database)
+    anew = fired.call(fresh_handle)
+    fresh_handle.close
+    again == order && anew == order && triggered.execute(%(SELECT "messages_count" FROM "rooms")) == [[3]]
+  end
+  # 다른 프로세스가 트리거를 내렸다 세워도(스키마 번호가 바뀐다), 연결을 열어 둔 이 프로세스는 스키마가 그대로임을 안다.
+  triggered_database.restore(counted)
+  child = fork do
+    triggered_database.let_go
+    triggered_database.restore(nothing)
+    triggered_database.restore(odd)
+    exit!(0)
+  end
+  Process.wait(child)
+  check.call "다른 프로세스가 되돌리느라 트리거를 내렸다 세운 것은 스키마가 바뀐 것이 아니다(연결을 열어 둔 프로세스도 그대로 읽는다)",
+    $?.success? && triggered_database.snapshot == odd
+  changed_schema = lambda do |statements|
+    statements.each { |statement| triggered.execute(statement) }
+    begin
+      triggered_database.snapshot
+      false
+    rescue Proven::Unsupported
+      true
+    end
+  end
+  check.call "앱이 트리거를 지우면 스키마가 바뀐 것으로 안다", changed_schema.call([%(DROP TRIGGER "elsewhere")])
+  triggered.execute(%(CREATE TRIGGER "elsewhere" AFTER INSERT ON "other" BEGIN INSERT INTO "log" ("what") VALUES ('other'); END))
+  check.call "앱이 지운 트리거를 글자 그대로 다시 세우면(한 표의 트리거들 사이 차례도 그대로면) 스키마는 처음과 같다", begin
+    triggered_database.snapshot == odd
+  rescue Proven::Unsupported
+    false
+  end
+  check.call "앱이 한 표의 트리거들 가운데 먼저 만든 것을 지웠다 다시 세우면(글자는 같아도 발동하는 차례가 바뀐다) 스키마가 바뀐 것으로 안다",
+    changed_schema.call([%(DROP TRIGGER "first"), %(CREATE TRIGGER "first" AFTER INSERT ON "messages" BEGIN INSERT INTO "log" ("what") VALUES ('first'); END)]) &&
+    fired.call(triggered) != order
+  triggered_database.put_back
+  check.call "트리거가 있는 데이터베이스는 파일째로 처음 그대로 돌려놓는다(스키마의 항목들이 놓인 자리까지)",
+    !triggered_store.put_back_by_rows? && entries_of.call(triggered) == found && dump(triggered) == found_dump
+  triggered_store.close
+  triggered.close
+
+  check.call "지금 시각을 쓰는 트리거가 있으면 거부한다(datetime('now'), CURRENT_TIMESTAMP)",
+    unsupported.call("trigger_now", [
+      %(CREATE TABLE "a" ("id" INTEGER PRIMARY KEY, "at" text)),
+      %(CREATE TRIGGER "stamp" AFTER INSERT ON "a" BEGIN UPDATE "a" SET "at" = datetime('now') WHERE "id" = NEW."id"; END)
+    ]) &&
+    unsupported.call("trigger_current", [
+      %(CREATE TABLE "a" ("id" INTEGER PRIMARY KEY, "at" text)),
+      %(CREATE TRIGGER "stamp" AFTER INSERT ON "a" BEGIN UPDATE "a" SET "at" = CURRENT_TIMESTAMP WHERE "id" = NEW."id"; END)
+    ])
+  check.call "무작위 값을 쓰는 트리거가 있으면 거부한다(random())", unsupported.call("trigger_random", [
+    %(CREATE TABLE "a" ("id" INTEGER PRIMARY KEY, "n" integer)),
+    %(CREATE TRIGGER "roll" AFTER INSERT ON "a" BEGIN UPDATE "a" SET "n" = random() WHERE "id" = NEW."id"; END)
+  ])
+  # 트리거가 하는 일은 앱의 SQL처럼 들리지 않는다. 그래서 앱의 SQL이 들키지 않고 해서는 안 되는 일을 트리거는 아예 하지 못한다.
+  audit = [
+    %(CREATE TABLE "a" ("id" INTEGER PRIMARY KEY, "n" integer)),
+    %(CREATE TABLE "audit" ("id" INTEGER PRIMARY KEY, "a_id" integer, "at" datetime DEFAULT CURRENT_TIMESTAMP, "mark" integer DEFAULT (random())))
+  ]
+  check.call "트리거가 행을 넣으면서 데이터베이스가 현재 시각이나 무작위 값으로 채우는 열을 비워 두면 거부한다(글의 생김새가 달라도)",
+    unsupported.call("trigger_default_1", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT INTO "audit" ("a_id") VALUES (NEW."id"); END)]) &&
+    unsupported.call("trigger_default_2", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN insert into AUDIT (a_id, mark) values (new.id, 1); END)]) &&
+    unsupported.call("trigger_default_3", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT INTO "audit" ("a_id", "at") SELECT "id", '2027-01-01' FROM "a"; END)]) &&
+    unsupported.call("trigger_default_4", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT OR IGNORE INTO [audit] ([id]) VALUES (NEW."id"); END)]) &&
+    unsupported.call("trigger_default_5", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT /* later */ INTO "audit" ("a_id", "at", "mark") VALUES (NEW."id", '2027-01-01', 1); END)]) &&
+    unsupported.call("trigger_default_6", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN UPDATE "a" SET "n" = 0 WHERE "id" = 0; REPLACE INTO `audit` ("id", "a_id") VALUES (1, NEW."id"); END)])
+  check.call "그 열들의 값을 다 주는 트리거, 그 표를 읽거나 고치기만 하는 트리거, 그 표에 걸려 있기만 한 트리거는 받는다",
+    !unsupported.call("trigger_given_1", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT INTO "audit" ("a_id", "at", "mark") VALUES (NEW."id", '2027-01-01', 1); END)]) &&
+    !unsupported.call("trigger_given_2", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN INSERT INTO audit VALUES (NULL, NEW."id", '2027-01-01', 1); END)]) &&
+    !unsupported.call("trigger_given_3", audit + [%(CREATE TRIGGER "note" AFTER UPDATE ON "a" BEGIN UPDATE "audit" SET "mark" = 2 WHERE "a_id" = NEW."id"; END)]) &&
+    !unsupported.call("trigger_given_4", audit + [%(CREATE TRIGGER "note" AFTER INSERT ON "audit" BEGIN UPDATE "a" SET "n" = "n" + 1 WHERE "id" = NEW."a_id"; END)])
+  left = ->(sql, defaults = { "audit" => %w[at mark] }) { Proven::Store::Sqlite.left_to_the_database(sql, defaults) }
+  check.call "행을 넣는 SQL이 데이터베이스에 맡긴 열을 표의 이름을 SQLite처럼(대소문자 없이, 어떤 따옴표든, main.이 붙어도) 알아보고 찾는다",
+    left.call(%(INSERT INTO "audit" ("a_id", "at") VALUES (?, ?) RETURNING "id", "mark")) == ["audit", %w[mark]] &&
+    left.call(%(INSERT INTO "audit" ("a_id", "at", "mark") VALUES (?, ?, ?) RETURNING "id")).nil? &&
+    left.call(%(insert into Audit (A_ID, AT, MARK) values (1, 2, 3))).nil? &&
+    left.call(%(INSERT INTO "audit" DEFAULT VALUES)) == ["audit", %w[at mark]] &&
+    left.call(%(INSERT INTO "audit" VALUES (1, 2, 3, 4))).nil? &&
+    left.call(%(INSERT INTO "main"."audit" ("a_id") VALUES (1))) == ["audit", %w[at mark]] &&
+    left.call(%(REPLACE INTO `AUDIT` (a_id, at) VALUES (1, 2))) == ["audit", %w[mark]] &&
+    left.call(%(WITH "x" AS (SELECT 1 AS "n") INSERT INTO "audit" ("a_id") SELECT "n" FROM "x")) == ["audit", %w[at mark]] &&
+    left.call(%(INSERT INTO "audit" AS "t" ("a_id", "at", "mark") VALUES (1, 2, 3) ON CONFLICT DO NOTHING)).nil? &&
+    left.call(%(INSERT INTO "others" ("a_id") VALUES (1))).nil? &&
+    left.call(%(UPDATE "audit" SET "mark" = 1)).nil? && left.call(%(SELECT replace("at", 'a', 'b') FROM "audit")).nil? &&
+    left.call(%(INSERT INTO "audit" ("a_id") VALUES (1)), {}).nil?
+  check.call "읽어 내지 못하는 생김새로 행을 넣는 SQL이 그런 표를 이름으로 부르면, 열을 다 줬다고 치지 않는다",
+    left.call(%(INSERT /* into "others" ("a_id") */ INTO "audit" ("a_id", "at", "mark") VALUES (1, 2, 3))) == ["audit", %w[at mark]] &&
+    left.call(%(INSERT /* x */ INTO "others" ("a_id") VALUES (1))).nil?
+
+  # ---- 전문 검색 색인(fts5): 색인이 내주는 행이 상태다. 색인에 딸린 표(조각들)는 상태가 아니다.
+  hits = lambda do |handle|
+    ["alpha", "beta", "alp*", '"beta gamma"', "alpha OR delta", "gamma NOT alpha"].to_h do |query|
+      [query, handle.execute(%(SELECT rowid, bm25("notes_index") FROM "notes_index" WHERE "notes_index" MATCH ? ORDER BY rank, rowid), [query])]
+    end
+  end
+  given_out = ->(handle) { handle.execute(%(SELECT rowid, typeof("body"), "body", "tag" FROM "notes_index" ORDER BY rowid)) }
+  beside = lambda do |handle|
+    %w[data idx content docsize config].to_h { |part| [part, handle.execute(%(SELECT * FROM "notes_index_#{part}" ORDER BY 1, 2))] }
+  end
+  indexed, indexed_config = scratch(directory, "indexed", [
+    %(CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "body" text)),
+    %(CREATE VIRTUAL TABLE "notes_index" USING fts5("body", "tag" UNINDEXED, tokenize = 'porter'))
+  ])
+  indexed_store = Proven::Store::Sqlite.new(indexed_config, internal_tables: [])
+  indexed_database = Proven::Database.new([indexed_store])
+  indexed_found = [entries_of.call(indexed), beside.call(indexed)]
+  indexed_database.keep_original
+  bare = indexed_database.snapshot
+  write = ->(rowid, body) { indexed.execute(%(INSERT INTO "notes_index" (rowid, "body", "tag") VALUES (?, ?, ?)), [rowid, body, "t#{rowid}"]) }
+  write.call(1, "alpha beta gamma")
+  write.call(2, "beta gamma delta")
+  write.call(5, "alpha alpha epsilon")
+  indexed.execute(%(INSERT INTO "notes_index" ("body", "tag") VALUES ('gamma zeta', 'auto')))
+  first_state = indexed_database.snapshot
+  first_rows = given_out.call(indexed)
+  first_hits = hits.call(indexed)
+  check.call "전문 검색 색인(fts5)이 있는 데이터베이스를 받고, 색인에 든 것을 상태로 읽는다",
+    first_state != bare && first_rows.map(&:first) == [1, 2, 5, 6] && first_hits["alpha"].map(&:first).sort == [1, 5]
+  indexed.execute(%(DELETE FROM "notes_index" WHERE rowid = 2))
+  write.call(3, "delta delta alpha")
+  second_state = indexed_database.snapshot
+  second_rows = given_out.call(indexed)
+  second_hits = hits.call(indexed)
+  indexed_database.restore(bare)
+  check.call "색인을 비우면 아무것도 찾아지지 않는다", given_out.call(indexed).empty? && hits.call(indexed).values.all?(&:empty?)
+  indexed_database.restore(first_state)
+  check.call "색인을 되돌리면 내주는 행(rowid, 글, 색인하지 않는 열)과 모든 검색의 답(찾은 행, 점수, 차례)이 그대로다",
+    given_out.call(indexed) == first_rows && hits.call(indexed) == first_hits
+  indexed.execute(%(INSERT INTO "notes_index" ("body", "tag") VALUES ('eta', 'auto')))
+  check.call "되돌린 뒤 rowid 없이 넣은 행은 이어질 번호(7)를 받는다", indexed.get_first_value(%(SELECT MAX(rowid) FROM "notes_index")) == 7
+  indexed_database.restore(second_state)
+  check.call "다른 상태로 되돌려도 그렇다", given_out.call(indexed) == second_rows && hits.call(indexed) == second_hits
+  # 같은 행을 다른 경로로 갖게 된 색인: 딸린 표는 다르지만(조각이 다르게 쓰였다) 내주는 것과 검색의 답은 같다.
+  layout = beside.call(indexed)["data"]
+  indexed_database.restore(bare)
+  [[9, "nothing"], [3, "delta delta alpha"], [1, "alpha beta gamma"], [5, "alpha alpha epsilon"], [6, "gamma zeta"]].each { |rowid, body| write.call(rowid, body) }
+  indexed.execute(%(DELETE FROM "notes_index" WHERE rowid = 9))
+  indexed.execute(%(UPDATE "notes_index" SET "tag" = 'auto' WHERE rowid = 6))
+  check.call "같은 행을 다른 경로로 갖게 된 색인은 같은 상태다(딸린 표는 다르게 쓰였어도 내주는 행과 검색의 답이 같다)",
+    indexed_database.snapshot == second_state && beside.call(indexed)["data"] != layout && hits.call(indexed) == second_hits
+  check.call "색인의 설정을 앱이 바꾸면 알아챈다(설정은 걸음마다 되돌리지 않는다)", begin
+    indexed.execute(%(INSERT INTO "notes_index" ("notes_index", "rank") VALUES ('rank', 'bm25(10.0, 1.0)')))
+    indexed_database.snapshot
+    false
+  rescue Proven::Unsupported
+    true
+  end
+  indexed_database.put_back
+  check.call "색인이 있는 데이터베이스는 파일째로 처음 그대로 돌려놓는다(딸린 표까지)",
+    !indexed_store.put_back_by_rows? && [entries_of.call(indexed), beside.call(indexed)] == indexed_found && given_out.call(indexed).empty?
+  indexed_store.close
+  indexed.close
+
+  check.call "글을 스스로 담지 않는 색인은 거부한다(content='', content='다른 표')",
+    unsupported.call("contentless", [%(CREATE VIRTUAL TABLE "ix" USING fts5("body", content = ''))]) &&
+    unsupported.call("external", [
+      %(CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY, "body" text)),
+      %(CREATE VIRTUAL TABLE "ix" USING fts5("body", content = 'notes', content_rowid = 'id'))
+    ])
+  check.call "다른 종류의 가상 테이블은 거부한다(색인의 낱말 목록 fts5vocab)", unsupported.call("vocab", [
+    %(CREATE VIRTUAL TABLE "ix" USING fts5("body")),
+    %(CREATE VIRTUAL TABLE "words" USING fts5vocab("ix", "row"))
+  ])
+  check.call "색인에 딸린 표에 걸린 트리거가 있으면 거부한다", unsupported.call("hooked", [
+    %(CREATE TABLE "seen" ("n" integer)),
+    %(CREATE VIRTUAL TABLE "ix" USING fts5("body")),
+    %(CREATE TRIGGER "peek" AFTER INSERT ON "ix_content" BEGIN INSERT INTO "seen" VALUES (1); END)
+  ])
+  check.call "색인에 딸린 표를 읽거나 쓰는 트리거와 뷰가 있으면 거부한다(색인 자체에 묻고 쓰는 것은 받는다)",
+    unsupported.call("reaching_trigger", [
+      %(CREATE TABLE "seen" ("n" integer)),
+      %(CREATE VIRTUAL TABLE "ix" USING fts5("body")),
+      %(CREATE TRIGGER "peek" AFTER INSERT ON "seen" BEGIN UPDATE "seen" SET "n" = (SELECT count(*) FROM ix_data); END)
+    ]) &&
+    unsupported.call("reaching_view", [
+      %(CREATE VIRTUAL TABLE "ix" USING fts5("body")),
+      %(CREATE VIEW "sizes" AS SELECT "id", "sz" FROM "ix_docsize")
+    ]) &&
+    !unsupported.call("asking_the_index", [
+      %(CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY, "body" text)),
+      %(CREATE VIRTUAL TABLE "ix" USING fts5("body")),
+      %(CREATE TRIGGER "keep" AFTER INSERT ON "notes" BEGIN INSERT INTO "ix" ("rowid", "body") VALUES (NEW."id", NEW."body"); END),
+      %(CREATE VIEW "found" AS SELECT "rowid" FROM "ix" WHERE "ix" MATCH 'alpha')
+    ])
   check.call "WITHOUT ROWID 테이블은 거부한다", unsupported.call("without_rowid", [
     %(CREATE TABLE "a" ("code" varchar PRIMARY KEY, "n" integer) WITHOUT ROWID)
   ])
@@ -944,5 +1297,135 @@ Dir.mktmpdir("proven-engine") do |directory|
   end
   check.call "메모리 DB는 거부한다", refused
 end
+
+# ---- 무작위로 만든 값을 견주는 부분(Proven::Tokens): opaque_tokens를 적은 증명에서, 값을 새로 뽑은 세계가 탐색의 세계와 '그 값들 말고는
+# 같은지'를 이것이 가른다. 느슨하면 거짓 증명이 나오고, 빡빡하면 쓸 수 없다.
+tokens = Proven::Tokens
+fresh = -> { [{}, {}] }
+one, two, three = "5zT7rgaBsZTsKHMoKwxjwi7E", "2Dctcr9gY49BUrdD5LpC9Pv2", "Xy7Qm2LpRt8VbNc4DfGh6JkW"
+check.call "서로 다른 uuid 두 개는 무작위로 만든 값으로 본다",
+           tokens.unlike("0b9e6a8c-52f1-4c0e-9d64-0c5b6f6f0a11", "e3a1f4d2-7b6c-4f1a-8d2e-5a9c3b7d1e42", fresh.call).nil?
+check.call "서로 다른 has_secure_token 값(base58 24자)도 그렇게 본다", tokens.unlike(one, two, fresh.call).nil?
+check.call "bcrypt 다이제스트(솔트가 다르다)도 그렇게 본다",
+           tokens.unlike("$2a$04$HOJQjNHRgVPL762I002Dgebm5xa7KqX0fDsmDJVcp1bHyH3Pqk3Wm",
+                         "$2a$04$idpCCJTU5YN8A1zm9NDQaul/bV6SUo2hkRkTPrl5yU8R1NFh5pZ2a", fresh.call).nil?
+check.call "16진수 여섯 자리는 짧아서 받지 않는다", tokens.unlike("a3f09c", "5be117", fresh.call)&.first == :short
+check.call "숫자 여섯 자리(인증 코드)는 짧아서 받지 않는다", tokens.unlike("482913", "730155", fresh.call)&.first == :short
+check.call "숫자 열네 자리도 받지 않고, 열다섯 자리부터 받는다",
+           tokens.unlike("48291373015502", "73015548291377", fresh.call)&.first == :short &&
+           tokens.unlike("482913730155021", "730155482913779", fresh.call).nil?
+check.call "16진수는 열두 자리부터 받는다",
+           tokens.unlike("a3f09c5be11", "5be117a3f09", fresh.call)&.first == :short && tokens.unlike("a3f09c5be117", "5be117a3f09c", fresh.call).nil?
+check.call "길이가 다른 두 글은 받지 않는다", tokens.unlike("#{one}a", one, fresh.call)&.first == :other
+check.call "수가 달라진 것은 받지 않는다", tokens.unlike([1, 196], [1, 178], fresh.call)&.first == :other
+check.call "true가 1이 된 것은 받지 않는다", tokens.unlike([true], [1], fresh.call)&.first == :other
+check.call "한 값은 어디에 나오든 같은 짝이어야 한다", tokens.unlike([one, [one]], [two, [two]], fresh.call).nil?
+check.call "한 값이던 것이 서로 다른 두 값이 되면 받지 않는다", tokens.unlike([one, one], [two, three], fresh.call)&.first == :paired
+check.call "서로 다른 두 값이던 것이 한 값이 되면 받지 않는다", tokens.unlike([one, three], [two, two], fresh.call)&.first == :paired
+kept = fresh.call
+tokens.unlike(one, two, kept)
+check.call "맺은 짝은 다음 비교로 이어진다", tokens.unlike({ "token" => one }, { "token" => two }, kept).nil? && tokens.unlike(one, three, kept)&.first == :paired
+check.call "글 속에 든 값은 달라진 부분만 본다", tokens.values("링크 #{one} 를 열었다", "링크 #{two} 를 열었다").first == [one, two]
+check.call "우연히 같은 글자로 시작하고 끝나는 두 값도 통째로 본다",
+           tokens.values("5#{one[1..-2]}E", "5#{two[1..-2]}E").first == ["5#{one[1..-2]}E", "5#{two[1..-2]}E"]
+check.call "해시의 키가 다르면 받지 않는다", tokens.unlike({ one => 1 }, { two => 1 }, fresh.call)&.first == :other
+# 글 속에서는 값마다 따로 본다: 값은 토큰에 쓰이지 않는 글자(따옴표, 쉼표, 빈칸)에서 끝난다.
+whole = ->(pairs) { pairs.first.select { |told, _| told.is_a?(String) } }
+kept = fresh.call
+check.call "한 글에 나란히 든 두 값은 저마다 짝을 맺는다",
+           tokens.unlike(%({"a":"#{one}","b":"#{three}"}), %({"a":"#{two}","b":"#{one}"}), kept).nil? && whole.call(kept) == { one => two, three => one } &&
+           tokens.unlike(three, two, kept)&.first == :paired
+check.call "나란히 든 짧은 코드 둘은 긴 값 하나로 치지 않는다(사이에 무엇이 있든)",
+           tokens.unlike(%({"a":"482913","b":"730155"}), %({"a":"118822","b":"993344"}), fresh.call)&.first == :short &&
+           tokens.unlike("482913 730155 118822", "993344 556677 001122", fresh.call)&.first == :short &&
+           tokens.unlike("482913-730155", "118822-993344", fresh.call)&.first == :short
+check.call "긴 값 옆의 짧은 코드가 달라진 것도 받지 않는다",
+           tokens.unlike(%({"code":"482913","token":"#{one}"}), %({"code":"730155","token":"#{two}"}), fresh.call)&.first == :short
+check.call "토큰의 글자로 적히지 않은 글이 달라진 것은 무작위로 만든 값으로 치지 않는다",
+           tokens.unlike("Lucky you!", "No luck...", fresh.call)&.first == :plain && tokens.unlike("Home sweet", "Vault room", fresh.call)&.first == :plain &&
+           tokens.unlike("김민수 님에게 보냄", "이영희 님에게 보냄", fresh.call)&.first == :plain
+# 값이 얼마나 알려 주는지는 달라진 부분만으로 센다: 둘레의 글(주소, 붙여 쓴 낱말)은 보태지 않는다.
+check.call "주소 끝에 붙은 짧은 코드는 주소의 글자로 길어지지 않는다",
+           tokens.unlike("https://x.test/join/Ab3xY9", "https://x.test/join/Zk9qLm", fresh.call)&.first == :short &&
+           tokens.unlike("/verify/482913", "/verify/730155", fresh.call)&.first == :short
+check.call "낱말에 붙여 쓴 짧은 코드와 끝이 우연히 같은 긴 값은 이 한 번으로는 가릴 수 없다고 한다(다른 바이트로 다시 뽑아 가린다)",
+           tokens.unlike("userx7k2p9", "userm3q8z1", fresh.call)&.first == :edge &&
+           tokens.unlike("a3f09c5be117", "a7e21d90cc4b", fresh.call)&.first == :edge && tokens.unlike("a3f09c5be117", "5be117a3f09c", fresh.call).nil?
+# 값은 두 가지로 알아본다: 같은 알파벳으로 이어진 데까지 넓힌 것과, 글자와 숫자로 이어진 데까지만 넓힌 것.
+kept = fresh.call
+check.call "주소 끝에 든 값은 제 열에 선 그 값과 같은 값이다: 다른 레코드의 값으로 이어지는 주소는 받지 않는다",
+           tokens.unlike(one, two, kept).nil? && tokens.unlike("https://x.test/links/#{one}?v=2", "https://x.test/links/#{two}?v=2", kept).nil? &&
+           whole.call(kept) == { one => two, "//x.test/links/#{one}" => "//x.test/links/#{two}" } &&
+           tokens.unlike("https://x.test/links/#{one}", "https://x.test/links/#{three}", [kept[0].dup, kept[1].dup])&.first == :paired &&
+           tokens.unlike("gid://app/Folder/#{one}", "gid://app/Folder/#{three}", [kept[0].dup, kept[1].dup])&.first == :paired &&
+           tokens.unlike("https://x.test/a/#{one}?sig=#{three}", "https://x.test/a/#{two}?sig=#{one}", [kept[0].dup, kept[1].dup]).nil?
+v7 = %w[0191a2b3-c4d5-7aaa-8bbb-cccccccccccc 0191a2b3-c4d5-7ddd-9eee-ffffffffffff 0191a2b3-c4d5-7123-a456-0123456789ab]
+kept = fresh.call
+check.call "앞부분(같은 초)이 같은 UUID도 통째로 짝을 맺고, 주소에 든 것은 그 값으로 알아본다",
+           tokens.unlike(v7[0], v7[1], kept).nil? && whole.call(kept) == { v7[0] => v7[1] } &&
+           tokens.unlike(v7[0], v7[2], [kept[0].dup, kept[1].dup])&.first == :paired &&
+           tokens.unlike("0291a2b3-c4d5-7aaa-8bbb-cccccccccccc", v7[1], [kept[0].dup, kept[1].dup])&.first == :paired &&
+           tokens.unlike("/folders/#{v7[0]}", "/folders/#{v7[2]}", [kept[0].dup, kept[1].dup])&.first == :paired &&
+           tokens.unlike("/folders/#{v7[0]}", "/folders/#{v7[1]}", kept).nil?
+# Rails가 암호화해 적은 값(Active Record 암호화): 내용이 짧으면 암호문의 내용 부분도 짧지만, 통째로 한 값이다.
+sealed = ->(payload, iv, tag) { %({"p":"#{payload}","h":{"iv":"#{iv}","at":"#{tag}"}}) }
+kept = fresh.call
+check.call "Rails가 암호화해 적은 값은 통째로 한 값이다(짧은 내용의 암호문도)",
+           tokens.unlike(sealed.call("MQ==", "q83vEjRWeJASNFZ4", "AAECAwQFBgcICQoLDA0ODw=="),
+                         sealed.call("Zw==", "kBvN3xYt8Lq2WmPz", "ERITFBUWFxgZGhscHR4fIA=="), kept).nil? &&
+           kept.first.size == 1 && kept.first.keys.all?(String) &&
+           tokens.unlike(%({"p":"MQ==","q":"q83vEjRWeJASNFZ4"}), %({"p":"Zw==","q":"kBvN3xYt8Lq2WmPz"}), fresh.call)&.first == :short
+# 글자가 아닌 바이트(16바이트로 적은 UUID)는 값 전체가 짝의 단위다: 달라진 부분은 견주는 상대에 따라 한 바이트 뒤에서 시작하기도 한다.
+bytes = ->(hex) { [hex].pack("H*") }
+kept_a = bytes.call("01a2a5873ba87111aabbccddeeff0011")
+anew_a = bytes.call("01a2a5873ba872229988776655443322")
+anew_b = bytes.call("01a2a5873ba87133a1b2c3d4e5f60718") # 일곱째 바이트까지 kept_a와 같다
+kept = fresh.call
+check.call "바이트로 적힌 값은 통째로 짝을 맺는다: 다른 값과 앞부분이 우연히 같아도 이미 짝이 있는 값으로 알아본다",
+           kept_a.encoding == Encoding::BINARY && tokens.unlike(kept_a, anew_a, kept).nil? && kept.first == { kept_a => anew_a } &&
+           tokens.unlike(kept_a, anew_b, kept)&.first == :paired && tokens.unlike([kept_a, kept_a], [anew_a, anew_a], kept).nil?
+check.call "바이트로 적힌 값도 달라진 부분이 짧으면 받지 않는다",
+           tokens.unlike(bytes.call("01a2a5873ba87111aabbccddeeff0011"), bytes.call("01a2a5873ba87111aabbccddeeff9922"), fresh.call)&.first == :edge &&
+           tokens.unlike(bytes.call("01a2a587"), bytes.call("01a29922"), fresh.call)&.first == :short
+kept = fresh.call
+tokens.unlike([one, "https://x.test/links/#{three}"], [two, "https://x.test/links/#{one}"], kept)
+check.call "값은 두 가지로 알아보아도 한 번만 센다", tokens.count(kept) == 2 && kept.first.size == 4
+check.call "다른 실행의 걸음을 따라 밟을 때는 끝이 우연히 같은 값도 그 자리에 새로 뽑힌 값으로 본다(짧은 값은 아니다)",
+           tokens.anew?(one, two) && tokens.anew?("a3f09c5be117", "a7e21d90cc4b") && !tokens.anew?("a3f09c", "5be117") && !tokens.anew?("Home", "Away")
+jobs = ->(code) { [["job", { "arguments" => [code] }]] }
+check.call "순서 없이 견줄 때도(기다리는 작업) 끝이 우연히 같은 값은 다시 뽑아 보라고 한다",
+           tokens.unlike_in_any_order(jobs.call("a3f09c5be117"), jobs.call("a7e21d90cc4b"), fresh.call)&.first == :edge &&
+           tokens.unlike_in_any_order(jobs.call("a3f09c"), jobs.call("5be117"), fresh.call)&.first == :other
+# 평범한 객체(클래스와 인스턴스 변수가 전부인 것) 안도 들여다본다: 앱이 작업에 넘기는 GlobalID 같은 것.
+class ProvenHandle
+  def initialize(path, kind = "gid") = (@path, @kind = path, kind)
+end
+class ProvenOtherHandle < ProvenHandle; end
+class ProvenLabel < String
+  def initialize(text, note) = (super(text); @note = note)
+end
+check.call "평범한 객체는 안을 들여다본다: 같은 클래스이고 인스턴스 변수의 값이 무작위로 만든 값만 다르면 받는다",
+           tokens.unlike({ "account" => ProvenHandle.new("/Account/#{one}") }, { "account" => ProvenHandle.new("/Account/#{two}") }, fresh.call).nil?
+check.call "객체 안의 값도 바깥의 값과 같은 짝이어야 한다",
+           tokens.unlike([one, ProvenHandle.new("Account #{one}")], [two, ProvenHandle.new("Account #{two}")], fresh.call).nil? &&
+           tokens.unlike([one, ProvenHandle.new("Account #{one}")], [two, ProvenHandle.new("Account #{three}")], fresh.call)&.first == :paired
+check.call "객체의 클래스가 다르거나, 무작위로 만든 값이 아닌 것이 다르거나, 변수의 이름이 다르면 받지 않는다", begin
+  bare = ProvenHandle.new("/Account/#{two}")
+  bare.remove_instance_variable(:@kind)
+  tokens.unlike(ProvenHandle.new("/Account/#{one}"), ProvenOtherHandle.new("/Account/#{two}"), fresh.call)&.first == :other &&
+    tokens.unlike(ProvenHandle.new("/Account/#{one}"), ProvenHandle.new("/Account/#{two}", "other"), fresh.call)&.first == :other &&
+    tokens.unlike(ProvenHandle.new("/Account/#{one}"), bare, fresh.call)&.first == :other
+end
+check.call "평범한 객체가 아닌 것은 들여다보지 않는다: 변수를 가진 문자열(그 글자는 변수에 없다), 스스로 적는 객체, 적을 수 없는 객체",
+           tokens.unlike(ProvenLabel.new(one, "n"), ProvenLabel.new(two, "n"), fresh.call)&.first == :other &&
+           tokens.unlike(Time.at(1), Time.at(2), fresh.call)&.first == :other &&
+           tokens.unlike(-> { one }, -> { two }, fresh.call)&.first == :other
+passed = []
+tokens.unlike([["a", one], ["b", "같은 글"]], [["a", two], ["b", "같은 글"]], fresh.call, [], passed)
+check.call "받아 준 값이 어디에 있었는지 알려 준다", passed == [[[0, 1], one, two]]
+check.call "순서가 없는 목록(기다리는 작업)은 짝이 맞는 것끼리 견준다",
+           tokens.unlike_in_any_order([["open", one], ["open", three]], [["open", two], ["open", three.reverse]], fresh.call).nil? &&
+           tokens.unlike_in_any_order([["open", one], ["open", one]], [["open", two], ["open", three]], fresh.call)&.first == :other &&
+           tokens.unlike_in_any_order([["open", one]], [["shut", two]], fresh.call)&.first == :other
 
 puts "#{checks} checks passed"

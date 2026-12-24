@@ -2,6 +2,7 @@
 
 require "date"
 require "timeout"
+require "rbconfig"
 require "proven/doors"
 
 module Proven
@@ -34,6 +35,12 @@ module Proven
     LIMIT = 900_000
 
     NONE = [].freeze
+
+    # The gems Rails is made of.
+    FRAMEWORK = %w[
+      activesupport activemodel activerecord actionview actionpack activejob actionmailer actioncable activestorage
+      actionmailbox actiontext railties
+    ].freeze
 
     # Where Active Support asks the clock on behalf of whoever called it:
     # Time.current, Date.current, Time.zone.now, 2.days.ago.
@@ -88,6 +95,209 @@ module Proven
 
         now = @keeping ? @keeping.now.to_r : SYSTEM.call(::Process::CLOCK_REALTIME).to_r
         [1, 1_000, 1_000_000, 1_000_000_000].any? { |unit| (number - now * unit).abs <= Timeline::HORIZON * unit }
+      end
+
+      # Rails' event reporter (Rails.event, from Rails 8.1 on) stamps every event
+      # it hands on with the operating system's time of day. Whom does the stamp
+      # that is being taken at +frame+ reach, besides the framework's own log
+      # subscribers - which write a line to the log and make nothing of the stamp?
+      # Nobody (nil): then the reading is of the logger's kind - how often it
+      # happens follows from the log level, and what was read reaches nothing of
+      # the app. Anybody else - the app's own subscriber, a gem's, a log
+      # subscriber of the framework's that somebody has put a method of their own
+      # into - is code that may well keep the stamp, and the reading is noted like
+      # every other one (see asked_the_system); who it is is said: [kind, name,
+      # place], the kind being :subscriber, :patched (a log subscriber of the
+      # framework's with somebody else's method in it), :filter (the block a
+      # subscriber was registered with) or :unknown.
+      #
+      # Who is handed this event is asked of the reporter at work (see
+      # watch_reporters): those its filters have chosen for the event, where the
+      # reporter chooses before it stamps (Rails 8.2: they are in its hands by
+      # then); everyone subscribed to it, and every filter, where it stamps first
+      # and hands the stamped event to the filters (Rails 8.1). Where the
+      # reporter at work is not known - the stamp is not taken where an event is
+      # handed on, or it was not being followed yet - everyone subscribed to any
+      # reporter there is counts.
+      def stamped_for(frame)
+        return UNKNOWN unless defined?(::ActiveSupport::EventReporter)
+
+        watch_reporters
+        reporter, binding = Thread.current[:proven_reporters]&.last
+        return @reporters.filter_map { |known| subscribed_besides(known) }.first unless reporter && frame.base_label == "notify"
+        return subscribed_besides(reporter) unless binding.local_variable_defined?(:subscribers)
+
+        chosen = binding.local_variable_get(:subscribers)
+        return UNKNOWN unless chosen.is_a?(Array)
+
+        chosen.filter_map { |subscriber| somebody_elses(subscriber) }.first
+      end
+
+      # Follows the event reporters from here on (once per process): which ones
+      # there are, and which one is handing on an event right now - in every
+      # fiber, the reporters that are in the middle of it, the innermost last,
+      # each with the frame it is doing it in (the frame says whom the event has
+      # been chosen for). Followed by tracing the one method that hands an event
+      # on, not by a door there: the method looks at who called it, and a door
+      # would stand in between.
+      def watch_reporters
+        return if @reporters
+
+        @reporters = ObjectSpace.each_object(::ActiveSupport::EventReporter).to_a
+        Doors.stand(::ActiveSupport::EventReporter, :initialize, "::Proven::Clock.reporter(self)")
+        notify = ::ActiveSupport::EventReporter.instance_method(:notify)
+        notify = notify.super_method while notify && !notify.source_location&.first.to_s.match?(REPORTER)
+        return unless notify
+
+        @following = TracePoint.new(:call, :return) do |trace|
+          at_work = (Thread.current[:proven_reporters] ||= [])
+          trace.event == :call ? at_work.push([trace.self, trace.binding]) : at_work.pop
+        end
+        @following.enable(target: notify)
+      end
+
+      # (called at the door of every event reporter that is made)
+      def reporter(made)
+        @reporters << made if @reporters && @reporters.none? { |known| known.equal?(made) }
+      end
+
+      # The first of those subscribed to +reporter+ - a subscriber, or the filter
+      # it was registered with - that is not the framework's own; nil if there is
+      # none.
+      def subscribed_besides(reporter)
+        entries = reporter.instance_variable_get(:@subscribers)
+        return UNKNOWN unless entries.is_a?(Array)
+
+        entries.filter_map do |entry|
+          next UNKNOWN unless entry.is_a?(Hash)
+
+          somebody_elses(entry[:subscriber]) ||
+            (entry[:filter] && !frameworks_own?(entry[:filter]) ? [:filter, nil, place(entry[:filter])].freeze : nil)
+        end.first
+      end
+
+      # What to call +subscriber+ if it is not one of the framework's own log
+      # subscribers, untouched (nil if it is): its class, and where its emit is -
+      # or, in a log subscriber of the framework's, the method that is not the
+      # framework's.
+      def somebody_elses(subscriber)
+        return nil if frameworks_logger?(subscriber)
+
+        klass = subscriber.class
+        name = klass.name || klass.inspect
+        foreign = @foreign && @foreign[klass]
+        return [:patched, name, foreign].freeze if foreign || (@witnessed && @witnessed[subscriber] == false)
+
+        [:subscriber, name, (place(subscriber.method(:emit)) if subscriber.respond_to?(:emit))].freeze
+      rescue NameError, ArgumentError
+        UNKNOWN
+      end
+
+      # Where +code+ (a block, a method) was written: "file:line".
+      def place(code)
+        code.respond_to?(:source_location) && code.source_location ? code.source_location.join(":") : nil
+      end
+
+      # Is +subscriber+ one of the log subscribers Rails itself comes with: one
+      # of the reporter's log subscribers (ActiveRecord::LogSubscriber and the
+      # like), with nothing of anyone else's in it - the class written in one of
+      # the framework's own gems, and so every method an event passes through on
+      # its way (the class's own, and those of whatever it inherits from, includes
+      # or has had put in front of it, down to where every object's begin; and
+      # none that this one object has for itself)?
+      #
+      # A method can be put into a class at any moment. Every time this is asked
+      # the class's ancestors are looked at again; its methods, one by one, when
+      # the class is first seen or its ancestors have changed - and once more
+      # whenever what the clock has noted is read (see altered_logger).
+      def frameworks_logger?(subscriber)
+        klass = subscriber.class
+        return false unless defined?(::ActiveSupport::EventReporter::LogSubscriber) && klass <= ::ActiveSupport::EventReporter::LogSubscriber
+
+        @loggers ||= {}.compare_by_identity
+        @foreign ||= {}.compare_by_identity
+        @witnessed ||= {}.compare_by_identity
+        ancestors = klass.ancestors
+        known = @loggers[klass]
+        unless known && known.first == ancestors
+          methods = methods_of(klass)
+          written = klass.name && Object.const_source_location(klass.name)
+          foreign = methods.find { |_ancestor, _name, location| !frameworks_file?(location&.first) }
+          @foreign[klass] = foreign && (foreign.last ? foreign.last.join(":") : "#{foreign[0]}##{foreign[1]}")
+          known = @loggers[klass] = [ancestors, methods, frameworks_file?(written&.first) && foreign.nil?]
+        end
+        return false unless known.last
+
+        @witnessed[subscriber] = plain?(subscriber) unless @witnessed.key?(subscriber)
+        @witnessed[subscriber]
+      rescue NameError, ArgumentError
+        false
+      end
+
+      # Every method an object of +klass+ has from its class - the class's own,
+      # public or not, and those of everything it inherits from, includes or has
+      # had put in front of it, down to where every object's begin - with where it
+      # was written: [[owner, name, [file, line]], ...].
+      def methods_of(klass)
+        klass.ancestors.take_while { |ancestor| ancestor != ::Object }.flat_map do |ancestor|
+          (ancestor.instance_methods(false) + ancestor.private_instance_methods(false)).map do |name|
+            [ancestor, name, ancestor.instance_method(name).source_location]
+          end
+        end
+      end
+
+      # Has +object+ nothing but what its class gives it: no method of its own, no
+      # module it was extended with?
+      def plain?(object)
+        own = object.singleton_class
+        own.ancestors.first.equal?(own) && own.ancestors[1].equal?(object.class.ancestors.first) &&
+          own.instance_methods(false).empty? && own.private_instance_methods(false).empty?
+      end
+
+      # (asked whenever what the clock has noted is read) A log subscriber of the
+      # framework's that events were let through to as such, and that has
+      # somebody else's method in it now - put into its class since, or into the
+      # object itself: [kind, name, place] as stamped_for says it; nil if there is
+      # none. (Its methods are gone through one by one here; while events are
+      # handed on, only its ancestors are looked at.)
+      def altered_logger
+        return nil unless @loggers
+
+        @loggers.each do |klass, known|
+          next unless known.last
+
+          known[1] = methods_of(klass)
+          foreign = known[1].find { |_ancestor, _name, location| !frameworks_file?(location&.first) }
+          next unless foreign
+
+          known[2] = false
+          @foreign[klass] = foreign.last ? foreign.last.join(":") : "#{foreign[0]}##{foreign[1]}"
+          return [:patched, klass.name || klass.inspect, @foreign[klass]].freeze
+        end
+        @witnessed.each do |subscriber, plain|
+          next unless plain && !plain?(subscriber)
+
+          @witnessed[subscriber] = false
+          return [:patched, subscriber.class.name || subscriber.class.inspect, nil].freeze
+        end
+        nil
+      rescue NameError, ArgumentError
+        UNKNOWN
+      end
+
+      # Is +filter+ (what a subscriber was registered with, to choose its events)
+      # the framework's own?
+      def frameworks_own?(filter)
+        filter.is_a?(Proc) && frameworks_file?(filter.source_location&.first)
+      end
+
+      # Is the file at +path+ part of one of the gems Rails is made of?
+      def frameworks_file?(path)
+        return false unless path
+
+        homes = (@framework ||= FRAMEWORK.filter_map { |name| Gem.loaded_specs[name]&.full_gem_path }.map { |home| "#{home}/" })
+        full = File.expand_path(path)
+        homes.any? { |home| full.start_with?(home) }
       end
 
       # Puts the doors up (see Doors): once per process, before the app is booted
@@ -246,7 +456,25 @@ module Proven
     # (Process.clock_gettime(Process::CLOCK_REALTIME)), if it did: "file:line".
     # That clock is not this one - nor the one Rails' travel_to moves - and what
     # was done with its answer did not happen in the world this clock keeps.
-    attr_reader :wall
+    #
+    # Read after the events it is about. A stamp Rails' event reporter handed to
+    # one of the framework's own log subscribers was let through; if that
+    # subscriber has had a method put into it since, it may not have been the
+    # framework's own then either, and the stamp counts after all.
+    def wall
+      if @wall.nil? && @stamped && (@reached = Clock.altered_logger)
+        @wall = @stamped.join(":")
+      end
+      @wall
+    end
+
+    # Where it was Rails' event reporter stamping an event: who was handed the
+    # stamp besides the framework's own log subscribers (see Clock.stamped_for).
+    attr_reader :reached
+
+    # Where an id was made that carries the time it was made at (uuid_v7), if one
+    # was: the place in Ruby's library that asked for the time.
+    attr_reader :ids
 
     # Microseconds the clock is ahead when it is started (see set). Anything but 0
     # is for finding out whether the app makes something of the digits of a
@@ -280,6 +508,10 @@ module Proven
     # The second the world began in. (Told by whoever knows it: a process that is
     # put into a state never starts the clock itself.)
     attr_writer :origin
+
+    # The second the search's world began in: a run that is begun later, to see
+    # what another second makes of it, has another origin and the same dawn.
+    attr_writer :dawn
 
     # Something to call that says whether a thread the running block started is
     # still at work (see company?).
@@ -381,13 +613,16 @@ module Proven
     end
 
     # Where the clock stands, and what it knows of the state it stands in:
-    # [base, count, since, own]; +put+ takes it back there.
+    # [base, count, since, own, waited]; +put+ takes it back there. (How many of
+    # its seconds were waited belongs to where it stands: a walk that goes back
+    # to a state it left is back before the seconds it waited after it.)
     def reading
-      [@base, @count, @since, @own].freeze
+      [@base, @count, @since, @own, @waited].freeze
     end
 
     def put(reading)
-      @base, @count, @since, @own = reading
+      @base, @count, @since, @own, waited = reading
+      @waited = waited || 0
       @since ||= @count
       @own ||= NONE
       @peak = @count if @count > @peak
@@ -582,11 +817,45 @@ module Proven
 
     # Process.clock_gettime: the operating system's clock answers as ever. That it
     # was asked is noted.
+    #
+    # One who asks is answered by this clock instead: Ruby's own uuid_v7
+    # (SecureRandom.uuid_v7), which puts the time of day at the front of the id it
+    # makes - to the millisecond, or finer - so that ids sort by when they were
+    # made. It is told the second the world is in, and nothing below it.
+    #
+    # An id is data, and its digits are kept as they are: milliseconds in it would
+    # be another id at every pace the clock is made to keep, and nothing could
+    # tell that this is the same id as before. With the second alone, an id made
+    # after the world has been moved on (travel) sorts after every id made
+    # before, as it does in the app; and ids made in the same second sort by
+    # their random parts - as they do in the app when they are made in the same
+    # millisecond, and not otherwise. Whether the app makes anything of that
+    # order is the proof's assumption about values made of random bytes, and is
+    # put to the test with it (see Tokens): no order of such ids is taken for
+    # granted. The seconds a re-check lets pass between steps, or begins later by
+    # (see wait, dawn=), are no part of it either - they would make other ids of
+    # the same ids.
+    #
+    # The clock is not read for it: how many ids were made says nothing about
+    # which time comes after which.
     def at_clock_gettime(name, _receiver, arguments, _options, _block)
-      if WALL.include?(arguments.first) then asked_the_system(asker(name))
+      if WALL.include?(arguments.first)
+        frame = asker(name)
+        if @probe.nil? && arguments.size <= 2 && (unit = UNITS[arguments.fetch(1, :float_second)]) && stamping_an_id?(frame)
+          @ids ||= "#{frame.absolute_path || frame.path}:#{frame.lineno}"
+          return unit.call(Rational(@base - @waited - (@dawn && @origin ? @origin - @dawn : 0)))
+        end
+
+        asked_the_system(frame)
       elsif STEADY.include?(arguments.first) then timed(asker(name))
       end
       Doors::PASS
+    end
+
+    # Is the one who asks for the time of day at +frame+ Ruby's own uuid_v7?
+    def stamping_an_id?(frame)
+      path = frame&.absolute_path || frame&.path
+      !path.nil? && frame.base_label == "uuid_v7" && path.start_with?(RUBYS_OWN) && path.end_with?("/random/formatter.rb")
     end
 
     # The times of files (File.mtime, File#mtime, File::Stat#mtime, ...): read as
@@ -721,7 +990,11 @@ module Proven
     def asked_the_system(frame)
       path = frame&.absolute_path || frame&.path
       return if @wall || path.nil? || path.match?(WATCHERS)
-
+      if path.match?(REPORTER)
+        @stamped ||= [path, frame.lineno]
+        @reached = Clock.stamped_for(frame)
+        return unless @reached
+      end
       @wall = "#{path}:#{frame.lineno}"
     end
 
@@ -795,6 +1068,23 @@ module Proven
       # Code that asks for the time of day only to compare it with the times of
       # files: Rails' check for changed files, a web server stamping its answer.
       WATCHERS = %r{/active_support/(?:evented_)?file_update_checker\.rb\z|/gems/puma-\d}
+      # Where Ruby keeps its own library.
+      RUBYS_OWN = "#{RbConfig::CONFIG["rubylibdir"]}/"
+      # What Process.clock_gettime makes of a time (a Rational of seconds since
+      # 1970), by the unit it is asked for.
+      UNITS = {
+        float_second: ->(seconds) { seconds.to_f },
+        float_millisecond: ->(seconds) { (seconds * 1_000).to_f },
+        float_microsecond: ->(seconds) { (seconds * 1_000_000).to_f },
+        second: ->(seconds) { seconds.floor },
+        millisecond: ->(seconds) { (seconds * 1_000).floor },
+        microsecond: ->(seconds) { (seconds * 1_000_000).floor },
+        nanosecond: ->(seconds) { (seconds * 1_000_000_000).floor }
+      }.freeze
+      # Whom a stamp reached, where that cannot be said.
+      UNKNOWN = [:unknown, nil, nil].freeze
+      # Where Rails' event reporter stamps an event (see Clock.stamped_for).
+      REPORTER = %r{/active_support/event_reporter\.rb\z}
       # The clocks of the operating system that say how much time has gone by.
       STEADY = %i[
         CLOCK_MONOTONIC CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC_COARSE CLOCK_MONOTONIC_FAST CLOCK_MONOTONIC_PRECISE
@@ -877,6 +1167,7 @@ module Proven
           end
         end
         @watching.enable
+        Clock.watch_reporters if defined?(::ActiveSupport::EventReporter)
         Clock.keeping = self
       end
 

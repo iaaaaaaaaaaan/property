@@ -79,6 +79,68 @@ module Proven
       wait_for_all(census) if census
     end
 
+    # Yields in a child forked from a process that is in the middle of an
+    # execution of the app, and returns what the block returned - or nil, if the
+    # child did not come back with it: the block was refused (an error of
+    # Proven's own), it took longer than +patience+ seconds, the process died.
+    #
+    # Unlike run, this touches nothing of the process that asks. Its connections
+    # to the database stay open, and the execution goes on with them once the
+    # child is gone: closing them and opening new ones would be something the
+    # app's process never went through. The child does not use what it inherits
+    # of them. sqlite3 lets go of every connection it inherited as the child
+    # begins, without closing it (and says so on the error stream - which is
+    # pointed elsewhere for that moment); Active Record forgets its pool; the
+    # engine's own are dropped. What the child needs it opens for itself. It is
+    # there to look, and it is gone before the execution takes its next step.
+    def self.aside(database:, patience:)
+      reader, writer = IO.pipe
+      reader.binmode
+      writer.binmode
+      parent_gone, lifeline = IO.pipe
+      $stdout.flush
+      $stderr.flush
+      errors = $stderr
+      quiet = File.open(File::NULL, "w")
+      pid =
+        begin
+          $stderr = quiet
+          Process.fork do
+            $stderr = errors
+            quiet.close
+            reader.close
+            lifeline.close
+            database.let_go
+            ActiveRecord::Base.connection_handler.clear_all_connections!(:all)
+            work(writer, parent_gone) { yield }
+          ensure
+            exit!(1)
+          end
+        ensure
+          $stderr = errors
+          quiet.close
+        end
+      writer.close
+      parent_gone.close
+
+      payload =
+        if IO.select([reader], nil, nil, patience)
+          begin
+            Marshal.load(reader)
+          rescue EOFError, ArgumentError, TypeError
+            nil
+          end
+        end
+      if payload&.first == :crashed
+        frames = Array(payload[3]).map { |frame| "\n    #{frame}" }.join
+        raise EngineError, "걸음이 이 실행의 세계에서도 나오는지 확인하다가 실패했습니다. 판정은 없습니다.\n  #{payload[1]}: #{payload[2]}#{frames}"
+      end
+      payload&.first == :ok ? payload[1] : nil
+    ensure
+      [reader, writer, parent_gone, lifeline].each { |io| io.close if io && !io.closed? }
+      stop(pid) if pid
+    end
+
     # Returns once no process that was started below this one is left, or sets
     # +lingering+ if that could not be seen within PATIENCE (or the wait was cut
     # short by another signal).

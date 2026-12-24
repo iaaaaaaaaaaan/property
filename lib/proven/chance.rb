@@ -2,6 +2,7 @@
 
 require "securerandom"
 require "proven/doors"
+require "proven/tokens"
 
 module Proven
   # Notices when a number is drawn at random.
@@ -75,7 +76,7 @@ module Proven
         stand(::Random.singleton_class, :random_number) { %w[Random.random_number random_number] }
         # Bytes asked of Ruby's generator are numbers by another name.
         stand(::Random.singleton_class, :bytes) { %w[Random.bytes bytes] }
-        stand(::Random.singleton_class, :urandom) { %w[Random.urandom urandom] }
+        stand(::Random.singleton_class, :urandom, kept: true) { %w[Random.urandom urandom] }
         # A seed drawn at random, and the one Ruby drew for itself when it started.
         stand(::Random.singleton_class, :new_seed) { %w[Random.new_seed new_seed] }
         stand(::Random.singleton_class, :seed) { %w[Random.seed seed] }
@@ -102,6 +103,13 @@ module Proven
         stand(::Array, :shuffle!) { |_list, _arguments, options| ["shuffle!", "shuffle!", options[:random]] unless seeded?(options[:random]) }
         stand(::SecureRandom.singleton_class, :random_number) { %w[SecureRandom.random_number random_number] }
         stand(::SecureRandom.singleton_class, :rand) { %w[SecureRandom.rand rand] }
+        # The bytes OpenSSL hands out - the salt of a password digest, the IV of an
+        # encrypted value - are nothing an app branches on, and are not reported.
+        # The door is there for a proof that has them kept (see Tokens). (Rails
+        # loads OpenSSL while it boots; here it is loaded a moment earlier, so that
+        # the door stands before anything of the app is read.)
+        require "openssl"
+        Doors.stand(::OpenSSL::Random.singleton_class, :random_bytes, kept(:random_bytes))
         watch_generators_made
         @installed = true
       end
@@ -287,9 +295,20 @@ module Proven
         # given the receiver and what the method was called with, and says what was
         # drawn - what drawn takes - or nil if this call is no draw. Then the method
         # that was there answers.
-        def stand(owner, name, &door)
+        #
+        # +kept+: the door hands out random bytes that a proof may have kept (see
+        # Tokens): while a block of such a proof runs, Tokens says what the answer is.
+        def stand(owner, name, kept: false, &door)
           (@doors ||= []) << door
-          Doors.stand(owner, name, "::Proven::Chance.passed(#{@doors.size - 1}, self, arguments, options)")
+          heard = "::Proven::Chance.passed(#{@doors.size - 1}, self, arguments, options)"
+          heard = "#{heard}\n#{kept(name)}" if kept
+          Doors.stand(owner, name, heard)
+        end
+
+        # What a door that hands out random bytes does on the way (Ruby source, see
+        # Doors.stand) where the bytes are being kept.
+        def kept(name)
+          "return ::Proven::Tokens.draw(arguments.first) { #{Doors.real(name)}(*arguments) } if ::Proven::Tokens.on?"
         end
 
         def watch_generators_made
