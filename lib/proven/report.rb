@@ -108,7 +108,8 @@ module Proven
         end
         if world.stamped_ids
           lines << "               시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음: 시간이 흐른 뒤(travel)에 만든 id는 더 뒤에 오고, " \
-                   "같은 초에 만든 id들의 순서는 무작위 부분이 정한다고 봄(실제로는 같은 밀리초에 만든 id들이 그렇습니다)"
+                   "같은 초에 만든 id들의 순서는 무작위 부분이 정한다고 봄(실제로는 같은 밀리초에 만든 id들이 그렇습니다). " \
+                   "만든 순서가 id의 순서여야 하는 세계라면 만드는 행동에 travel 1.second를 적습니다"
         end
         if world.tokens
           lines << "         가정: 무작위로 만든 값(토큰, 비밀번호의 솔트)은 매번 새롭고 서로 다른 값일 뿐, 앱이 그 내용에 따라 다르게 동작하지 않는다(opaque_tokens)"
@@ -226,9 +227,14 @@ module Proven
                   "첫 번째에는 같은 열에 함께 있는 값들의 크기 순서가 탐색 때와 반대가 되게 뽑았고, 그때 그러지 못한 값의 쌍(상태 " \
                     "#{number(anew[:unturned])}개에서)은 그 뒤의 실행에서 뒤바꿔 뽑았습니다#{again}: #{shown}"
                 else
+                  # (Why a pair stays as it was: all that can be told here is what
+                  # may have kept it so. An id that begins with the time it was made
+                  # at keeps its place among ids of other seconds whatever is drawn.)
+                  kept = "한 걸음이 그런 값을 여럿 만들거나, 값이 다른 열로 옮겨졌습니다"
+                  kept = "한 걸음이 그런 값을 여럿 만들었거나, 값이 다른 열로 옮겨졌거나, 시각을 앞에 담는 id여서 만든 초가 다른 둘의 순서가 뽑기로는 바뀌지 않습니다" if result.world.stamped_ids
                   "첫 번째에는 같은 열에 함께 있는 값들의 크기 순서가 탐색 때와 반대가 되게 뽑으려 했고, 그때 그러지 못한 값의 쌍은 그 뒤의 " \
-                    "실행에서 뒤바꿔 뽑으려 했지만, 이웃한 값의 쌍 #{number(anew[:owed])}개는 끝내 뒤바뀐 순서로 실행해 보지 못했습니다(한 걸음이 그런 " \
-                    "값을 여럿 만들거나, 값이 다른 열로 옮겨졌습니다)#{again}: #{shown.sub("여기서 드러납니다.", "그 쌍들 말고는 여기서 드러납니다.")}"
+                    "실행에서 뒤바꿔 뽑으려 했지만, 이웃한 값의 쌍 #{number(anew[:owed])}개는 끝내 뒤바뀐 순서로 실행해 보지 못했습니다(#{kept})" \
+                    "#{again}: #{shown.sub("여기서 드러납니다.", "그 쌍들 말고는 여기서 드러납니다.")}"
                 end
               lines << "                 (#{order}"
               lines << "                  그 밖에는 다른 값으로 #{times} 해 본 것입니다. 값의 다른 성질 - 어떤 글자로 시작하는지, 셋 이상의 값이 놓이는 다른 순서 - 에 " \

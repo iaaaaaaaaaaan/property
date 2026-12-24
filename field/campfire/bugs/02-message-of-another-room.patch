@@ -1,0 +1,13 @@
+diff --git a/app/controllers/messages_controller.rb b/app/controllers/messages_controller.rb
+index cdf28d4..d3f5f76 100644
+--- a/app/controllers/messages_controller.rb
++++ b/app/controllers/messages_controller.rb
+@@ -63,7 +63,7 @@ class MessagesController < ApplicationController
+ 
+   private
+     def set_message
+-      @message = @room.messages.find(params[:id])
++      @message = Message.find(params[:id])
+     end
+ 
+     def ensure_can_administer

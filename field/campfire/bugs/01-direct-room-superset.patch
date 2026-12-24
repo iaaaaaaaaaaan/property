@@ -1,0 +1,13 @@
+diff --git a/app/models/rooms/direct.rb b/app/models/rooms/direct.rb
+index 320f6c6..f8cf3c8 100644
+--- a/app/models/rooms/direct.rb
++++ b/app/models/rooms/direct.rb
+@@ -17,7 +17,7 @@ class Rooms::Direct < Room
+ 
+         where(id: Membership.where(user_id: user_ids.first).select(:room_id))
+           .joins(:memberships).group(:id)
+-          .having("COUNT(*) = :size AND COUNT(CASE WHEN memberships.user_id IN (:user_ids) THEN 1 END) = :size", size: user_ids.size, user_ids: user_ids)
++          .having("COUNT(CASE WHEN memberships.user_id IN (:user_ids) THEN 1 END) = :size", size: user_ids.size, user_ids: user_ids)
+           .first
+       end
+   end

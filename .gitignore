@@ -7,3 +7,8 @@
 # Left beside a test database only while a run is in progress (or was killed).
 *.proven-original*
 *.proven-lock
+# The apps of the field trial are fetched (field/setup.sh), never kept here.
+/field/*/app*/
+/field/*/work/
+/field/*/logs/
+/field/*/Gemfile.proven.lock

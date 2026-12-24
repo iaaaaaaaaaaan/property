@@ -1,0 +1,13 @@
+diff --git a/app/models/user.rb b/app/models/user.rb
+index c3b9883..5e890cb 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -27,7 +27,7 @@ class User < ApplicationRecord
+   validate :password_challenge_matches, if: :will_save_change_to_credentials?, unless: -> { password_challenge.nil? }
+ 
+   after_create_commit :grant_membership_to_open_rooms
+-  after_update :sign_out_all_sessions, if: :saved_change_to_password_digest?
++  after_update :sign_out_all_sessions, if: -> { saved_change_to_password_digest? && password_challenge.present? }
+ 
+   scope :ordered, -> { order("LOWER(name)") }
+   scope :filtered_by, ->(query) { where("unicode_casefold(name) like unicode_casefold(?)", "%#{query}%") }

@@ -1,0 +1,21 @@
+diff --git a/app/models/room.rb b/app/models/room.rb
+index ab77ff1..cd722ac 100644
+--- a/app/models/room.rb
++++ b/app/models/room.rb
+@@ -50,14 +50,11 @@ class Room < ApplicationRecord
+   # the room's own transaction held the database's write lock, and stopped every other write, until the last one.
+   # An open room is closed first, so that no one who joins the account before the job runs is let in.
+   def destroy_later
+-    room = open? ? becomes!(Rooms::Closed) : self
+-
+     former_member_ids = transaction do
+-      room.save!
+-      room.memberships.pluck(:user_id).tap { room.memberships.delete_all }
++      memberships.pluck(:user_id).tap { memberships.delete_all }
+     end
+ 
+-    Room::DestroyJob.perform_later(room, former_member_ids)
++    Room::DestroyJob.perform_later(self, former_member_ids)
+   end
+ 
+   # Deleting the memberships skips the reset that revoking one does, so the former members get it here, all at once,

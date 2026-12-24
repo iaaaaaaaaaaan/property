@@ -327,7 +327,7 @@ module Proven
         if @candidates.any?
           @stopped ||= "성질이 깨지는 경우가 나와서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
         elsif @problems.any? || beyond_chance?
-          @stopped ||= "문제가 생겨서 탐색을 멈췄습니다(끝까지 보려면 --keep-going)"
+          @stopped ||= "문제가 생겨서 탐색을 멈췄습니다(이 뒤의 걸음에서 성질이 깨지는지까지 보려면 --keep-going)"
         else
           return false
         end

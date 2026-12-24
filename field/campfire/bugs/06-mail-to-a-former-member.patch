@@ -1,0 +1,14 @@
+diff --git a/app/models/user/email_notifiable.rb b/app/models/user/email_notifiable.rb
+index 8fbfd07..fb99df5 100644
+--- a/app/models/user/email_notifiable.rb
++++ b/app/models/user/email_notifiable.rb
+@@ -146,8 +146,7 @@ module User::EmailNotifiable
+       claimed = email_notifications.lock.includes(message: [ :room, :creator, :rich_text_body ]).order(:created_at).to_a
+       email_notifications.where(id: claimed).delete_all
+ 
+-      room_ids = memberships.visible.pluck(:room_id)
+-      claimed.map(&:message).select { it.room_id.in?(room_ids) }
++      claimed.map(&:message)
+     end
+ 
+     def ready_for_email_notifications?

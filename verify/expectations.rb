@@ -1453,6 +1453,11 @@ KEYED_FOLDERS = {
     end
   RUBY
 }.freeze
+# 앱이 "id가 가장 큰 폴더가 가장 나중에 만든 폴더"라고 믿는다(uuid_v7을 쓰는 까닭이 그것이다).
+KEYED_FOLDERS_NEWEST = {
+  file: "app/models/folder.rb",
+  change: ["  # Lets +name+ in.", "  # The folder made last: an id begins with the time it was made at.\n  def self.newest\n    order(:id).last\n  end\n\n  # Lets +name+ in."]
+}.freeze
 # 심은 버그: 이미 들어와 있는 손님을 또 적는다.
 KEYED_FOLDERS_TWICE = {
   file: "app/models/folder.rb",
@@ -3558,6 +3563,26 @@ TRAPS = [
     verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "proved_within_bounds", "폴더의 이름은 겹치지 않는다" => "proved_within_bounds" },
     says: ["가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음"],
     unsaid: ["앱이 그 값의 내용", "? 모름"]
+  },
+  {
+    # uuid_v7의 앞부분은 밀리초다. 실제 앱에서 따로 만든 두 행은 만든 순서대로 놓인다(같은 밀리초에 만든 것만 무작위다). Proven의
+    # 세계에서 id에 담기는 것은 그 세계의 초까지라서, 같은 초에 만든 행들의 순서는 무작위 부분이 정한다: 그 순서에 기대는 앱을
+    # 증명했다고 해도, 반례라고 해도 틀린다.
+    name: "uuid_v7인 id의 순서를 만든 순서로 믿는 앱, 폴더를 같은 초에 둘 만드는 세계: 증명했다고도 반례라고도 하지 않는다",
+    add: KEYED_FOLDERS[:add], changes: [KEYED_FOLDERS[:tables], KEYED_FOLDERS_NEWEST], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["folder_newest_proof.rb"], exit: 2,
+    verdicts: { "가장 나중에 만든 폴더가 맨 뒤에 온다" => "unknown" },
+    # (모름에 이르는 길은 둘이다. 탐색 때 뽑힌 순서가 마침 만든 순서였으면 새로 뽑은 세계에서 답이 달라지고, 아니었으면 탐색에서
+    # 깨져 보인 것이 다시 실행에서 번번이 깨지지는 않는다. 어느 쪽이든 판정은 같다.)
+    says: ["시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음", "만드는 행동에 travel 1.second를 적습니다"],
+    unsaid: ["✘ 반례", "✔ 가정 아래", "✔ 증명됨  가장 나중에"]
+  },
+  {
+    name: "같은 앱, 폴더를 1초씩 떨어뜨려 만드는 세계: id에 담긴 초가 달라 만든 순서대로 놓이고, 가정 아래에서 증명한다",
+    add: KEYED_FOLDERS[:add], changes: [KEYED_FOLDERS[:tables], KEYED_FOLDERS_NEWEST], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["folder_newest_apart_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "가장 나중에 만든 폴더가 맨 뒤에 온다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id여서 만든 초가 다른 둘의 순서가 뽑기로는 바뀌지 않습니다"]
   },
   {
     name: "이미 들어온 손님을 또 적는 버그(심은 버그): 반례로 잡고, 16바이트로 적힌 id를 받는 걸음을 그 실행의 값으로 밟아 재현한다",

@@ -1,0 +1,7 @@
+# The app's own Gemfile, untouched, plus the gem under trial (this repository). Used only to run Proven: see prove.sh.
+# The app's Gemfile and Gemfile.lock stay as they are; field/setup.sh copies the lock beside this file.
+eval_gemfile File.expand_path("#{ENV.fetch("APP", "app")}/Gemfile", __dir__)
+
+group :test do
+  gem "proven", path: File.expand_path("../..", __dir__)
+end
