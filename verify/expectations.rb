@@ -1478,6 +1478,44 @@ KEYED_FOLDERS = {
     end
   RUBY
 }.freeze
+# 내용을 암호화해 적는 쪽지(Active Record 암호화). 암호문에는 쓸 때마다 새로 뽑는 무작위 값(iv)이 들어 있다. 잠근 쪽지는 고쳐 쓸 수 없다.
+SEALED_NOTES = {
+  add: {
+    "app/models/sealed_note.rb" => <<~RUBY
+      # A note whose body is written encrypted. A locked note stays as it is.
+      class SealedNote < ApplicationRecord
+        encrypts :body
+
+        def lock!
+          update!(locked: true)
+        end
+
+        def rewrite!(body)
+          return if locked?
+
+          update!(body: body)
+        end
+      end
+    RUBY
+  },
+  keys: {
+    file: "config/environments/test.rb",
+    change: ["  config.active_support.deprecation = :stderr\n", <<~RUBY.gsub(/^(?=.)/, "  ")]
+      config.active_support.deprecation = :stderr
+      config.active_record.encryption.primary_key = "a-primary-key-for-the-tests-of-this-app"
+      config.active_record.encryption.deterministic_key = "a-deterministic-key-for-the-tests-of-it"
+      config.active_record.encryption.key_derivation_salt = "a-salt-for-the-tests-of-this-app-000000"
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "sealed_notes", force: :cascade do |t|
+      t.text "body", null: false
+      t.boolean "locked", default: false, null: false
+    end
+  RUBY
+}.freeze
+# 심은 버그: 잠겼는지 보지 않고 고쳐 쓴다.
+SEALED_NOTES_UNLOCKED = { file: "app/models/sealed_note.rb", change: ["    return if locked?\n\n", "    # BUG: a locked note is rewritten as well\n"] }.freeze
 # 손님을 들이는 일을 나중에 도는 작업에 맡기는 앱. 작업은 폴더(레코드)를 받는다: 큐에는 폴더의 id가 든 주소(GlobalID)가 적힌다.
 KEYED_FOLDERS_LATER = {
   "app/jobs/folder_invite_job.rb" => <<~RUBY
@@ -3651,6 +3689,23 @@ TRAPS = [
     # (보고서가 가리키는 자리는 폴더 자신의 표다. 같은 id가 손님의 행(folder_guests#1의 folder_id)에도 적혀 있지만 그 자리를 말하지 않는다.)
     says: ["실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 folders#1의 id에 있는 값을 넣습니다"],
     unsaid: ["folder_guests#1의 folder_id에 있는 값을 넣습니다"]
+  },
+  {
+    name: "내용을 암호화해 적는 쪽지(encrypts), 올바른 앱: 쓸 때마다 달라지는 암호문을 통째로 한 값으로 보고, 가정 아래에서 증명한다",
+    add: SEALED_NOTES[:add], changes: [SEALED_NOTES[:keys], SEALED_NOTES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["sealed_note_truth.rb", false],
+    proofs: ["sealed_note_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "잠근 쪽지는 그대로다" => "proved_within_bounds", "쪽지의 내용은 읽힌다" => "proved_within_bounds", "고쳐 쓴 쪽지가 있다" => "proved" },
+    says: ["가정 아래 범위 안에서 증명됨", "무작위로 만든 긴 값"],
+    unsaid: ["? 모름", "너무 짧습니다"]
+  },
+  {
+    name: "같은 앱, 잠근 쪽지도 고쳐 쓰는 버그(심은 버그): 반례로 잡는다",
+    add: SEALED_NOTES[:add], changes: [SEALED_NOTES[:keys], SEALED_NOTES[:tables], SEALED_NOTES_UNLOCKED], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["sealed_note_truth.rb", true],
+    proofs: ["sealed_note_proof.rb"], exit: 1,
+    verdicts: { "잠근 쪽지는 그대로다" => "refuted" },
+    reenact: "sealed_note_trace.rb", refutes: "잠근 쪽지는 그대로다", only_here: true
   },
   {
     name: "손님을 들이는 일을 작업에 맡기는 올바른 앱, 작업은 uuid가 id인 폴더를 받는다(GlobalID): 큐의 작업을 주소 속의 id로 짝지어, 가정 아래에서 증명한다",
