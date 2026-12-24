@@ -1040,6 +1040,8 @@ module Proven
       # is no such thing, and is reported as that.
       def audit_tokens(deadline)
         return true unless @definition.tokens
+        # (First of all, what the values are made of: see audit_asks.)
+        return false unless audit_asks(deadline)
 
         @runtime.fresh_tokens = true
         wanted = ANEW_PASSES.find { |size, _| @transitions.size <= size }&.last || ANEW_BEYOND
@@ -1047,6 +1049,7 @@ module Proven
         redrawn = 0
         became = []
         took = 0
+        seen = {}
         @sighted = {}
         @owed = {}
         wanted.times do |pass|
@@ -1055,9 +1058,12 @@ module Proven
           break if pass >= ANEW_AT_LEAST && elapsed + took > deadline / 2
 
           began = elapsed
-          pairs = [{}, {}]
+          # (What the search's values were the times before is kept: it tells
+          # which of their bytes differ at all - see Tokens.values.)
+          pairs = [seen.dup, {}]
           @images = {}
           counted = world_anew(deadline, pairs, pass.zero?) or return false
+          seen = Tokens.seen(pairs)
           took = elapsed - began
           counts ||= counted.merge(values: Tokens.count(pairs))
           redrawn += counted[:redrawn]
@@ -1065,11 +1071,193 @@ module Proven
         end
         return false unless new_each_time?(became)
 
-        @anew = counts.merge(passes: became.size, redrawn: redrawn, owed: @owed.size)
+        @anew = counts.merge(passes: became.size, redrawn: redrawn, owed: @owed.size, few: @few)
         true
       ensure
         @runtime.fresh_tokens = false
         @images = @sighted = @cells = @owed = @placed = nil
+      end
+
+      # ---- random bytes asked for in small portions --------------------------------
+
+      # For a proof that says opaque_tokens. A value made of random bytes is
+      # unlike every other only if enough of them went into it, however long it
+      # is written: the digest of a four-letter code is one of 65,536. The bytes
+      # are handed out by Proven, so it is known in what portions each step asked
+      # for them (see Tokens.asks) - and a portion that cannot tell Tokens::LEAST
+      # bits (SecureRandom.hex(2), alphanumeric(6)) is no token by itself.
+      #
+      # What becomes of such a portion is tried. Setup, and every step of the
+      # search that was handed one, is taken again from the state the search took
+      # it from: once with the bytes it was handed, and then with a small portion
+      # drawn anew and every other byte as it was. What differs between the two
+      # hangs on that portion.
+      #
+      # A value may hang on several (three times four letters), and then it can
+      # tell what they can between them. So where the small portions of a step
+      # could tell enough between them, each is drawn anew by itself; where they
+      # could not, all at once. A value that hangs on small portions which cannot
+      # tell enough is a problem: it is no value unlike every other, and what the
+      # app does when two of them are the same was not seen.
+      #
+      # That holds whether or not the value hangs on other bytes as well - a
+      # short code that is salted before its digest is taken, or sealed with a
+      # random IV. Such a value is unlike every other; the code inside it is not,
+      # and an app that has the value at all has it to hold a code against.
+      #
+      # Bytes that are drawn anew are the same as before one time in as many as
+      # there are of them. So a portion is drawn anew until something differs, as
+      # often as it takes for that not to happen by chance (FEW_TIMES).
+      #
+      # (What this does not see: a value that was asked for long and then cut -
+      # SecureRandom.hex.first(4) - is found out where it is written as it is
+      # (see Tokens.values), and not behind a digest.)
+      def audit_asks(deadline)
+        @few = { steps: 0, runs: 0 }
+        variants = @variants
+        @variants = nil
+        found = made_of_few(@runtime.setup_script) do |script|
+          @runtime.other_script = script
+          @runtime.start(@instant)
+          [@runtime.drawn, nil]
+        end
+        return few_problem(found, "setup", []) if found
+
+        @transitions.each do |transition|
+          next unless transition.outcome.completed? && small_asks(transition.step.drawn).any?
+          return false if audit_out_of_time?(deadline)
+
+          node = @nodes[transition.from]
+          found = made_of_few(transition.step.drawn) do |script|
+            go(node)
+            @runtime.other_script = script
+            outcome = @runtime.perform(transition.step, weigh: false)
+            outcome.completed? ? [outcome.drawn, nil] : [nil, ending(outcome)]
+          end
+          return few_problem(found, "걸음 #{transition.step}", path_to(node) + [transition.step]) if found
+        end
+        true
+      ensure
+        @runtime.other_script = nil
+        @variants = variants
+      end
+
+      def small_asks(script)
+        Tokens.asks(script).select { |_, bits| bits < Tokens::LEAST }
+      end
+
+      # How often askings are drawn anew before it is said that nothing hangs on
+      # them: until the bytes would have come out the same every time once in
+      # 2**Tokens::LEAST at most.
+      FEW_TIMES = ->(asked) { (Tokens::LEAST.to_f / asked.map { |_, bits| bits }.min).ceil }
+
+      # (see audit_asks) +script+: what setup, or a step, was handed in the
+      # search. The block takes it again with the bytes it is given - those with
+      # nil in their place are drawn anew (see Tokens.draw) - and returns [what
+      # it was handed, nil] or [nil, how it ended otherwise than it should].
+      # Returns nil, or what was found:
+      #
+      #   region:   where the value stands (see Tokens.regions) ...
+      #   laid:     ... in this (see Runtime#laid_out), which is of ...
+      #   snapshot: ... these rows
+      #   asked:    the small askings it hangs on
+      #   alone:    does it hang on nothing else?
+      #   ended:    (in place of a region) how the block ended with other bytes
+      def made_of_few(script)
+        return nil if small_asks(script).empty?
+
+        @few[:steps] += 1
+        given = script
+        taken = lambda do |anew|
+          @few[:runs] += 1
+          gone = anew.flat_map(&:first)
+          drawn, ended = yield(given.each_with_index.map { |(place, bytes, choosing), index| [place, (bytes unless gone.include?(index)), choosing] })
+          drawn ? [@runtime.laid_out(@database.snapshot, @runtime.scene), drawn] : [nil, ended]
+        end
+        # (What it is handed here may be less than it was in the search: a
+        # process that has just begun draws some for itself.)
+        first, given = taken.call([])
+        return { asked: small_asks(script), ended: given } unless first
+
+        snapshot = @database.snapshot
+        few = small_asks(given)
+        enough = ->(asked) { asked.sum { |_, bits| bits } >= Tokens::LEAST }
+        made_of = {}
+        (few.size > 1 && enough.call(few) ? few.map { |asked| [asked] } : [few]).each do |anew|
+          next if anew.empty?
+
+          FEW_TIMES.call(anew).times do
+            ours, drawn = taken.call(anew)
+            return { asked: anew, ended: drawn } unless ours
+
+            regions = Tokens.regions(first, ours)
+            next if regions.empty?
+
+            # (Bytes that were asked for otherwise than before say nothing of
+            # what hangs on these.)
+            told = anew.size > 1 || Tokens.same_but?(given, drawn, anew.first) ? anew : []
+            regions.each { |region| (made_of[region] ||= []).concat(told) }
+            break
+          end
+        end
+        lacking = made_of.reject { |_, asked| enough.call(asked) }
+        return nil if lacking.empty?
+
+        ours, = taken.call(Tokens.asks(given) - few)
+        alone = ours ? lacking.select { |region, _| Tokens.same_at?(first, ours, region) } : {}
+        region, asked = alone.first || lacking.first
+        { region: region, asked: asked.empty? ? few : asked, laid: first, snapshot: snapshot, alone: alone.any? }
+      end
+
+      def few_problem(found, what, path)
+        asked = found[:asked]
+        bits = asked.sum { |_, told| told }
+        portions = asked.group_by { |_, told, by| [asked_at(by), told] }.map do |(at, told), same|
+          "#{at}에서 받은 #{told.floor}비트#{" #{same.size}개" if same.size > 1}"
+        end
+        kinds = bits <= 40 ? "#{with_commas((2**bits).round)}가지 가운데 하나라서" : "#{bits.floor}비트뿐이라서"
+        unless found[:region]
+          problem(:tokens,
+            "#{what}을(를), 조금만 받은 무작위 바이트(#{portions.join(", ")})만 새로 뽑아서 다시 실행했더니 다르게 끝났습니다" \
+            "(이번에는 '#{found[:ended]}'). 그런 값은 #{kinds} 실제 앱에서 두 개가 같을 수 있는데(48비트부터 '다른 어떤 값과도 다른 " \
+            "값'으로 칩니다), 그 값에 따라 걸음이 다르게 끝납니다. #{OPAQUE_BROKEN}",
+            path)
+          return false
+        end
+
+        where, from, upto = found[:region]
+        value = Tokens.dig(found[:laid], where)
+        value = value.b.byteslice(from..upto).force_encoding(value.encoding) if from && value.instance_of?(String)
+        brief = value.inspect
+        brief = "#{brief[0, 41]}..." if brief.size > 44
+        place = @runtime.token_place(Runtime::LAID_OUT[where.first], where.drop(1), found[:snapshot])
+        told =
+          if found[:alone]
+            "이 값은 무작위 바이트 #{bits.floor}비트(#{portions.join(", ")})만으로 정해집니다: 그것만 새로 뽑아 다시 실행하면 이 값이 달라지고, " \
+              "그것은 그대로 두고 나머지 무작위 바이트를 모두 새로 뽑아 다시 실행하면 그대로입니다. #{kinds} 실제 앱에서는 두 값이 겹칠 수 " \
+              "있고(48비트부터 '다른 어떤 값과도 다른 값'으로 칩니다), 겹쳤을 때 일어나는 일은 이 탐색이 보지 않았습니다. 값이 길게 적혀 " \
+              "있더라도(다이제스트, 암호문) 담긴 것은 그만큼입니다."
+          else
+            "이 값에는 조금만 받은 무작위 바이트(#{portions.join(", ")})와 넉넉히 받은 다른 무작위 바이트(솔트, IV, 긴 토큰)가 함께 " \
+              "들어갑니다: 앞의 것만 새로 뽑아도 이 값이 달라지고, 앞의 것은 그대로 두고 나머지를 새로 뽑아도 달라집니다. 값 자체는 다른 " \
+              "값과 겹치지 않겠지만, 그 속에 든 짧은 값(솔트를 쳐서 다이제스트로 만든 코드, 무작위 IV로 암호화한 코드)은 #{kinds} 두 개가 " \
+              "같을 수 있습니다(48비트부터 '다른 어떤 값과도 다른 값'으로 칩니다). 앱이 그 값을 풀거나 다시 계산해서 코드를 견준다면, 두 " \
+              "코드가 같을 때 일어나는 일은 이 탐색이 보지 않았습니다."
+          end
+        problem(:tokens,
+          "#{what}이(가) 남긴 값 가운데 무작위 바이트를 조금만 받아 만든 것이 있습니다. 있는 곳: #{place}(#{brief}). #{told} " \
+          "opaque_tokens의 가정(무작위로 만든 값은 매번 새롭고 다른 어떤 값과도 다르다)을 이 값에는 쓸 수 없어서, 걸음마다 뽑힌 값 " \
+          "하나씩만 본 탐색으로는 모든 경우를 봤다고 말할 수 없습니다.",
+          path)
+        false
+      end
+
+      # (in words) Who asked for the bytes that were handed out at +place+ (see
+      # Tokens.draw).
+      def asked_at(place)
+        root = "#{Rails.root}/"
+        at = place.to_s.split(" < ").first.to_s
+        at.start_with?(root) ? at.delete_prefix(root) : at.split("/").last(3).join("/")
       end
 
       # How often the world is gone through with bytes drawn anew, by the number of
@@ -1294,22 +1482,27 @@ module Proven
       # otherwise left as it comes. In the end the report says how many are still
       # owed: two values that have never been seen in the other order.
       #
-      # It is run again as well - up to EDGES times in a row - where a value
-      # differs in too little to be unlike every other and would differ in enough
-      # if the two did not happen to begin or end alike (see Tokens.values):
-      # other bytes tell which it is. A token that is just long enough comes out
-      # a letter short one time in a few; a short code in the middle of a word
-      # every time.
+      # It is run again as well - up to EDGES times in a row - where too few
+      # bytes of a value differ for it to be unlike every other, and enough of
+      # them could (see Tokens.values): other bytes tell which it is, for a byte
+      # counts that differed in any of those runs. A token that is just long
+      # enough has a letter alike in two runs every other time; a short code in
+      # the middle of a word, or with the day between its halves, has the same
+      # ones alike every time.
       #
       # Returns what the block returned the last time, and leaves the values it
       # found then in @cells.
       def in_reverse(pairs)
         turn = edges = 0
+        seen = {}
         loop do
-          tried = [pairs[0].dup, pairs[1].dup]
+          tried = [pairs[0].merge(seen), pairs[1].dup]
           cells = []
           @edges_left = edges < EDGES
           result = catch(:other_bytes) { yield(tried, cells) }
+          # (What the search's values were this time is kept, whether or not
+          # this time is left standing.)
+          seen.merge!(Tokens.seen(tried))
           if result.equal?(:other_bytes)
             edges += 1
             next
@@ -1339,16 +1532,17 @@ module Proven
         @edges_left = false
       end
 
-      # How often in a row setup, or a step, is taken with other bytes because a
-      # value came out too short at its edges (see in_reverse). Two digits are the
-      # same one time in ten: twelve times in a row is once in a million million.
+      # How often in a row setup, or a step, is taken with other bytes because too
+      # few bytes of a value differed (see in_reverse). A digit is the same in two
+      # runs one time in ten: that it is in twelve more is once in a million
+      # million.
       EDGES = 12
 
-      # (inside in_reverse) Has +trouble+ - what Tokens.unlike found - to do with
-      # nothing but the edges of two values? Then this is run again with other
-      # bytes, while it may.
+      # (inside in_reverse) Is +trouble+ - what Tokens.unlike found - one that
+      # other bytes may clear: two values of which too few bytes differ, and
+      # enough could? Then this is run again with other bytes, while it may.
       def other_bytes?(trouble)
-        throw :other_bytes, :other_bytes if trouble && trouble.first == :edge && @edges_left
+        throw :other_bytes, :other_bytes if trouble && Tokens::OTHER_BYTES.include?(trouble.first) && @edges_left
       end
 
       # Those of +cells+ that should stand the other way round and do not: the
@@ -1374,7 +1568,8 @@ module Proven
       OPAQUE_BROKEN = "무작위로 만든 값 말고 다른 것이 달라졌습니다: 앱이 그 값의 내용(어떤 글자로 시작하는지, 크기 비교, 정렬 순서, 잘라 쓴 일부)에 " \
         "따라 다르게 동작합니다. opaque_tokens의 가정이 이 앱에서는 성립하지 않아서, 걸음마다 뽑힌 값 하나씩만 본 탐색으로는 모든 경우를 " \
         "봤다고 말할 수 없습니다."
-      SHORT_TOKEN = "달라진 부분이 너무 짧습니다(숫자로만 된 값은 15자리, 16진수는 12자리, 소문자나 대문자 한 가지와 숫자로 된 값은 10자리, " \
+      SHORT_TOKEN = "실행마다 달라지는 글자가 너무 적습니다(달라지는 글자만 셉니다: 값의 앞뒤나 가운데에 늘 같은 글자 - 날짜, 낱말 - 가 " \
+        "있어도 그것은 세지 않습니다. 숫자로만 된 값은 15자리, 16진수는 12자리, 소문자나 대문자 한 가지와 숫자로 된 값은 10자리, " \
         "대소문자가 섞인 값은 8자리부터 받습니다). " \
         "짧은 무작위 값(인증 코드, 토큰의 앞 몇 글자)은 실제 앱에서 서로 겹칠 수 있어서 '매번 새롭고 다른 어떤 값과도 다른 값'으로 칠 수 " \
         "없고, 겹쳤을 때 일어나는 일은 이 탐색이 보지 않았습니다."
@@ -1469,7 +1664,7 @@ module Proven
         case why
         when :clock then "시계가 선 초가 달랐습니다. #{OPAQUE_BROKEN}"
         when :order then "같은 초 안에 있는 시각들의 앞뒤 순서가 달랐습니다. #{OPAQUE_BROKEN}"
-        when :short, :edge then "#{told}#{SHORT_TOKEN}"
+        when :short, :edge, :narrow then "#{told}#{SHORT_TOKEN}"
         when :paired then "#{told}#{PAIRED_TOKEN}"
         when :plain then "#{told}#{PLAIN_TEXT}"
         else "#{told}#{OPAQUE_BROKEN}"

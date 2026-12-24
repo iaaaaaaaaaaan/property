@@ -1340,11 +1340,15 @@ check.call "bcrypt 다이제스트(솔트가 다르다)도 그렇게 본다",
                          "$2a$04$idpCCJTU5YN8A1zm9NDQaul/bV6SUo2hkRkTPrl5yU8R1NFh5pZ2a", fresh.call).nil?
 check.call "16진수 여섯 자리는 짧아서 받지 않는다", tokens.unlike("a3f09c", "5be117", fresh.call)&.first == :short
 check.call "숫자 여섯 자리(인증 코드)는 짧아서 받지 않는다", tokens.unlike("482913", "730155", fresh.call)&.first == :short
+# (:narrow - 글자가 우연히 모두 숫자, 모두 16진수였다면 충분했을 값: 다른 바이트로 다시 뽑아 가린다. 몇 번을 뽑아도 그대로면 짧은 값이다.)
 check.call "숫자 열네 자리도 받지 않고, 열다섯 자리부터 받는다",
-           tokens.unlike("48291373015502", "73015548291377", fresh.call)&.first == :short &&
+           tokens.unlike("48291373015502", "73015548291377", fresh.call)&.first == :narrow &&
            tokens.unlike("482913730155021", "730155482913779", fresh.call).nil?
 check.call "16진수는 열두 자리부터 받는다",
-           tokens.unlike("a3f09c5be11", "5be117a3f09", fresh.call)&.first == :short && tokens.unlike("a3f09c5be117", "5be117a3f09c", fresh.call).nil?
+           tokens.unlike("a3f09c5be11", "5be117a3f09", fresh.call)&.first == :narrow && tokens.unlike("a3f09c5be117", "5be117a3f09c", fresh.call).nil?
+kept = fresh.call
+check.call "숫자뿐인 값은 다른 실행의 값을 몇 개 더 보아도 숫자의 무게로만 센다",
+           %w[73015548291377 11882299334455 90817263544536 55443322119900].all? { |other| tokens.unlike("48291373015502", other, kept)&.first == :narrow }
 check.call "길이가 다른 두 글은 받지 않는다", tokens.unlike("#{one}a", one, fresh.call)&.first == :other
 check.call "수가 달라진 것은 받지 않는다", tokens.unlike([1, 196], [1, 178], fresh.call)&.first == :other
 check.call "true가 1이 된 것은 받지 않는다", tokens.unlike([true], [1], fresh.call)&.first == :other
@@ -1360,6 +1364,7 @@ check.call "우연히 같은 글자로 시작하고 끝나는 두 값도 통째�
 check.call "해시의 키가 다르면 받지 않는다", tokens.unlike({ one => 1 }, { two => 1 }, fresh.call)&.first == :other
 # 글 속에서는 값마다 따로 본다: 값은 토큰에 쓰이지 않는 글자(따옴표, 쉼표, 빈칸)에서 끝난다.
 whole = ->(pairs) { pairs.first.select { |told, _| told.is_a?(String) } }
+kinds = ->(pairs) { pairs.first.keys.map { |key| key.is_a?(String) ? :whole : key.first }.tally }
 kept = fresh.call
 check.call "한 글에 나란히 든 두 값은 저마다 짝을 맺는다",
            tokens.unlike(%({"a":"#{one}","b":"#{three}"}), %({"a":"#{two}","b":"#{one}"}), kept).nil? && whole.call(kept) == { one => two, three => one } &&
@@ -1367,7 +1372,7 @@ check.call "한 글에 나란히 든 두 값은 저마다 짝을 맺는다",
 check.call "나란히 든 짧은 코드 둘은 긴 값 하나로 치지 않는다(사이에 무엇이 있든)",
            tokens.unlike(%({"a":"482913","b":"730155"}), %({"a":"118822","b":"993344"}), fresh.call)&.first == :short &&
            tokens.unlike("482913 730155 118822", "993344 556677 001122", fresh.call)&.first == :short &&
-           tokens.unlike("482913-730155", "118822-993344", fresh.call)&.first == :short
+           tokens.unlike("482913-730155", "118822-993344", fresh.call)&.first == :narrow
 check.call "긴 값 옆의 짧은 코드가 달라진 것도 받지 않는다",
            tokens.unlike(%({"code":"482913","token":"#{one}"}), %({"code":"730155","token":"#{two}"}), fresh.call)&.first == :short
 check.call "토큰의 글자로 적히지 않은 글이 달라진 것은 무작위로 만든 값으로 치지 않는다",
@@ -1402,7 +1407,7 @@ kept = fresh.call
 check.call "Rails가 암호화해 적은 값은 통째로 한 값이다(짧은 내용의 암호문도)",
            tokens.unlike(sealed.call("MQ==", "q83vEjRWeJASNFZ4", "AAECAwQFBgcICQoLDA0ODw=="),
                          sealed.call("Zw==", "kBvN3xYt8Lq2WmPz", "ERITFBUWFxgZGhscHR4fIA=="), kept).nil? &&
-           kept.first.size == 1 && kept.first.keys.all?(String) &&
+           kinds.call(kept) == { seen: 1, whole: 1 } &&
            tokens.unlike(%({"p":"MQ==","q":"q83vEjRWeJASNFZ4"}), %({"p":"Zw==","q":"kBvN3xYt8Lq2WmPz"}), fresh.call)&.first == :short
 # 글자가 아닌 바이트(16바이트로 적은 UUID)는 값 전체가 짝의 단위다: 달라진 부분은 견주는 상대에 따라 한 바이트 뒤에서 시작하기도 한다.
 bytes = ->(hex) { [hex].pack("H*") }
@@ -1411,16 +1416,80 @@ anew_a = bytes.call("01a2a5873ba872229988776655443322")
 anew_b = bytes.call("01a2a5873ba87133a1b2c3d4e5f60718") # 일곱째 바이트까지 kept_a와 같다
 kept = fresh.call
 check.call "바이트로 적힌 값은 통째로 짝을 맺는다: 다른 값과 앞부분이 우연히 같아도 이미 짝이 있는 값으로 알아본다",
-           kept_a.encoding == Encoding::BINARY && tokens.unlike(kept_a, anew_a, kept).nil? && kept.first == { kept_a => anew_a } &&
+           kept_a.encoding == Encoding::BINARY && tokens.unlike(kept_a, anew_a, kept).nil? && whole.call(kept) == { kept_a => anew_a } &&
            tokens.unlike(kept_a, anew_b, kept)&.first == :paired && tokens.unlike([kept_a, kept_a], [anew_a, anew_a], kept).nil?
 check.call "바이트로 적힌 값도 달라진 부분이 짧으면 받지 않는다",
            tokens.unlike(bytes.call("01a2a5873ba87111aabbccddeeff0011"), bytes.call("01a2a5873ba87111aabbccddeeff9922"), fresh.call)&.first == :edge &&
            tokens.unlike(bytes.call("01a2a587"), bytes.call("01a29922"), fresh.call)&.first == :short
 kept = fresh.call
 tokens.unlike([one, "https://x.test/links/#{three}"], [two, "https://x.test/links/#{one}"], kept)
-check.call "값은 두 가지로 알아보아도 한 번만 센다", tokens.count(kept) == 2 && kept.first.size == 4
+check.call "값은 여러 가지로 알아보아도 한 번만 센다", tokens.count(kept) == 2 && kinds.call(kept) == { seen: 2, whole: 2, part: 2, core: 2 }
 check.call "다른 실행의 걸음을 따라 밟을 때는 끝이 우연히 같은 값도 그 자리에 새로 뽑힌 값으로 본다(짧은 값은 아니다)",
            tokens.anew?(one, two) && tokens.anew?("a3f09c5be117", "a7e21d90cc4b") && !tokens.anew?("a3f09c", "5be117") && !tokens.anew?("Home", "Away")
+# 값이 얼마나 알려 주는지는 실행마다 달라지는 글자만으로 센다: 가운데에 늘 같은 글자가 있어도 그것은 세지 않는다.
+kept = fresh.call
+check.call "가운데에 날짜나 낱말이 든 짧은 코드는 다른 실행의 값을 몇 개 보아도 받지 않는다(달라지는 글자는 넷뿐이다)",
+           %w[c320261224d4 e520261224f6 0720261224a8 1920261224cb].all? { |other| tokens.unlike("a120261224b2", other, kept)&.first == :edge } &&
+           %w[c3voucherd4 e5voucherf6 07vouchera8].all? { |other| tokens.unlike("a1voucherb2", other, fresh.call)&.first == :edge }
+kept = fresh.call
+check.call "딱 열두 자리인 값은 한 번 견줘 글자 하나가 우연히 같아도, 다른 실행의 값에서 달라진 글자를 모아 받는다",
+           tokens.unlike("a3f09c5be117", "a7e21d90cc4b", kept)&.first == :edge && tokens.unlike("a3f09c5be117", "17e21d90cc47", kept).nil? &&
+           tokens.unlike("a3f09c5be117", "17e21d90cc47", fresh.call)&.first == :edge
+kept = fresh.call
+tokens.unlike("a3f09c5be117", "a7e21d90cc4b", kept)
+check.call "모은 것은 짝 표에 담겨 있고(seen), 그것만 꺼내 다음 판으로 넘길 수 있다",
+           tokens.seen(kept) == { [:seen, "a3f09c5be117"] => ["a7e21d90cc4b"] } && whole.call(kept).empty? &&
+           tokens.unlike("a3f09c5be117", "17e21d90cc47", [tokens.seen(kept).dup, {}]).nil?
+# 무작위 바이트를 받은 묶음(요청): 값이 길게 적혀 있어도(다이제스트, 암호문) 담긴 것은 받은 바이트만큼이다.
+Proven::Chance.install
+handed = lambda do |script = nil, &block|
+  tokens.begin(script)
+  made = block.call
+  [made, tokens.finish]
+end
+asked = ->(&block) { tokens.asks(handed.call(&block).last).map { |_, bits, _| bits.floor } }
+check.call "한 번에 받은 바이트는 그 비트 수만큼의 요청 하나다(hex(2) 16비트, uuid 128비트)",
+           asked.call { SecureRandom.hex(2) } == [16] && asked.call { SecureRandom.uuid } == [128] &&
+           asked.call { [SecureRandom.hex(2), SecureRandom.hex(16)] } == [16, 128]
+check.call "글자를 골라 만든 값은 수를 몇 번 뽑았든 요청 하나이고, 고른 글자만큼 알려 준다(base58 24자 140비트, alphanumeric 4자 23비트)",
+           asked.call { SecureRandom.base58(24) } == [140] && asked.call { SecureRandom.alphanumeric(4) } == [23] &&
+           asked.call { Array.new(2) { SecureRandom.alphanumeric(4) } } == [23, 23] && asked.call { SecureRandom.base36(28) } == [144]
+# (바이트는 받아 간 자리 - 코드의 그 줄과 거기까지 온 길 - 에 다시 준다: 그래서 아래에서는 한 줄에서 부른다.)
+check.call "받은 바이트를 그대로 다시 주면 같은 값이 나온다", begin
+  draw = -> { [SecureRandom.hex(2), SecureRandom.base58(24), SecureRandom.uuid, SecureRandom.alphanumeric(4)] }
+  run = ->(script) { handed.call(script, &draw) }
+  made, script = run.call(nil)
+  run.call(script) == [made, script] && run.call(nil).first != made
+end
+# (글자를 고르는 수는 새로 뽑으면 여덟 번에 한 번쯤 쓸 수 없는 수가 나와 하나를 더 뽑는다: 그 하나가 다음 값의 것이면 안 된다.)
+check.call "한 요청의 바이트만 새로 뽑게 하면(nil), 같은 줄에서 받은 다른 요청들은 제 바이트를 그대로 받는다", begin
+  draw = -> { Array.new(3) { SecureRandom.alphanumeric(4) } + Array.new(3) { SecureRandom.hex(2) } }
+  run = ->(script) { handed.call(script, &draw) }
+  made, script = run.call(nil)
+  asks = tokens.asks(script)
+  [0, 1, 3, 4].all? do |anew|
+    gone = asks[anew].first
+    other = script.each_with_index.map { |(place, bytes, choosing), index| [place, (bytes unless gone.include?(index)), choosing] }
+    Array.new(40).all? do
+      again, drawn = run.call(other)
+      again.each_index.all? { |index| index == anew || again[index] == made[index] } && tokens.same_but?(script, drawn, asks[anew]) &&
+        asks.each_index.all? { |index| index == anew || !tokens.same_but?(script, drawn, asks[index]) || again == made }
+    end
+  end
+end
+laid = ->(code, note) { [[["vouchers", [[1, code, "2026-12-24"], [2, "77aa", note]]]], { "last" => code }] }
+check.call "두 실행이 남긴 것에서 달라진 값이 선 곳을 찾는다: 글 속에서는 달라진 글자 둘레의, 값에 쓰이는 글자가 이어진 데까지",
+           tokens.regions(laid.call("a3f0", "code a3f0-99 sent"), laid.call("bb12", "code bb12-99 sent")).map { |where, from, upto|
+             text = tokens.dig(laid.call("a3f0", "code a3f0-99 sent"), where)
+             from ? text.byteslice(from..upto) : text
+           } == %w[a3f0 a3f0-99 a3f0] &&
+           tokens.regions(laid.call("a3f0", "x"), laid.call("a3f0", "x")).empty? &&
+           tokens.regions(laid.call("a3f0", "x"), laid.call("a3f0aa", "x")).map { |_, from, upto| [from, upto] } == [[nil, nil], [nil, nil]]
+check.call "그곳의 값이 다른 실행에서도 그대로인지 묻는다", begin
+  first, other = laid.call("a3f0", "code a3f0-99 sent"), laid.call("a3f0", "code bb12-99 sent")
+  regions = tokens.regions(first, laid.call("bb12", "code bb12-99 sent"))
+  regions.map { |region| tokens.same_at?(first, other, region) } == [true, false, true]
+end
 jobs = ->(code) { [["job", { "arguments" => [code] }]] }
 check.call "순서 없이 견줄 때도(기다리는 작업) 끝이 우연히 같은 값은 다시 뽑아 보라고 한다",
            tokens.unlike_in_any_order(jobs.call("a3f09c5be117"), jobs.call("a7e21d90cc4b"), fresh.call)&.first == :edge &&

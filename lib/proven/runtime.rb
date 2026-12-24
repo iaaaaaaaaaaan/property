@@ -345,7 +345,7 @@ module Proven
       @browser = nil
       self.ambient = @home
       instance = @proof.new
-      @drawing = [@fresh_tokens ? nil : @setup_script] if @definition.tokens
+      @drawing = [@other_script || (@fresh_tokens ? nil : @setup_script)] if @definition.tokens
       unit("setup") do
         @definition.setups.each { |block| instance.instance_exec(&block) }
         refuse_leftovers(instance)
@@ -364,8 +364,29 @@ module Proven
     # For a proof that has its random bytes kept (see Tokens): +setup_script+ is
     # what setup was given when the world was first begun, and is given again;
     # with +fresh_tokens+ nothing is given again - setup and every step draw their
-    # bytes anew, as the app does.
-    attr_accessor :setup_script, :fresh_tokens
+    # bytes anew, as the app does. +other_script+, where it is set, is what setup
+    # or a step is given instead of either: some of the bytes the search gave it,
+    # so that the rest are drawn anew (see Explorer#audit_asks).
+    attr_accessor :setup_script, :fresh_tokens, :other_script
+
+    # What setup, or the step that was taken last, was handed (see Tokens.finish).
+    attr_reader :drawn
+
+    # A state laid out for telling where two of them differ (see
+    # Explorer#audit_asks, Tokens.regions): the rows, the proof's variables, the
+    # browser and the waiting jobs - the parts apart_from_tokens holds against
+    # each other, in that order (LAID_OUT) - with the fractions of their times
+    # left out.
+    def laid_out(snapshot, scene)
+      Timeline.strip([
+        snapshot.images.map { |image| [image.tables.to_a, image.sequences, image.header] },
+        scene.variables.to_a,
+        scene.browser && [scene.browser.settings, scene.browser.meanings],
+        scene.jobs.map(&:shape)
+      ], [])
+    end
+
+    LAID_OUT = %i[rows variables browser jobs].freeze
 
     # ---- the scene ---------------------------------------------------------------
 
@@ -898,14 +919,14 @@ module Proven
       @performing = step
       if @definition.tokens
         @drawn = nil
-        @drawing = [@fresh_tokens ? nil : step.drawn]
+        @drawing = [@other_script || (@fresh_tokens ? nil : step.drawn)]
       end
       outcome = step.is_a?(JobStep) ? work(step, fresh_job_id) : act(step)
       @performing = nil
       if @definition.tokens
         outcome.drawn = @drawn || NOTHING
         # (The first time a step is taken is when the search takes it.)
-        step.drawn ||= outcome.drawn unless @fresh_tokens || step.frozen?
+        step.drawn ||= outcome.drawn unless @fresh_tokens || @other_script || step.frozen?
       end
       outcome.held = compare(sights) if weigh && outcome.completed?
       outcome

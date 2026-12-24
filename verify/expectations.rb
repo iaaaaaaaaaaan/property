@@ -1812,6 +1812,83 @@ CODE_IN_A_PATH = invites_with.('"/join/#{SecureRandom.base58(6)}"')
 CODE_AFTER_A_WORD = invites_with.('"guest#{SecureRandom.base36(6)}"')
 # 16진수 열두 자리: 받는 길이의 맨 아래다. 두 값의 첫 자리나 끝자리가 우연히 같으면(여덟 번에 한 번) 달라진 부분은 열한 자리다.
 CODE_OF_TWELVE_DIGITS = invites_with.('SecureRandom.hex(6)')
+# 긴 무작위 값에서 잘라 쓴 코드: 받은 바이트는 넉넉하지만, 적힌 값에서 실행마다 달라지는 글자는 여섯뿐이다.
+CODE_CUT_FROM_A_LONG_ONE = invites_with.('SecureRandom.hex[0, 6]')
+CODE_CUT_AFTER_A_WORD = invites_with.('"guest#{SecureRandom.base36(24)[0, 6]}"')
+# 바우처: 코드로 한 번 쓴다. 코드는 내줄 때만 알려 주고, 적어 두는 것은 그 다이제스트뿐이다. 코드는 16진수 네 자리(65,536가지)다:
+# 적힌 값(다이제스트 64글자)은 실행마다 통째로 달라지고 길지만, 담긴 것은 두 바이트다.
+# (두 자리로 하지 않은 까닭: 탐색이 내는 석 장 가운데 둘이 겹치는 일이 백 번에 한 번쯤 일어나, 그때는 탐색이 그 겹침을 직접 보고
+# "다시 실행하니 재현되지 않았다"는 다른 모름으로 끝난다. 네 자리면 그런 일은 2만 번에 한 번이다.)
+VOUCHERS = {
+  add: {
+    "app/models/voucher.rb" => <<~RUBY
+      # A voucher is used once, by its code. The code is told when the voucher is
+      # issued; what is kept of it is a digest.
+      class Voucher < ApplicationRecord
+        def self.issue!
+          code = SecureRandom.hex(2)
+          create!(code: Digest::SHA256.hexdigest(code))
+          code
+        end
+
+        def self.redeem!(code)
+          find_by!(code: Digest::SHA256.hexdigest(code)).increment!(:uses)
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "vouchers", force: :cascade do |t|
+      t.string "code", null: false
+      t.string "salt"
+      t.integer "uses", default: 0, null: false
+    end
+  RUBY
+}.freeze
+# 같은 바우처인데 코드를 다르게 만들거나 다르게 적는 앱들.
+vouchers_with = lambda do |*changes|
+  text = VOUCHERS[:add].fetch("app/models/voucher.rb")
+  changes.each do |from, to|
+    raise "no change: #{from}" unless text.include?(from)
+
+    text = text.sub(from) { to }
+  end
+  { "app/models/voucher.rb" => text }
+end
+kept_as_it_is = [["create!(code: Digest::SHA256.hexdigest(code))", "create!(code: code)"], ["find_by!(code: Digest::SHA256.hexdigest(code))", "find_by!(code: code)"]]
+# 코드를 정해진 키로 암호화해 적는다(Active Record 암호화, deterministic: 같은 코드는 같은 암호문이 된다).
+VOUCHERS_SEALED = vouchers_with.(["class Voucher < ApplicationRecord\n", "class Voucher < ApplicationRecord\n  encrypts :code, deterministic: true\n\n"], *kept_as_it_is)
+# 솔트를 쳐서 다이제스트를 적는다: 적힌 값은 서로 겹치지 않지만, 그 속의 코드는 65,536가지 가운데 하나다.
+VOUCHERS_SALTED = vouchers_with.(
+  ["create!(code: Digest::SHA256.hexdigest(code))", "salt = SecureRandom.hex(16)\n    create!(salt: salt, code: Digest::SHA256.hexdigest(salt + code))"],
+  ["find_by!(code: Digest::SHA256.hexdigest(code)).increment!(:uses)",
+   "all.find { |voucher| voucher.code == Digest::SHA256.hexdigest(voucher.salt + code) }.increment!(:uses)"]
+)
+# 코드를 날짜 뒤에 붙여 그대로 적는다: 16진수의 글자로만 된 열두 글자(받는 길이)이지만 받은 무작위 바이트는 둘이다.
+VOUCHERS_DATED = vouchers_with.(["code = SecureRandom.hex(2)", 'code = "#{Date.current.strftime("%Y%m%d")}#{SecureRandom.hex(2)}"'], *kept_as_it_is)
+# 그 네 글자를 긴 무작위 값에서 잘라 쓴다: 받은 바이트는 넉넉하다. 적힌 값에서 실행마다 달라지는 글자가 넷뿐이라는 것으로 알아본다.
+VOUCHERS_DATED_AND_CUT = vouchers_with.(["code = SecureRandom.hex(2)", 'code = "#{Date.current.strftime("%Y%m%d")}#{SecureRandom.hex[0, 4]}"'], *kept_as_it_is)
+# 버그가 없는 앱들: 코드가 길다 / 긴 코드 말고 한 바이트를 더 받지만 어디에도 남기지 않는다 / 한 바이트씩 여섯 번 받아 한 코드로 잇는다.
+VOUCHERS_LONG = vouchers_with.(["code = SecureRandom.hex(2)", "code = SecureRandom.hex(16)"])
+VOUCHERS_SPARE = vouchers_with.(["code = SecureRandom.hex(2)", "SecureRandom.hex(1) # (asked for and never kept)\n    code = SecureRandom.hex(16)"])
+VOUCHERS_IN_SIX = vouchers_with.(["code = SecureRandom.hex(2)", 'code = Array.new(6) { SecureRandom.hex(1) }.join("-")'])
+# 바우처를 요청으로 낸다: 같은 걸음에서 Rails도 무작위 바이트를 받는다(요청의 id).
+VOUCHERS_BY_REQUEST = {
+  add: {
+    "app/controllers/vouchers_controller.rb" => <<~RUBY
+      class VouchersController < ApplicationController
+        def create
+          Voucher.redeem!(Voucher.issue!)
+          head :created
+        end
+      end
+    RUBY
+  },
+  route: {
+    file: "config/routes.rb",
+    change: ["  resources :transfers, only: :create\n", "  resources :transfers, only: :create\n  resources :vouchers, only: :create\n"]
+  }
+}.freeze
 # 비밀번호로 들어오는 회원. Rails는 비밀번호의 다이제스트를 솔트와 함께 적어 둔다(has_secure_password, bcrypt).
 MEMBERS = {
   add: {
@@ -3437,23 +3514,24 @@ TRAPS = [
     truth: ["invite_truth.rb", false],
     proofs: ["invite_opaque_proof.rb"], exit: 2,
     verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
-    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"]
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "invites#1의 code", "app/models/invite.rb:3에서 받은 24비트", "16,777,216가지 가운데 하나"],
+    unsaid: ["증명됨  초대는"]
   },
   {
-    name: "코드가 주소 끝에 붙은 여섯 글자인 초대(/join/Ab3xY9), opaque_tokens를 적은 증명: 주소의 글자를 값의 길이에 보태지 않고, 짧다고 알리며 증명됐다고 하지 않는다",
+    name: "코드가 주소 끝에 붙은 여섯 글자인 초대(/join/Ab3xY9), opaque_tokens를 적은 증명: 주소의 글자를 값의 길이에 보태지 않고, 받은 무작위가 35비트뿐이라고 알리며 증명됐다고 하지 않는다",
     add: CODE_IN_A_PATH, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
     truth: ["invite_truth.rb", false],
     proofs: ["invite_opaque_proof.rb"], exit: 2,
     verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
-    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "invites#1의 code", "에서 받은 35비트"], unsaid: ["증명됨  초대는"]
   },
   {
-    name: "코드가 낱말에 붙여 쓴 여섯 글자인 초대(guestx7k2p9), opaque_tokens를 적은 증명: 끝이 우연히 같은 긴 값인지 다시 뽑아 가린 뒤, 짧다고 알리며 증명됐다고 하지 않는다",
+    name: "코드가 낱말에 붙여 쓴 여섯 글자인 초대(guestx7k2p9), opaque_tokens를 적은 증명: 낱말의 글자를 값의 길이에 보태지 않고, 받은 무작위가 31비트뿐이라고 알리며 증명됐다고 하지 않는다",
     add: CODE_AFTER_A_WORD, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
     truth: ["invite_truth.rb", false],
     proofs: ["invite_opaque_proof.rb"], exit: 2,
     verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
-    says: ["달라진 부분이 너무 짧습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "invites#1의 code", "에서 받은 31비트"], unsaid: ["증명됨  초대는"]
   },
   {
     name: "코드가 16진수 열두 자리인 초대(받는 길이의 맨 아래), opaque_tokens를 적은 증명: 두 값의 끝자리가 우연히 같아도 다시 뽑아 가려서, 번번이 가정 아래에서 증명한다",
@@ -3462,6 +3540,115 @@ TRAPS = [
     proofs: ["invite_opaque_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "초대는 한 번만 쓰인다" => "proved_within_bounds" },
     says: ["가정 아래 범위 안에서 증명됨", "무작위 바이트를 새로 뽑아서 온 세계를 7번 더"], unsaid: ["? 모름", "너무 짧습니다"]
+  },
+  {
+    # 받은 무작위 바이트는 넉넉한데 그 가운데 여섯 글자만 쓴다: 받은 묶음으로는 알 수 없고, 적힌 값에서 실행마다 달라지는 글자로 안다.
+    name: "코드가 긴 무작위 값에서 잘라 쓴 여섯 자리인 초대(hex[0, 6]), opaque_tokens를 적은 증명: 달라지는 글자가 적다고 알리고 증명됐다고 하지 않는다",
+    add: CODE_CUT_FROM_A_LONG_ONE, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    says: ["달라지는 글자가 너무 적습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+  },
+  {
+    name: "코드가 긴 무작위 값에서 잘라 낱말에 붙여 쓴 여섯 글자인 초대(guestx7k2p9), opaque_tokens를 적은 증명: 끝이 우연히 같은 긴 값인지 다시 뽑아 가린 뒤, 달라지는 글자가 적다고 알리며 증명됐다고 하지 않는다",
+    add: CODE_CUT_AFTER_A_WORD, changes: [SHORT_CODES[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["invite_truth.rb", false],
+    proofs: ["invite_opaque_proof.rb"], exit: 2,
+    verdicts: { "초대는 한 번만 쓰인다" => "unknown" },
+    says: ["달라지는 글자가 너무 적습니다", "invites#1의 code"], unsaid: ["증명됨  초대는"]
+  },
+  {
+    # 검토 8의 F2: 적힌 값은 실행마다 통째로 달라지는 64글자라 '긴 무작위 값'으로 보이지만, 65,536가지 가운데 하나다. 실제 앱에서는
+    # 두 바우처의 코드가 겹치는 때가 있고(석 장이면 2만 번에 한 번쯤), 그때 먼저 낸 바우처가 두 번 쓰인다. 예전에는 "가정 아래 증명됨"이었다.
+    name: "코드가 16진수 네 자리인 바우처, 적어 두는 것은 코드의 다이제스트뿐, opaque_tokens를 적은 증명: 다이제스트가 길어도 받은 무작위 바이트가 16비트뿐이라고 알리고 증명됐다고 하지 않는다",
+    add: VOUCHERS[:add], changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "vouchers#1의 code", "app/models/voucher.rb:5에서 받은 16비트", "65,536가지 가운데 하나",
+           "값이 길게 적혀 있더라도(다이제스트, 암호문) 담긴 것은 그만큼입니다"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    name: "그 코드를 정해진 키로 암호화해 적는 바우처(encrypts, deterministic): 암호문이 길어도 받은 무작위 바이트가 16비트뿐이라고 알리고 증명됐다고 하지 않는다",
+    add: VOUCHERS_SEALED, changes: [SEALED_NOTES[:keys], VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "vouchers#1의 code", "에서 받은 16비트", "65,536가지 가운데 하나"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    # 적힌 값(솔트를 친 다이제스트)은 다른 값과 겹치지 않는다. 겹치는 것은 그 속의 코드이고, 앱은 다이제스트를 다시 계산해 코드를 견준다.
+    name: "그 코드에 긴 솔트를 쳐서 다이제스트를 적는 바우처: 적힌 값은 겹치지 않아도 그 속의 코드는 65,536가지 가운데 하나라고 알리고 증명됐다고 하지 않는다",
+    add: VOUCHERS_SALTED, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "vouchers#1의 code", "조금만 받은 무작위 바이트(app/models/voucher.rb:5에서 받은 16비트)",
+           "넉넉히 받은 다른 무작위 바이트", "65,536가지 가운데 하나라서 두 개가 같을 수 있습니다"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    # 걸음이 요청이면 Rails도 그 걸음에서 무작위 바이트를 받는다: 걸음이 받은 바이트를 다 합쳐 세면 두 바이트짜리 코드가 묻힌다.
+    name: "그 바우처를 요청으로 내는 앱(같은 걸음에서 Rails도 무작위 바이트를 받는다): 코드가 받은 16비트를 따로 세어 알리고 증명됐다고 하지 않는다",
+    add: VOUCHERS[:add].merge(VOUCHERS_BY_REQUEST[:add]), changes: [VOUCHERS_BY_REQUEST[:route], VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_request_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "vouchers#1의 code", "app/models/voucher.rb:5에서 받은 16비트", "65,536가지 가운데 하나"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    # 검토 8의 F4: 16진수의 글자로만 된 열두 글자(받는 길이의 맨 아래)이지만, 실행마다 달라지는 것은 끝의 네 글자다. 예전에는
+    # 다섯 번에 서너 번 "가정 아래 증명됨"이었다.
+    name: "코드를 날짜 뒤에 네 자리를 붙여 그대로 적는 바우처(202612244f2a): 날짜의 글자를 값의 길이에 보태지 않고, 받은 무작위 바이트가 16비트뿐이라고 알리며 증명됐다고 하지 않는다",
+    add: VOUCHERS_DATED, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["무작위 바이트를 조금만 받아 만든 것이 있습니다", "vouchers#1의 code", "에서 받은 16비트"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    # 받은 바이트는 넉넉하다(hex는 16바이트를 받는다). 적힌 값에서 실행마다 달라지는 글자가 넷뿐이라는 것으로 알아본다: 예전에는
+    # 달라진 글자의 처음부터 끝까지를 값으로 쳐서, 두 실행에서 우연히 같았던 글자와 늘 같은 글자를 가리지 못했다.
+    name: "그 네 자리를 긴 무작위 값에서 잘라 쓰는 바우처: 다른 바이트로 여러 번 다시 뽑아도 달라지는 글자가 넷뿐이라고 알리며 증명됐다고 하지 않는다",
+    add: VOUCHERS_DATED_AND_CUT, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", true],
+    proofs: ["voucher_proof.rb"], exit: 2,
+    verdicts: { "바우처는 한 번만 쓰인다" => "unknown" },
+    says: ["달라지는 글자가 너무 적습니다", "vouchers#1의 code", "늘 같은 글자"],
+    unsaid: ["증명됨  바우처는"]
+  },
+  {
+    name: "코드가 16진수 서른두 자리인 바우처, 다이제스트로 적는다(버그 없음): 가정 아래에서 증명한다",
+    add: VOUCHERS_LONG, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "바우처는 한 번만 쓰인다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨"], unsaid: ["? 모름", "조금만 받아", "48비트 미만으로 받은 곳"]
+  },
+  {
+    # 조금만 받은 바이트가 있다는 것만으로는 거부하지 않는다: 그 바이트만 새로 뽑아 다시 실행해도 상태가 그대로면 거기에 달린 값이 없다.
+    name: "긴 코드 말고 한 바이트를 더 받지만 어디에도 남기지 않는 바우처(버그 없음): 그 바이트에 달린 값이 상태에 없음을 확인하고 가정 아래에서 증명한다",
+    add: VOUCHERS_SPARE, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "바우처는 한 번만 쓰인다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "무작위 바이트를 한 번에 48비트 미만으로 받은 곳(setup이나 걸음) 4군데는 그 바이트만 새로 뽑아서 다시 실행"],
+    unsaid: ["? 모름", "조금만 받아"]
+  },
+  {
+    # 한 값에 조금씩 받은 바이트가 여럿 들어가면 그 값은 그것들을 합친 만큼 알려 준다: 하나씩 새로 뽑아 어느 것이 그 값에 달렸는지 본다.
+    name: "한 바이트씩 여섯 번 받아 한 코드로 잇는 바우처(a1-b2-c3-d4-e5-f6, 버그 없음): 여섯이 모두 그 값에 들어가 48비트를 채운 것을 확인하고 가정 아래에서 증명한다",
+    add: VOUCHERS_IN_SIX, changes: [VOUCHERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["voucher_truth.rb", false],
+    proofs: ["voucher_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "바우처는 한 번만 쓰인다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "그런 바이트 여럿이 모여 48비트를 채운"],
+    unsaid: ["? 모름", "조금만 받아"]
   },
   {
     name: "같은 초대, 가정을 적지 않은 증명: 달라진 값이 짧으므로 opaque_tokens를 권하지 않는다",

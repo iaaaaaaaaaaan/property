@@ -218,6 +218,11 @@ module Proven
               end
             lines << "                 무작위 바이트를 새로 뽑아서 온 세계를 #{times} 더: #{each}상태 #{number(anew[:states])}개를 다시 만들고 실행 " \
                      "#{number(anew[:runs])}번과 모든 확인을 다시 → #{came}"
+            if (few = anew[:few]) && few[:steps].to_i.positive?
+              lines << "                 무작위 바이트를 한 번에 48비트 미만으로 받은 곳(setup이나 걸음) #{number(few[:steps])}군데는 그 바이트만 새로 뽑아서 " \
+                       "다시 실행(#{number(few[:runs])}번) → 그 바이트에 달린 값은 상태에 없거나, 그런 바이트 여럿이 모여 48비트를 채운 " \
+                       "값이었습니다"
+            end
             unless anew[:values].zero?
               again = anew[:redrawn].to_i.zero? ? "" : "(그러느라 #{number(anew[:redrawn])}번 다시 뽑음)"
               shown = "id가 무작위인 레코드의 first, find_each의 순서처럼 값의 크기 순서에 기대는 코드는 여기서 드러납니다."

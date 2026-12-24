@@ -110,6 +110,14 @@ module Proven
         # the door stands before anything of the app is read.)
         require "openssl"
         Doors.stand(::OpenSSL::Random.singleton_class, :random_bytes, kept(:random_bytes))
+        # The letters a library chooses one by one for a token (alphanumeric, and
+        # Rails' base58 and base36 by way of it) are drawn as numbers, a few
+        # letters each. For a proof that has its bytes kept they are one asking
+        # (see Tokens.choosing).
+        if ::Random::Formatter.private_instance_methods(false).include?(:choose) || ::Random::Formatter.instance_methods(false).include?(:choose)
+          Doors.stand(::Random::Formatter, :choose,
+            "return ::Proven::Tokens.choosing(*arguments.first(2)) { #{Doors.real(:choose)}(*arguments, **options, &block) } if ::Proven::Tokens.on?")
+        end
         watch_generators_made
         @installed = true
       end
