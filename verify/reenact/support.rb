@@ -77,12 +77,19 @@ module Reenact
 
   # 큐에서 기다리는 작업 하나를, 워커가 하듯이 꺼내 실행한다. 작업이 실행할 때마다 새로 뽑히는 값(토큰)을 받았으면 보고서에 적힌
   # 값은 여기에 없다: 보고서가 그 값이 있던 자리를 적어 두므로(stood), 그 자리에 이 실행에서 있는 값을 받은 작업을 찾는다.
+  # 작업이 레코드를 받았으면 큐에는 그 레코드의 주소(GlobalID)가 적혀 있다. 그때 보고서의 자리는 그 레코드의 id가 적힌 자리이고
+  # 어느 모델의 것인지도 적혀 있다("record"): 그 자리의 id를 가진 레코드를 앱에서 찾아, 앱이 내주는 그 레코드의 주소로 바꾼다.
   def work(step)
     queue = ActiveJob::Base.queue_adapter
     stood = step["stood"] || {}
     here = lambda do |value|
       case value
-      when String then stood.key?(value) ? value_at(stood.fetch(value)) : value
+      when String
+        place = stood[value]
+        if place.nil? then value
+        elsif place["record"] then address_at(place)
+        else value_at(place)
+        end
       when Array then value.map(&here)
       when Hash then value.transform_values(&here)
       else value
@@ -93,6 +100,15 @@ module Reenact
     abort "큐에 그런 작업이 없습니다: #{step.inspect}" unless entry
     queue.enqueued_jobs.delete(entry)
     ActiveJob::Base.execute(entry.select { |key, _| key.is_a?(String) })
+  end
+
+  # 보고서의 자리에 id가 적힌 레코드의, 이 실행에서의 주소(GlobalID). 표에 적힌 꼴(16바이트일 수도 있다)은 모델에게 읽게 한다.
+  def address_at(place)
+    connection = ActiveRecord::Base.connection
+    model = place.fetch("record").constantize
+    kept = "SELECT #{connection.quote_column_name(place.fetch("column"))} FROM #{connection.quote_table_name(place.fetch("table"))} " \
+           "WHERE rowid = #{Integer(place.fetch("rowid"))}"
+    model.unscoped.find_by!("#{connection.quote_column_name(model.primary_key)} = (#{kept})").to_global_id.to_s
   end
 
   # 큐에서 기다리는 그 종류의 작업 수.

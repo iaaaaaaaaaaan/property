@@ -131,15 +131,33 @@ module Proven
         Chance.install(File.realpath(Dir.pwd))
         Clock.stand
         @boot_ractors = []
-        @boot_draws = Chance.overhear do
-          Clock.overhear(nil, [], @boot_clock) do
-            Runtime.ractors_started(@boot_ractors) do
-              watch_boot do
-                require environment
-                run_test_hooks
+        begin
+          @boot_draws = Chance.overhear do
+            Clock.overhear(nil, [], @boot_clock) do
+              Runtime.ractors_started(@boot_ractors) do
+                watch_boot do
+                  require environment
+                  run_test_hooks
+                end
               end
             end
           end
+        rescue StandardError => error
+          raise unless unbuilt_table?(error)
+
+          frames = (error.backtrace || []).first(6).map { |frame| "    #{frame}" }
+          # (Where the app asked: the frames above are the framework's as a rule.)
+          root = "#{File.realpath(Dir.pwd)}/"
+          asked = (error.backtrace || []).find { |frame| frame.start_with?(root) && !frame.delete_prefix(root).start_with?("vendor/") }
+          frames << "    … #{asked.delete_prefix(root)}" if asked && !frames.include?("    #{asked}")
+          raise Unsupported, [
+            "앱이 시작하면서 아직 없는 표를 읽었습니다. 판정은 없습니다.",
+            "  #{error.class}: #{error.message.lines.first.to_s.strip}", *frames,
+            "  테스트 DB가 아직 없거나 스키마 파일보다 오래됐습니다. bin/rails db:test:prepare를 실행한 뒤에 다시 실행해 주세요.",
+            "  (Proven은 Rails가 테스트 앞에서 하듯 테스트 DB를 스스로 맞추지만, 그 일은 앱이 시작을 마친 뒤에 합니다. " \
+              "초기화 코드나, Rails의 테스트 클래스가 로드될 때 실행되는 준비(ActiveSupport.on_load(:active_support_test_case))가 " \
+              "표를 읽으면 rails test도 같은 자리에서 멈춥니다.)"
+          ].join("\n")
         end
         @boot_threads, @boot_strangers = Runtime.strangers(Rails.root.to_s)
         missing = Rails.env.test? && no_database?
@@ -179,6 +197,14 @@ module Proven
       # environment, and nothing a proof file did.
       def run_test_hooks
         Proof
+      end
+
+      # Did the app, while starting, stumble over a table that is not there
+      # because the test database has not been built yet (or is behind)? Then what
+      # helps is known, and it is the same as for `rails test`.
+      def unbuilt_table?(error)
+        defined?(ActiveRecord::StatementInvalid) && error.is_a?(ActiveRecord::StatementInvalid) &&
+          error.message.match?(/could not find table|no such table/i) && (no_database? || stale_schema?)
       end
 
       # True if no test database has anything in it yet (asked before anything

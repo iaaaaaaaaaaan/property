@@ -1,0 +1,13 @@
+diff --git a/app/models/user/role.rb b/app/models/user/role.rb
+index db90373..fe35107 100644
+--- a/app/models/user/role.rb
++++ b/app/models/user/role.rb
+@@ -19,7 +19,7 @@ module User::Role
+   end
+ 
+   def can_administer?(other)
+-    admin? && !other.owner? && other != self
++    admin? && other != self
+   end
+ 
+   def sole_owner?

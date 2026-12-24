@@ -777,11 +777,50 @@ module Proven
       end
       here = step
       unless stood.empty?
+        # (What the report says of a record: where its id stands in its own table,
+        # rather than the first place the id happens to stand at - a row of
+        # another table that points at the record.)
+        args.each do |name, encoded|
+          next unless stood.key?(name.to_s) && encoded.is_a?(Hash) && encoded.key?("record")
+
+          own = own_place(encoded["record"], kept_id(encoded), now) and stood[name.to_s] = own
+        end
         here = Step.new(step.action, args.freeze)
         here.stood = stood.freeze
         here.drawn = step.drawn
       end
       offered?(here) ? here : nil
+    end
+
+    # What stands in the rows +rows+ at +place+ ({ "table" =>, "rowid" =>, "column" => }); nil if there is no such row.
+    def cell_at(rows, place)
+      rows.images.each_with_index do |image, index|
+        lines = image.tables[place["table"]] or next
+        cell = @database.stores[index].tables.find { |known| known.name == place["table"] }&.columns&.index { |column| column.to_s == place["column"] } or next
+        line = lines.find { |row| row.first == place["rowid"] } or return nil
+        return line[cell + 1]
+      end
+      nil
+    end
+
+    # Where the id +kept+ (as the table keeps it) of a record of the class named
+    # +model_name+ stands in the record's own table, in the rows +rows+:
+    # { "table" =>, "rowid" =>, "column" => }, or nil if it does not stand there.
+    def own_place(model_name, kept, rows)
+      model = model_name.to_s.safe_constantize
+      key = model&.primary_key
+      return unless key.is_a?(String) && kept.instance_of?(String)
+
+      table = model.table_name
+      rows.images.each_with_index do |image, index|
+        lines = image.tables[table] or next
+        cell = @database.stores[index].tables.find { |known| known.name == table }&.columns&.index { |column| column.to_s == key } or next
+        line = lines.find { |row| row[cell + 1] == kept } or next
+        return { "table" => table, "rowid" => line.first, "column" => key }
+      end
+      nil
+    rescue ::StandardError
+      nil
     end
 
     # Does the world, as this run has it now, offer the step +step+: is it among
@@ -2134,27 +2173,56 @@ module Proven
       # in this run's rows - those of them that are other texts than the ones
       # standing in the same places of the rows +rows+ of another run: the values
       # that are drawn anew in every run. { text => place }, or nil if there is none.
+      #
+      # A record a job was given is written on the queue as its address (GlobalID,
+      # gid://app/Model/id): the id stands inside a longer text, and in the rows
+      # it stands in the form the model keeps it in. For such an address the place
+      # is the one its id is kept at, and the place says whose id it is
+      # ("record" => "Model"): whoever takes the steps again finds the job that
+      # was given the record standing there.
       def drawn_places(given, rows)
         now = @database.snapshot
         places = places_in(now)
         found = {}
+        place = lambda do |value|
+          image, table, rowid, cell = places[value]
+          next unless image
+
+          there = rows.images[image].tables[table]&.find { |row| row.first == rowid }&.at(cell)
+          next if there == value || !there.instance_of?(String)
+
+          column = @database.stores[image].tables.find { |known| known.name == table }&.columns&.at(cell - 1)
+          { "table" => table, "rowid" => rowid, "column" => column.to_s }
+        end
         walk = lambda do |value|
           case value
           when String
-            image, table, rowid, cell = places[value]
-            next unless image
-
-            there = rows.images[image].tables[table]&.find { |row| row.first == rowid }&.at(cell)
-            next if there == value || !there.instance_of?(String)
-
-            column = @database.stores[image].tables.find { |known| known.name == table }&.columns&.at(cell - 1)
-            found[value] ||= { "table" => table, "rowid" => rowid, "column" => column.to_s }
+            if (stands = place.call(value)) then found[value] ||= stands
+            elsif (record = addressed(value)) && (own = own_place(record["record"], kept = kept_id(record), now))
+              # (Only where the record's own row keeps the id, and the other run
+              # kept another id there: an id that is the same in every run is
+              # given as it is written.)
+              there = cell_at(rows, own)
+              found[value] ||= own.merge("record" => record["record"]) if there != kept && there.instance_of?(String)
+            end
           when Array then value.each(&walk)
           when Hash then value.each_value(&walk)
           end
         end
         walk.call(given)
         found.empty? ? nil : found.freeze
+      end
+
+      # The record whose address (GlobalID) +text+ is, as a step is given a record
+      # ({ "record" => class name, "id" => id as the model hands it out }); nil for
+      # any other text.
+      def addressed(text)
+        return unless text.start_with?("gid://") && defined?(::GlobalID)
+
+        address = ::GlobalID.parse(text) or return
+        { "record" => address.model_name.to_s, "id" => address.model_id.to_s }
+      rescue ::StandardError
+        nil
       end
 
       # +encoded+ (what a step was given) with every text in it that stood

@@ -1,0 +1,13 @@
+diff --git a/app/models/column/positioned.rb b/app/models/column/positioned.rb
+index c6ef105..c4cc698 100644
+--- a/app/models/column/positioned.rb
++++ b/app/models/column/positioned.rb
+@@ -16,7 +16,7 @@ module Column::Positioned
+   end
+ 
+   def left_column
+-    board.columns.where("position < ?", position).sorted.last
++    board.columns.where("position < ?", position).sorted.first
+   end
+ 
+   def right_column

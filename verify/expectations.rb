@@ -523,6 +523,31 @@ SQLITE_CHECK = {
     end
   RUBY
 }.freeze
+# What apps and gems hang on the loading of Rails' test case class (turbo-rails, Active Storage, dotenv do): here
+# the app's own preparation for its tests. It loads a model and reads the clock; LOOKING also looks at the model's table.
+TEST_HOOK = lambda do |seen|
+  {
+    "config/initializers/test_support.rb" => <<~RUBY,
+      # What the tests of this app need. Runs when Rails loads its test case class (rails test: while test_helper is read).
+      module TestSupport
+        mattr_accessor :prepared, default: []
+      end
+      ActiveSupport.on_load(:active_support_test_case) do
+        TestSupport.prepared << [Time.current, #{seen}]
+      end
+    RUBY
+    "test/proofs/prepared_proof.rb" => <<~RUBY
+      class PreparedProof < Proven::Proof
+        setup { User.create!(name: "ann") }
+
+        action(:rename) { User.first.update!(name: "bea") }
+
+        always("테스트를 위한 준비는 한 번만 실행된다") { TestSupport.prepared.size == 1 }
+        always("사용자는 하나다") { User.count == 1 }
+      end
+    RUBY
+  }
+end
 TITLE_VALIDATION = %(  validates :title, presence: true\n)
 CANARY = [
   {
@@ -1450,6 +1475,17 @@ KEYED_FOLDERS = {
     create_table "folder_guests", force: :cascade do |t|
       t.binary "folder_id", null: false
       t.string "name", null: false
+    end
+  RUBY
+}.freeze
+# 손님을 들이는 일을 나중에 도는 작업에 맡기는 앱. 작업은 폴더(레코드)를 받는다: 큐에는 폴더의 id가 든 주소(GlobalID)가 적힌다.
+KEYED_FOLDERS_LATER = {
+  "app/jobs/folder_invite_job.rb" => <<~RUBY
+    # Lets somebody into a folder, later.
+    class FolderInviteJob < ApplicationJob
+      def perform(folder, name)
+        folder.invite!(name)
+      end
     end
   RUBY
 }.freeze
@@ -2466,6 +2502,27 @@ TRAPS = [
     add: SQLITE_CHECK,
     proofs: ["test/proofs/session_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 5 },
     unsaid: ["앱이 부팅하는 동안"]
+  },
+  {
+    name: "Rails가 테스트 클래스를 로드할 때 준비를 하는 앱(on_load(:active_support_test_case): 모델을 로드하고 시계를 읽는다): " \
+          "그 일을 증명 파일이 한 일로 듣지 않고, 한 번만 실행하고, 증명한다",
+    add: TEST_HOOK.call("User.name"),
+    proofs: ["test/proofs/prepared_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 2 },
+    unsaid: ["증명 파일을 읽는 동안", "앱이 부팅하는 동안", "운영체제의 시계"]
+  },
+  {
+    name: "같은 앱, 그 준비가 표도 들여다본다(User.column_names), 테스트 DB는 만들어져 있다: 증명한다",
+    add: TEST_HOOK.call("User.column_names.size"), prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["test/proofs/prepared_proof.rb"], exit: 0, proved_ok: true, tally: { "proved" => 2 },
+    unsaid: ["증명 파일을 읽는 동안", "앱이 부팅하는 동안", "운영체제의 시계"]
+  },
+  {
+    name: "같은 앱, 테스트 DB가 아직 없다: rails test가 그렇듯 시작하지 못하고, 무엇을 하면 되는지 말한다",
+    add: TEST_HOOK.call("User.column_names.size"),
+    proofs: ["test/proofs/prepared_proof.rb"], exit: 3, proved_ok: true,
+    says: ["앱이 시작하면서 아직 없는 표를 읽었습니다", "Could not find table 'users'", "… config/initializers/test_support.rb:6",
+           "bin/rails db:test:prepare를 실행한 뒤에 다시 실행해 주세요"],
+    unsaid: ["증명됨", "반례"]
   },
   {
     name: "모델에 response라는 이름의 속성이 있는 앱(alias_attribute): nil인 것은 그 속성이므로, HTTP 응답 이야기를 꺼내지 않는다",
@@ -3591,7 +3648,28 @@ TRAPS = [
     proofs: ["folder_proof.rb"], exit: 1,
     verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "refuted" },
     reenact: "folder_trace.rb", refutes: "손님은 폴더마다 한 번씩만 적힌다", only_here: true,
-    says: ["실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 folder_guests#1의 folder_id에 있는 값을 넣습니다"]
+    # (보고서가 가리키는 자리는 폴더 자신의 표다. 같은 id가 손님의 행(folder_guests#1의 folder_id)에도 적혀 있지만 그 자리를 말하지 않는다.)
+    says: ["실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 folders#1의 id에 있는 값을 넣습니다"],
+    unsaid: ["folder_guests#1의 folder_id에 있는 값을 넣습니다"]
+  },
+  {
+    name: "손님을 들이는 일을 작업에 맡기는 올바른 앱, 작업은 uuid가 id인 폴더를 받는다(GlobalID): 큐의 작업을 주소 속의 id로 짝지어, 가정 아래에서 증명한다",
+    add: KEYED_FOLDERS[:add].merge(KEYED_FOLDERS_LATER), changes: [KEYED_FOLDERS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["folder_later_truth.rb", false],
+    proofs: ["folder_later_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "proved_within_bounds", "두 폴더 모두에 손님이 든다" => "proved" },
+    says: ["가정 아래 범위 안에서 증명됨"],
+    unsaid: ["앱이 그 값의 내용", "? 모름"]
+  },
+  {
+    name: "같은 앱, 이미 들어온 손님을 또 적는 버그(심은 버그): 반례로 잡고, 작업이 받은 폴더의 id가 어느 자리에 있는지 알려 주어 그 실행의 작업을 찾아 재현한다",
+    add: KEYED_FOLDERS[:add].merge(KEYED_FOLDERS_LATER), changes: [KEYED_FOLDERS[:tables], KEYED_FOLDERS_TWICE], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["folder_later_truth.rb", true],
+    proofs: ["folder_later_proof.rb"], exit: 1,
+    verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "refuted" },
+    reenact: "folder_later_trace.rb", refutes: "손님은 폴더마다 한 번씩만 적힌다", only_here: true,
+    says: ["실행할 때마다 새로 뽑히는 값을 받은 작업입니다. 따라 할 때는 그 실행에서 folders#", "의 id에 id가 적힌 Folder 레코드를 받은 작업을 실행합니다"],
+    unsaid: ["folder_guests#1의 folder_id에 id가 적힌"]
   },
   {
     # Rails의 이벤트 리포터(8.1부터)는 이벤트마다 운영체제의 시각을 찍는다. 그 시각은 Proven의 시계도 travel도 따르지 않는다: 하루를

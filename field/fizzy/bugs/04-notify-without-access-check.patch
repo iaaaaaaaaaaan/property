@@ -1,0 +1,23 @@
+diff --git a/app/models/notifier.rb b/app/models/notifier.rb
+index 907d900..f6f356f 100644
+--- a/app/models/notifier.rb
++++ b/app/models/notifier.rb
+@@ -15,7 +15,7 @@ class Notifier
+   def notify
+     if should_notify?
+       # Processing recipients in order avoids deadlocks if notifications overlap.
+-      accessible_recipients.sort_by(&:id).map do |recipient|
++      recipients.sort_by(&:id).map do |recipient|
+         notification = Notification.create_or_find_by(user: recipient, card: source.card) do |n|
+           n.source = source
+           n.creator = creator
+@@ -45,9 +45,4 @@ class Notifier
+     def should_notify?
+       !creator.system?
+     end
+-
+-    def accessible_recipients
+-      accessible_user_ids = source.card.board.accesses.pluck(:user_id).to_set
+-      recipients.select { |recipient| !recipient.active? || accessible_user_ids.include?(recipient.id) }
+-    end
+ end

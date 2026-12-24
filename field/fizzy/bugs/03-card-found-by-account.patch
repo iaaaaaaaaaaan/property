@@ -1,0 +1,13 @@
+diff --git a/app/controllers/cards_controller.rb b/app/controllers/cards_controller.rb
+index 716ab84..f9cbef4 100644
+--- a/app/controllers/cards_controller.rb
++++ b/app/controllers/cards_controller.rb
+@@ -79,7 +79,7 @@ class CardsController < ApplicationController
+     end
+ 
+     def set_card
+-      @card = Current.user.accessible_cards.find_by!(number: params[:id])
++      @card = Current.account.cards.find_by!(number: params[:id])
+     end
+ 
+     def redirect_if_drafted

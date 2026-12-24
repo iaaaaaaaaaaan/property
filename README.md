@@ -1026,3 +1026,10 @@ bin/verify 8.0 traps /캐시     # 이름으로 골라서
 | scenarios | 곤란한 증명 168가지(끝없는 세계, 무작위 값, 숨은 상태, 예외, 한도 초과, 읽기만 해야 하는 블록, 걸음 전후를 견주는 성질 …)에서 기대한 판정이 나오는가 |
 | interrupts | Ctrl-C, SIGTERM, SIGHUP, 프로세스의 죽음 뒤에 테스트 DB가 원래대로 돌아오는가 |
 | overlaps | 다른 실행과 겹칠 때 거절하고(같은 파일을 심볼릭 링크로 가리켜도), 거절당한 실행이 사본이나 잠금 파일을 남기지 않는가 |
+
+### 남이 만든 실제 앱에서
+
+위의 하네스는 이 저장소의 샘플 앱으로 확인합니다. 남이 만든 실제 앱 둘([basecamp/once-campfire](https://github.com/basecamp/once-campfire),
+[basecamp/fizzy](https://github.com/basecamp/fizzy))에 붙여 본 기록은 [field/](field/README.md)에 있습니다: 그 앱의 코드를 읽고 고른 불변식의 증명과
+성질마다의 판정, 일부러 심은 버그와 그 반례를 Proven 없이 앱 코드만으로 되밟는 스크립트, 그리고 Proven이 다루지 못한 것과 그 까닭.
+앱의 코드는 저장소에 없고 `field/setup.sh`가 고정한 커밋을 받아 옵니다. 두 앱은 Rails 8.2.0.alpha라서 하네스가 확인하는 범위(8.0, 8.1) 밖입니다.

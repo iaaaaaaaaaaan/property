@@ -1,0 +1,12 @@
+diff --git a/app/models/card.rb b/app/models/card.rb
+index 5361af5..43c358e 100644
+--- a/app/models/card.rb
++++ b/app/models/card.rb
+@@ -76,7 +76,6 @@ class Card < ApplicationRecord
+     transaction do
+       card.update!(board: new_board)
+       card.events.update_all(board_id: new_board.id)
+-      Event.where(eventable: card.comments).update_all(board_id: new_board.id)
+     end
+   end
+ 

@@ -31,7 +31,12 @@ module Proven
         if step.respond_to?(:action)
           "#{step}  ← 실행할 때마다 새로 뽑히는 값입니다. 따라 할 때는 그 실행에서 #{places.join(", ")}에 있는 값을 넣습니다"
         else
-          "#{step}  ← 실행할 때마다 새로 뽑히는 값을 받은 작업입니다. 따라 할 때는 그 실행에서 #{places.uniq.join(", ")}에 있는 값을 받은 작업을 실행합니다"
+          # (A job that was given a record has the record's id inside an address:
+          # the place is where that id is kept - see Runtime#drawn_places.)
+          given = stood.each_value.zip(places).map do |place, where|
+            place["record"] ? "#{where}에 id가 적힌 #{place["record"]} 레코드를" : "#{where}에 있는 값을"
+          end
+          "#{step}  ← 실행할 때마다 새로 뽑히는 값을 받은 작업입니다. 따라 할 때는 그 실행에서 #{given.uniq.join(", ")} 받은 작업을 실행합니다"
         end
       end
     end

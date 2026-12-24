@@ -5,10 +5,12 @@
 #
 # 이 앱의 id는 실행할 때마다 새로 뽑히는 uuid라서, Proven이 적은 id를 그대로 쓸 수 없다.
 #   - 행동의 인자: Proven이 적어 준 자리("stood": 그 실행에서 cards#1의 id에 있는 값)에서 읽는다.
-#   - 작업: 큐에서 몇 번째였는지로 고른다. Proven이 걸음마다 적은 "큐  + …"를 따라 그 실행의 큐를 다시 세어 얻는다.
-#     큐의 길이나 작업의 종류가 그 기록과 어긋나면 거기서 멈추고 "재현 안 됨"이라고 한다.
+#   - 작업: Proven이 그 작업이 받은 레코드의 자리를 적어 주었으면("stood"에 "record"가 있다) 그 자리에 id가 적힌 레코드를 받은
+#     작업을 큐에서 찾는다. 적어 주지 않았으면(그 기능이 없던 엔진의 JSON, 새로 뽑히는 값을 받지 않은 작업) 큐에서 몇 번째였는지로
+#     고른다: Proven이 걸음마다 적은 "큐  + …"를 따라 그 실행의 큐를 다시 세어 얻는다.
+#   - 어느 쪽이든 걸음마다 큐를 Proven의 기록과 견준다. 길이나 작업의 종류가 어긋나면 거기서 멈추고 "재현 안 됨"이라고 한다.
 # 마지막 줄은 JSON 한 줄이다: {"counterexamples": n, "reproduced_without_proven": true|false}
-abort "Proven gem이 로드되어 있습니다" if $LOADED_FEATURES.any? { |path| path.include?("/proven/lib/") } || defined?(Proven)
+abort "Proven gem이 로드되어 있습니다" if defined?(Proven) || $LOADED_FEATURES.any? { |path| path.end_with?("/lib/proven.rb") || path.include?("/lib/proven/") }
 require "json"
 require "minitest/assertions"
 require_relative "support"
@@ -54,6 +56,24 @@ def record_at(model, place)
     raise(Deviation, "#{place["table"]}##{place["rowid"]}의 #{place["column"]}에 있는 값을 가진 #{model.name}이 없다")
 end
 
+# 작업이 받은 것(+value+: Proven의 실행에서 큐에 적혀 있던 그대로)을 이 실행의 것으로: 자리가 적힌 글은 그 자리에 지금 있는 값으로,
+# 레코드의 주소(GlobalID)는 그 자리에 id가 적힌 레코드의 지금 주소로 바꾼다.
+def here(value, stood)
+  case value
+  when String
+    place = stood[value]
+    if place.nil? then value
+    elsif place["record"] then record_at(place.fetch("record").constantize, place).to_global_id.to_s
+    else
+      connection = ActiveRecord::Base.connection
+      connection.select_value("SELECT #{connection.quote_column_name(place.fetch("column"))} FROM #{connection.quote_table_name(place.fetch("table"))} WHERE rowid = #{Integer(place.fetch("rowid"))}")
+    end
+  when Array then value.map { |item| here(item, stood) }
+  when Hash then value.transform_values { |item| here(item, stood) }
+  else value
+  end
+end
+
 def argument(value, place)
   return value unless value.is_a?(Hash)
 
@@ -77,6 +97,7 @@ report.fetch("proofs").each do |judged|
     recipe, shown = verdict.dig("trace", "recipe"), verdict.dig("trace", "steps")
     puts "#{verdict["description"]}  (#{File.basename(verdict["location"].to_s)})"
     broken = nil
+    picked = 0
     begin
       Reenact.empty_database!
       Current.reset
@@ -98,17 +119,27 @@ report.fetch("proofs").each do |judged|
             taken = step.fetch("args").to_h { |name, value| [ name.to_sym, argument(value, step.dig("stood", name)) ] }
             proof.instance_exec(**taken, &block)
           else
-            text = told["step"].delete_prefix("(작업) ")
-            at = theirs.index(text)
-            if at.nil? # setup이 남긴 작업 가운데 하나다: 같은 종류가 하나뿐이거나 모두 똑같을 때만 고를 수 있다
-              unknown = theirs.each_index.select { |slot| theirs[slot].nil? && Reenact.queue[slot]["job_class"] == step["job"] }
-              raise Deviation, "큐에 그 작업이 없다: #{text}" if unknown.empty?
-              raise Deviation, "setup이 남긴 #{step["job"]}이 여럿이고 서로 달라서 어느 것인지 알 수 없다" if unknown.map { |slot| Reenact.queue[slot]["arguments"] }.uniq.size > 1
-              at = unknown.first
+            text = told["step"].sub(/  ← .*/, "").delete_prefix("(작업) ")
+            if step["stood"] # Proven이 가리킨 자리로 고른다
+              wanted = here(step.fetch("arguments"), step["stood"])
+              at = Reenact.queue.index { |entry| entry["job_class"] == step["job"] && entry["arguments"] == wanted } ||
+                   raise(Deviation, "보고서가 가리키는 자리의 값을 받은 #{step["job"]}이 큐에 없다")
+              mirror = theirs[at].nil? ? at : theirs.index(text)
+              raise Deviation, "Proven의 기록에는 그 작업이 큐에 없다: #{text}" if mirror.nil?
+              picked += 1
+            else # 큐에서 몇 번째였는지로 고른다
+              at = theirs.index(text)
+              if at.nil? # setup이 남긴 작업 가운데 하나다: 같은 종류가 하나뿐이거나 모두 똑같을 때만 고를 수 있다
+                unknown = theirs.each_index.select { |slot| theirs[slot].nil? && Reenact.queue[slot]["job_class"] == step["job"] }
+                raise Deviation, "큐에 그 작업이 없다: #{text}" if unknown.empty?
+                raise Deviation, "setup이 남긴 #{step["job"]}이 여럿이고 서로 달라서 어느 것인지 알 수 없다" if unknown.map { |slot| Reenact.queue[slot]["arguments"] }.uniq.size > 1
+                at = unknown.first
+              end
+              mirror = at
             end
             job = Reenact.queue[at]
             raise Deviation, "큐의 #{at + 1}번째가 #{step["job"]}이 아니라 #{job["job_class"]}이다" unless job["job_class"] == step["job"]
-            theirs.delete_at(at)
+            theirs.delete_at(mirror)
             Reenact.queue.delete_at(at)
             wait = job["at"].to_f - Time.now.to_f
             $ahead += wait.ceil if wait.positive? # 예약된 작업은 그 시각이 된 뒤에 실행된다
@@ -156,6 +187,7 @@ report.fetch("proofs").each do |judged|
       Reenact.empty_database!
     end
     all_reproduced &&= !broken.nil?
+    puts "  (작업 #{picked}개는 보고서가 가리킨 자리로 골랐다)" if picked.positive?
     puts broken ? "  => 재현됨: #{broken}" : "  => 재현 안 됨"
   end
 end
