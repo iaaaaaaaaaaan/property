@@ -93,7 +93,11 @@ module Proven
     # problem that calls for them (see audit_seconds, audit_late_starts):
     # [:apart, whole seconds that pass before each step] and
     # [:late, how far into its second the clock starts].
-    MANNERS = { passing: [:apart, 1].freeze, phase: [:late, LATE].freeze }.freeze
+    # (+stamps+: see audit_stamps. What its other pass finds, where the steps
+    # follow each other within one second, is of the kind +stamps_near+: the
+    # executions are then lived through as for a problem of the kind +pace+ -
+    # see pace_suspected?.)
+    MANNERS = { passing: [:apart, 1].freeze, phase: [:late, LATE].freeze, stamps: [:apart, 1].freeze }.freeze
     # (A problem of the kind +pace+ - a state that does something else when its
     # times lie further apart - is neither of these nor hidden state: nothing is
     # proved in such a world, but a counterexample that shows at either pace
@@ -180,6 +184,12 @@ module Proven
       @apart = 0
       @apart_runs = 0
       @late = 0
+      # (for a world that makes ids which carry the time they were made at) What
+      # going through it with those ids told the clock's time came to, and - in
+      # the process that does it - how: [:apart or :slow, [stride, gap]] (see
+      # audit_stamps).
+      @stamped = nil
+      @stamping = nil
       @stood_in = 0
       @beyond = {}
       @pace = nil
@@ -214,6 +224,7 @@ module Proven
         audit_paces if @audited
         audit_late_starts if @audited
         audit_seconds if @audited
+        audit_stamps if @audited
       end
       confirm
       pursue
@@ -1157,8 +1168,11 @@ module Proven
         # A record it is given is written with its id as the rows keep it: that is
         # the value which stands for another one here, whatever the model makes of
         # it when it hands it out (see Runtime#as_kept).
+        # (Where seconds were let pass between the steps - see audit_stamps - its
+        # times are left out altogether.)
         form = lambda do |step|
-          Timeline.strip(step.is_a?(Runtime::JobStep) ? ["job", step.job] : [step.action.to_s, @runtime.as_kept(step.args.to_a)], [])
+          told = step.is_a?(Runtime::JobStep) ? ["job", step.job] : [step.action.to_s, @runtime.as_kept(step.args.to_a)]
+          seconds_apart? ? Timeline.timeless(told) : Timeline.strip(told, [])
         end
         @nodes.each do |node|
           return false if audit_out_of_time?(deadline)
@@ -1189,7 +1203,14 @@ module Proven
             # (A step that is given a value made of random bytes is, here, the one
             # that is given the value that stands for it.)
             wanted = form.call(transition.step)
-            mine = listed.find { |step| Tokens.unlike(wanted, form.call(step), [pairs[0].dup, pairs[1].dup]).nil? }
+            fits = ->(step) { Tokens.unlike(wanted, form.call(step), [pairs[0].dup, pairs[1].dup]).nil? }
+            mine = listed.find(&fits)
+            if seconds_apart? && transition.step.is_a?(Runtime::JobStep)
+              # (Of the jobs that are the same but for their times, it is the one
+              # that stands where the search's stood among them - see step_here.)
+              place = known.select { |step| form.call(step) == wanted }.index { |step| step.key == transition.step.key }
+              mine = listed.select(&fits)[place.to_i] || mine
+            end
             taken = path + [transition.step]
             target = nil
             arrived = in_reverse(pairs) do |tried, cells|
@@ -1205,7 +1226,7 @@ module Proven
               target = @arrivals[transition.key] || @beyond[transition.key] or next nil
               if target.is_a?(Node) && made.key?(target.id)
                 before, key = made[target.id]
-                next nil if state_key(@database.snapshot) == key
+                next nil if back_at?(before, key)
 
                 text = unlike_states(before.snapshot, @database.snapshot, before.scene, @runtime.scene)
                 return false if not_the_bytes?(node, transition)
@@ -1231,6 +1252,17 @@ module Proven
           end
         end
         { states: made.size, runs: runs, redrawn: @turns, unturned: @unturned }
+      end
+
+      # Is the world the state that was made anew before (+before+, whose key is
+      # +key+)? Where seconds were let pass between the steps, another way there
+      # has let other seconds pass: then it is that state if it is but for its times.
+      def back_at?(before, key)
+        snapshot = @database.snapshot
+        mine = state_key(snapshot) # (this also takes stock of the times, see Runtime#state_key)
+        return mine == key unless seconds_apart?
+
+        @runtime.same_but_for_times?(snapshot, before.snapshot, before.scene, [{}, {}])
       end
 
       # How often setup, or a step, is taken with bytes drawn anew before its
@@ -1358,7 +1390,9 @@ module Proven
       private_constant :ANEW, :OPAQUE_BROKEN, :SHORT_TOKEN, :PAIRED_TOKEN, :PLAIN_TEXT, :CHOSEN_BY_CONTENT
 
       def token_problem(text, path)
-        problem(:tokens, "#{ANEW}#{text}", path)
+        if @stamping then problem(seconds_apart? ? :stamps : :stamps_near, stamps_text(text), path)
+        else problem(:tokens, "#{ANEW}#{text}", path)
+        end
         false
       end
 
@@ -1369,7 +1403,10 @@ module Proven
         snapshot = @database.snapshot
         mine = state_key(snapshot)
         trouble =
-          if mine == key then nil
+          # (Where seconds were let pass on the way - see audit_stamps - the times
+          # are other ones, and are left out of it.)
+          if seconds_apart? then @runtime.apart_from_tokens(snapshot, rows, scene, pairs, cells, timeless: true)
+          elsif mine == key then nil
           elsif mine.first != key.first then [:clock]
           else @runtime.apart_from_tokens(snapshot, rows, scene, pairs, cells)
           end
@@ -1386,7 +1423,10 @@ module Proven
         told = lambda do |one|
           [one.kind, one.error, one.assertions, one.seeds, one.held&.map { |answer| answer.first(2) }, one.seen&.map(&:first)]
         end
-        said = ->(one) { [one.message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1"), one.seen&.map { |_, location| location }] }
+        said = lambda do |one|
+          message = seconds_apart? ? Timeline.timeless(one.message) : one.message&.gsub(/(\d\d:\d\d:\d\d)\.\d+/, "\\1")
+          [message, one.seen&.map { |_, location| location }]
+        end
         if told.call(first) == told.call(outcome)
           trouble = Tokens.unlike(said.call(first), said.call(outcome), pairs) or return nil
           other_bytes?(trouble)
@@ -1402,6 +1442,7 @@ module Proven
       # problem, and it is noted as that.
       def not_the_bytes?(node, transition)
         @runtime.fresh_tokens = false
+        keep_stamping(false) if @stamping
         go(node)
         outcome = again(transition, sights_at(node))
         return false if outcome.signature == transition.outcome.signature && state_key(@database.snapshot) == transition.key
@@ -1410,6 +1451,7 @@ module Proven
         true
       ensure
         @runtime.fresh_tokens = true
+        keep_stamping(true) if @stamping
       end
 
       # (in words) What Tokens.unlike or Runtime#apart_from_tokens found:
@@ -1432,6 +1474,129 @@ module Proven
         when :plain then "#{told}#{PLAIN_TEXT}"
         else "#{told}#{OPAQUE_BROKEN}"
         end
+      end
+
+      # ---- ids that carry the time they were made at ------------------------------
+
+      # The search told every id that carries the time it was made at (uuid_v7)
+      # the second the world was in and nothing below it, and so did every
+      # re-check above (see Clock#stamp). To the app, all ids of one second were
+      # made at its very start: each is earlier than every time read in that
+      # second, and their order is the order of their random parts. In real
+      # life that is so for ids made within one millisecond. An id made in a
+      # later step comes after the ones made before, and the time it carries is
+      # later than a time read before it.
+      #
+      # Whether the app makes anything of that is tried here: the whole world is
+      # gone through again as world_anew goes through it - with random bytes
+      # drawn anew, and every such id told the time the clock shows, a
+      # millisecond or so after the step before.
+      #
+      # It is gone through four times, for an app may tell these from each other
+      # and from the search's:
+      #
+      # - What is made and read within one step lies within one millisecond (the
+      #   clock moves on a microsecond at each reading, as in the search), or
+      #   each a millisecond after the one before (the slow pace). Both happen in
+      #   real life: the first where a step does little between two readings,
+      #   the second where it writes to the database in between. In the first,
+      #   an id is earlier than a time read just before it, in the second it is
+      #   later.
+      # - Two steps follow each other within one second, or a whole second passes
+      #   before every step, as in audit_seconds ("was there another message
+      #   before this one, less than a second before?" is no in the search,
+      #   where both carry the same time, and no where a second lies between
+      #   them). The second is left out where the world has a step that lets a
+      #   second pass whenever one likes (see waits_at_will): what seconds
+      #   between its steps do, the search of such a world has seen for itself,
+      #   with ids that say which second they were made in.
+      #
+      # The ids are other ones than in the search, and each stands for one of the
+      # search's by its random part, like any value made of random bytes: that is
+      # why this is done for a proof that says opaque_tokens, and no world that
+      # makes such ids in its steps is searched to the end without. Everything
+      # else must come out as in the search - every other value, every check,
+      # the way every step ends, the steps there are to take - but for the times,
+      # where seconds were let pass.
+      #
+      # These are four more ways of living through the world, and not all there
+      # are: what the app does when, within one step, some of what it makes and
+      # reads lies a millisecond apart and the rest does not is not gone through.
+      def audit_stamps
+        return unless @definition.tokens && @stamped_ids
+
+        pace = slow_pace(@clock_peak, @nodes.map(&:depth).max.to_i + 1)
+        unless pace
+          problem(:stamps, "#{STAMPED} 그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담아서 다시 실행해 보려 했지만, 한 길에서 시계를 읽는 횟수가 " \
+                           "너무 많아 시각들을 띄울 자리가 없었습니다. #{STAMPS_UNSEEN}")
+          return @audited = false
+        end
+        passed = []
+        ways = [[:near, [1, pace[1]]], [:near, pace]]
+        ways += [[:apart, [1, pace[1]]], [:apart, pace]] unless @waits
+        ways.each do |mode, way|
+          counted, found = in_child("재확인") do
+            before = @problems.size
+            counted = nil
+            guarded do
+              go(@nodes.first)
+              load_like_the_search
+              @stamping = [mode, way].freeze
+              keep_stamping(true)
+              Timeline.around = @instant.to_i if mode == :apart
+              @runtime.fresh_tokens = true
+              @sighted = {}
+              @owed = {}
+              @images = {}
+              counted = world_anew(@budget[:seconds] * 2, [{}, {}], false)
+            end
+            note_unseen
+            [counted, @problems.drop(before)]
+          end
+          found.each { |problem| problem(problem.kind, problem.message, problem.path) }
+          return @audited = false unless counted && found.empty?
+
+          passed << { states: counted[:states], runs: counted[:runs], stride: way[0], gap: way[1], wait: mode == :apart ? 1 : 0 }.freeze
+        end
+        @stamped = passed.freeze
+      end
+
+      # From here on this process tells such ids the time its clock shows, keeps
+      # the slow pace and lets the seconds pass that audit_stamps has it let pass
+      # (+on+) - or does none of it, as the search did.
+      def keep_stamping(on)
+        mode, (stride, gap) = @stamping
+        on ? keep_pace([stride, 0], gap) : keep_pace(USUAL_PACE)
+        @clock.moving = on
+        @runtime.wait = on && mode == :apart ? 1 : 0
+      end
+
+      # Is this the pass of audit_stamps that lets a second pass before every step?
+      def seconds_apart?
+        @stamping&.first == :apart
+      end
+
+      STAMPED = "이 세계에서는 시각을 앞에 담는 id(uuid_v7)가 만들어집니다. 탐색은 그런 id에 그 세계의 초까지만 담았습니다: 같은 밀리초에 만든 " \
+        "id들처럼, id에 담긴 시각은 그 초에 읽은 어느 시각보다도 이르고, id들의 순서는 무작위 부분이 정합니다."
+      STAMPS_UNSEEN = "실제 앱에서는 걸음과 걸음 사이에 시간이 흐르므로 나중 걸음에서 만든 id가 더 뒤에 오고, id에 담긴 시각은 그 전에 읽은 " \
+        "시각보다 나중입니다. 앱이 id의 순서나 id에 담긴 시각에 기대는지를 확인하지 못했으므로, 탐색이 본 것만으로는 모든 경우를 봤다고 말할 수 없습니다."
+      STAMPS_MATTER = "실제 앱에서는 걸음과 걸음 사이에 시간이 흐르므로 나중 걸음에서 만든 id가 더 뒤에 오고, id에 담긴 시각은 그 전에 읽은 " \
+        "시각보다 나중입니다. 그렇게 실행했을 때 달라졌다는 것은 앱이 id의 순서나 id에 담긴 시각에 따라 다르게 동작한다는 뜻입니다" \
+        "(order(:id), id가 그런 모델의 first·last, id에서 읽어 낸 시각, id의 앞 글자들. 걸음 사이의 시간만으로, 또는 새로 뽑은 값만으로 " \
+        "달라지는 것은 앞의 재확인들에서 나오지 않았습니다). 탐색이 본 것은 그 가운데 한 가지 경우뿐이어서, 모든 경우를 봤다고 " \
+        "말할 수 없습니다. 순서나 시각이 필요한 곳에서 id 대신 따로 적어 둔 시각(created_at)이나 순번을 쓰면 확인할 수 있습니다."
+      private_constant :STAMPED, :STAMPS_UNSEEN, :STAMPS_MATTER
+
+      # (in words) What the pass of audit_stamps found: +text+ as world_anew
+      # tells it, which goes on to say what it means where random bytes alone
+      # were drawn anew. Here it means something else.
+      def stamps_text(text)
+        mode, (stride, gap) = @stamping
+        told = [OPAQUE_BROKEN, SHORT_TOKEN, PAIRED_TOKEN, PLAIN_TEXT, CHOSEN_BY_CONTENT].reduce(text) { |left, said| left.sub(said, "") }.strip
+        how = "걸음마다 그 앞에 #{mode == :apart ? "1초와 " : ""}#{with_commas(gap)}마이크로초를 두고 시계가 한 번 읽을 때마다 " \
+          "#{with_commas(stride)}마이크로초씩 흐르게 해서"
+        "#{STAMPED} 그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담고 #{how}, 무작위로 만든 값을 새로 뽑아 온 세계를 다시 실행했더니, " \
+          "#{told} #{STAMPS_MATTER}"
       end
 
       # ---- what a process had loaded -------------------------------------------
@@ -2666,8 +2831,11 @@ module Proven
         run = lambda do |seen|
           in_child("재현") do
             noted = @problems.size
-            # (What is reported as found is found with bytes nobody chose - see Tokens.)
+            # (What is reported as found is found with bytes nobody chose - see Tokens -
+            # and with ids that carry the time they are made at, as in the app - see
+            # Clock#stamp.)
             @runtime.fresh_tokens = true
+            @clock.moving = true
             pace&.call
             trace = reproduce(finding, ending, expected, seen, worlds)
             note_unseen
@@ -2704,22 +2872,39 @@ module Proven
         return unless stride
         return if @problems.any? { |problem| problem.kind == :rhythm }
 
-        slowly = lambda do
-          from_scratch(finding, ending, expected) do
-            keep_pace([stride, 0], gap)
-            keep_manner(finding.manner) if finding.manner
-          end.first.reproduced
+        # (Where ids carry the time they were made at, once more at the pace real
+        # life keeps most: a millisecond or so before every step, and within a
+        # step no more than in the search. There an id is later than what was
+        # read in the steps before it, and not later than what was read just
+        # before it - see audit_stamps.)
+        strides = @stamped_ids ? [stride, 1] : [stride]
+        stride = strides.find do |one|
+          slowly = lambda do
+            from_scratch(finding, ending, expected) do
+              keep_pace([one, 0], gap)
+              keep_manner(finding.manner) if finding.manner
+            end.first.reproduced
+          end
+          next false if slowly.call
+          return if by_chance?(trace, &slowly)
+
+          true
         end
-        return if slowly.call
-        return if by_chance?(trace, &slowly)
+        return unless stride
 
         problem(:rhythm,
-          "탐색이 찾은 실행을 빈 데이터베이스에서 처음부터 다시 실행하니, 시계가 한 번 읽을 때마다 1마이크로초씩 흐를 때는 같은 일이 " \
+          "탐색이 찾은 실행을 빈 데이터베이스에서 처음부터 다시 실행하니, #{finding.manner ? "" : "걸음들을 곧바로 이어 실행하고 "}시계가 한 번 읽을 " \
+          "때마다 1마이크로초씩 흐를 때는 같은 일이 " \
           "일어났지만 걸음마다 그 앞에 #{with_commas(gap)}마이크로초를 두고 읽을 때마다 #{with_commas(stride)}마이크로초씩 흐를 때는 일어나지 않았습니다" \
-          "(걸음: #{finding.path.map(&:to_s).join(" → ")}). 실제 앱에서는 걸음들이 " \
+          "(#{finding.path.empty? ? "setup만 실행한 시작 상태" : "걸음: #{finding.path.map(&:to_s).join(" → ")}"}). 실제 앱에서는 걸음들이 " \
           "얼마나 빨리 이어지느냐에 따라 일어나기도 하고 안 일어나기도 한다는 뜻이라, 반례로도 증거로도 삼지 않습니다. 앱이 같은 초 안의 " \
-          "두 시각에서 '어느 쪽이 먼저인가' 말고 다른 것(밀리초로 깎은 값, 두 시각 사이의 거리)을 쓰는지 살펴보세요.")
+          "두 시각에서 '어느 쪽이 먼저인가' 말고 다른 것(밀리초로 깎은 값, 두 시각 사이의 거리)을 쓰는지 살펴보세요.#{STAMPED_RHYTHM if @stamped_ids}")
       end
+
+      STAMPED_RHYTHM = " 이 세계에서는 시각을 앞에 담는 id(uuid_v7)가 만들어집니다. 그런 id에는 만든 때의 밀리초가 담깁니다: 같은 밀리초에 만든 " \
+        "id들은 순서가 무작위이고 그 밀리초에 읽은 시각보다 이르며, 1밀리초라도 뒤에 만든 id는 더 뒤에 오고 먼저 읽은 시각보다 나중입니다. " \
+        "id의 순서(order(:id), first·last)나 id에서 읽어 낸 시각에 기대는 코드는 그래서 걸음이 얼마나 빨리 이어지느냐에 따라 달라집니다."
+      private_constant :STAMPED_RHYTHM
 
       # +ending+ is how the last step must end for the run to count as the same run
       # (nil: any way). Every step before it must run to its end, as it did in the
@@ -2909,6 +3094,7 @@ module Proven
       def real_run(path, seen = nil, listed = nil)
         in_child("실제 실행") do
           @runtime.fresh_tokens = true
+          @clock.moving = true
           found, onward, world = follow(path, @unsettled, seen, listed)
           drew = @runtime.unseen[:chance]
           found.each_value { |finding| finding.drew = [drew[0].to_s, relative(drew[1].to_s)] } if drew && found.is_a?(Hash)
@@ -2917,7 +3103,7 @@ module Proven
       end
 
       def suspicious_steps
-        steps = @problems.filter_map { |problem| problem.path&.last&.key if %i[unrepeatable pace passing phase].include?(problem.kind) }
+        steps = @problems.filter_map { |problem| problem.path&.last&.key if %i[unrepeatable pace passing phase stamps stamps_near].include?(problem.kind) }
         steps += (@candidates.to_a + @witnesses.to_a).filter_map { |key, finding| finding.path.last&.key unless @traces[key]&.reproduced }
         (steps + @cache_users).uniq
       end
@@ -2934,7 +3120,9 @@ module Proven
       def pace_suspected?
         return false if @problems.any? { |problem| DISTORTED.include?(problem.kind) || UNSTARTABLE.include?(problem.kind) }
 
-        @problems.any? { |problem| problem.kind == :pace }
+        # (Or ids that carry their time made a difference when the steps followed
+        # each other within one second: see audit_stamps.)
+        @problems.any? { |problem| %i[pace stamps_near].include?(problem.kind) }
       end
 
       # The other manner to live in, if the world did something else at other times
@@ -3135,7 +3323,7 @@ module Proven
             @complete_depth, @rechecked, @action_stats.dup, elapsed, @rechecked_checks, @audited, @fresh_starts, @pursuit,
             @fresh_runs, @redrawn, @shape_count, (varied if @limited), @walked, @walked_runs, @pace&.first, @pace&.last,
             @unloaded, @unloaded_groups, @load_walks, @stood_in, @apart, @apart_runs, @late, @aligned, @waits, @anew,
-            (@nodes.group_by(&:depth).sort.map { |_, found| found.size } if @limited)
+            (@nodes.group_by(&:depth).sort.map { |_, found| found.size } if @limited), @stamped
           ),
           verdicts: verdicts,
           problems: @problems.each_with_index.map { |problem, position| [problem, @traces[[:problem, position]]] },

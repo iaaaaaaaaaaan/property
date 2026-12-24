@@ -474,11 +474,18 @@ module Proven
     # variables and the browser: [[database, table, column], theirs, ours, which
     # part, where in it] - the two whole values, as they stand there (the column
     # is nil for what is not in the rows).
-    def apart_from_tokens(snapshot, theirs, scene, pairs, cells = nil)
+    #
+    # +timeless+: the world was come to at other times than the search's state
+    # (seconds were let pass on the way - see Explorer#audit_stamps). Then the
+    # times are not held against each other at all: what is compared is what is
+    # left when they are taken out (Timeline.timeless), as in same_but_for_times?.
+    def apart_from_tokens(snapshot, theirs, scene, pairs, cells = nil, timeless: false)
       rows = ->(shot) { shot.images.map { |image| [image.tables.to_a, image.sequences, image.header] } }
       browser = ->(one) { one && [one.settings, one.meanings] }
       once = []
       again = []
+      return apart_but_for_times(rows.call(theirs), rows.call(snapshot), scene, pairs, cells) if timeless
+
       [
         [:rows, rows.call(theirs), rows.call(snapshot)],
         [:variables, scene.variables.to_a, @variables.to_a],
@@ -504,6 +511,33 @@ module Proven
         fractions.map { |fraction| ranks.fetch(fraction) }
       end
       order.call(once) == order.call(again) ? nil : [:order, :times, [], nil, nil]
+    end
+
+    # (see apart_from_tokens: the same, with every time taken out.)
+    def apart_but_for_times(their_rows, our_rows, scene, pairs, cells)
+      browser = lambda do |one|
+        one && [one.settings, one.meanings.map do |name, attributes, meant|
+          [name, attributes.to_h { |key, value| [key, COOKIE_TIMES.include?(key.to_s.downcase) ? Timeline::MARK : value] }, meant]
+        end]
+      end
+      [
+        [:rows, their_rows, our_rows],
+        [:variables, scene.variables.to_a, @variables.to_a],
+        [:browser, browser.call(scene.browser), browser.call(@browser)],
+        [:ambient, scene.ambient, @ambient]
+      ].each do |part, one, other|
+        passed = cells && part != :ambient ? [] : nil
+        trouble = Tokens.unlike(Timeline.timeless(one), Timeline.timeless(other), pairs, [], passed)
+        return [trouble[0], part, *trouble.drop(1)] if trouble
+
+        passed&.each do |where, one_value, other_value|
+          column = part == :rows && where.size == 6 && where[1].zero? && where[3] == 1 ? [where[0], where[2], where[5]] : nil
+          cells << [column, one_value, other_value, part, where]
+        end
+      end
+      shapes = ->(jobs) { jobs.map { |job| Timeline.timeless(job.shape) } }
+      trouble = Tokens.unlike_in_any_order(shapes.call(scene.jobs), shapes.call(@waiting), pairs)
+      trouble && [trouble[0], :jobs, *trouble.drop(1)]
     end
 
     # (in words) The place apart_from_tokens told of: +part+ of the state, and

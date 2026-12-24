@@ -476,6 +476,11 @@ module Proven
     # was: the place in Ruby's library that asked for the time.
     attr_reader :ids
 
+    # Do such ids carry the time this clock shows when they are made - to the
+    # millisecond, or finer if they ask for it, as they do in the app - or the
+    # second the world is in and nothing else? (See stamp.)
+    attr_accessor :moving
+
     # Microseconds the clock is ahead when it is started (see set). Anything but 0
     # is for finding out whether the app makes something of the digits of a
     # reading: every reading then ends in other digits than it otherwise would.
@@ -544,6 +549,8 @@ module Proven
       @worldly = false
       @bodies = 0
       @waited = 0
+      @marks = 0
+      @moving = false
       @limits = []
       @ties = :limit
     end
@@ -613,19 +620,21 @@ module Proven
     end
 
     # Where the clock stands, and what it knows of the state it stands in:
-    # [base, count, since, own, waited]; +put+ takes it back there. (How many of
-    # its seconds were waited belongs to where it stands: a walk that goes back
-    # to a state it left is back before the seconds it waited after it.)
+    # [base, count, since, own, waited, marks]; +put+ takes it back there. (How
+    # many of its seconds were waited belongs to where it stands: a walk that
+    # goes back to a state it left is back before the seconds it waited after
+    # it. So does how many ids were told the second alone on the way - see stamp.)
     def reading
-      [@base, @count, @since, @own, @waited].freeze
+      [@base, @count, @since, @own, @waited, @marks].freeze
     end
 
     def put(reading)
-      @base, @count, @since, @own, waited = reading
+      @base, @count, @since, @own, waited, marks = reading
       @waited = waited || 0
+      @marks = marks || 0
       @since ||= @count
       @own ||= NONE
-      @peak = @count if @count > @peak
+      crest
       install unless @installed
     end
 
@@ -634,7 +643,14 @@ module Proven
     def skip(microseconds)
       @count += microseconds
       @since = @count
-      @peak = @count if @count > @peak
+      crest
+    end
+
+    # (The peak is how often the clock has been read on one path, at the most -
+    # and an id that was told the second alone counts as a reading: where ids
+    # are told the clock's time, each of them is one.)
+    def crest
+      @peak = @count + @marks if @count + @marks > @peak
     end
 
     # Is +fraction+ (the microseconds of a time found in the state the world is in
@@ -707,7 +723,7 @@ module Proven
     def tick(zone = nil)
       overheard if @bodies.positive?
       @count += @stride
-      @peak = @count if @count > @peak
+      crest
       if @count > LIMIT
         raise Unsupported,
           "한 실행 안에서 시계를 #{LIMIT.to_s.reverse.scan(/\d{1,3}/).join(",").reverse}번 넘게 읽었습니다. Proven의 시계는 읽을 때마다 1마이크로초씩 " \
@@ -821,35 +837,53 @@ module Proven
     # One who asks is answered by this clock instead: Ruby's own uuid_v7
     # (SecureRandom.uuid_v7), which puts the time of day at the front of the id it
     # makes - to the millisecond, or finer - so that ids sort by when they were
-    # made. It is told the second the world is in, and nothing below it.
-    #
-    # An id is data, and its digits are kept as they are: milliseconds in it would
-    # be another id at every pace the clock is made to keep, and nothing could
-    # tell that this is the same id as before. With the second alone, an id made
-    # after the world has been moved on (travel) sorts after every id made
-    # before, as it does in the app; and ids made in the same second sort by
-    # their random parts - as they do in the app when they are made in the same
-    # millisecond, and not otherwise. Whether the app makes anything of that
-    # order is the proof's assumption about values made of random bytes, and is
-    # put to the test with it (see Tokens): no order of such ids is taken for
-    # granted. The seconds a re-check lets pass between steps, or begins later by
-    # (see wait, dawn=), are no part of it either - they would make other ids of
-    # the same ids.
-    #
-    # The clock is not read for it: how many ids were made says nothing about
-    # which time comes after which.
+    # made (see stamp for what it is told).
     def at_clock_gettime(name, _receiver, arguments, _options, _block)
       if WALL.include?(arguments.first)
         frame = asker(name)
         if @probe.nil? && arguments.size <= 2 && (unit = UNITS[arguments.fetch(1, :float_second)]) && stamping_an_id?(frame)
           @ids ||= "#{frame.absolute_path || frame.path}:#{frame.lineno}"
-          return unit.call(Rational(@base - @waited - (@dawn && @origin ? @origin - @dawn : 0)))
+          return unit.call(stamp)
         end
 
         asked_the_system(frame)
       elsif STEADY.include?(arguments.first) then timed(asker(name))
       end
       Doors::PASS
+    end
+
+    # The time an id is told that is made now (uuid_v7), in seconds.
+    #
+    # Where states are held against the states of the search - in the search
+    # itself, and in every re-check that goes by what the search kept - it is the
+    # second the world is in, and nothing below it. An id is data, and its digits
+    # are kept as they are: milliseconds in it would be another id at every pace
+    # the clock is made to keep, and nothing could tell that this is the same id
+    # as before. Nor are the seconds part of it that a re-check lets pass between
+    # steps, or begins later by (see wait, dawn=). The clock is not moved for it;
+    # that an id was made is counted (see crest).
+    #
+    # So in the search every such id says "made at the very start of this
+    # second": it is earlier than every time read in that second, and ids of one
+    # second sort by their random parts - what happens in the app to ids made
+    # within one millisecond, and to no others. That is one of the things the
+    # app can meet, and not the usual one. The other is lived through where
+    # nothing is held against the search (+moving+ - a run made from scratch to
+    # see a finding again, a real execution; and one re-check that goes through
+    # the whole world this way and knows the ids apart by their random parts,
+    # see Explorer#audit_stamps): there an id is one more reading of this clock,
+    # and carries what the clock shows then - the seconds waited among it. An id
+    # made a millisecond after another sorts after it, and the time it carries is
+    # later than a time read a millisecond before.
+    def stamp
+      unless @moving
+        @marks += 1
+        crest
+        return Rational(@base - @waited - (@dawn && @origin ? @origin - @dawn : 0))
+      end
+
+      tick
+      @base + Rational(@count, 1_000_000)
     end
 
     # Is the one who asks for the time of day at +frame+ Ruby's own uuid_v7?

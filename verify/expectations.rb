@@ -1516,6 +1516,124 @@ SEALED_NOTES = {
 }.freeze
 # 심은 버그: 잠겼는지 보지 않고 고쳐 쓴다.
 SEALED_NOTES_UNLOCKED = { file: "app/models/sealed_note.rb", change: ["    return if locked?\n\n", "    # BUG: a locked note is rewritten as well\n"] }.freeze
+# 글의 id는 uuid_v7이고, 글을 올린 시각은 그 id에서 읽는다(시각을 적는 열이 따로 없다). 닫은 방에는 글을 올리지 않는다(버그 없음).
+STAMPED_CHAT = {
+  add: {
+    "app/models/chat_message.rb" => <<~RUBY,
+      # A message. Its id is a UUID that begins with the time it was made at, and
+      # that is where the time it was sent at is read from: no column keeps it.
+      class ChatMessage < ApplicationRecord
+        belongs_to :chat_room
+        before_create { self.id = SecureRandom.uuid_v7 }
+
+        def sent_at
+          Time.at(id.delete("-").first(12).to_i(16) / 1000r).utc
+        end
+      end
+    RUBY
+    "app/models/chat_room.rb" => <<~RUBY
+      # A room. Once it is closed, nothing more is posted in it.
+      class ChatRoom < ApplicationRecord
+        has_many :chat_messages
+
+        def close!
+          update!(closed_at: Time.current) if closed_at.nil?
+        end
+
+        def post!(body)
+          return if closed_at
+
+          chat_messages.create!(body: body)
+        end
+
+        # What somebody who came in at joined_at may read: what was written since.
+        def readable
+          chat_messages.select { |message| message.sent_at >= joined_at }
+        end
+
+        # In how many different seconds the messages were sent.
+        def bursts
+          chat_messages.map { |message| message.sent_at.to_i }.uniq.size
+        end
+
+        # How many messages came on the heels of another: after it, and less than
+        # a second after it.
+        def hasty
+          times = chat_messages.map(&:sent_at)
+          times.count { |time| times.any? { |other| other < time && time - other < 1 } }
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "chat_rooms", force: :cascade do |t|
+      t.datetime "closed_at"
+      t.datetime "joined_at"
+    end
+
+    create_table "chat_messages", id: :string, force: :cascade do |t|
+      t.integer "chat_room_id", null: false
+      t.string "body"
+    end
+  RUBY
+}.freeze
+# 심은 버그: 방이 닫혔는지 보지 않고 글을 올린다.
+STAMPED_CHAT_OPEN = { file: "app/models/chat_room.rb", change: ["    return if closed_at\n\n", "    # BUG: nobody looks whether the room is closed\n"] }.freeze
+# 소포의 번호가 uuid_v7의 앞 열두 자리(밀리초)다: 같은 밀리초에 접수한 둘은 한 소포가 된다.
+STAMPED_PARCELS = {
+  add: {
+    "app/models/parcel.rb" => <<~RUBY
+      # A parcel. Its reference is the time part of a UUID that begins with the
+      # time it was made at: twelve hex digits, another one every millisecond.
+      class Parcel < ApplicationRecord
+        before_create { self.id = SecureRandom.uuid }
+
+        def self.register!
+          find_or_create_by!(reference: SecureRandom.uuid_v7.delete("-").first(12))
+        end
+      end
+    RUBY
+  },
+  tables: tables.(<<~RUBY)
+    create_table "parcels", id: :string, force: :cascade do |t|
+      t.string "reference", null: false
+    end
+  RUBY
+}.freeze
+# 쪽지의 id는 uuid_v7이고, 앱은 id의 순서로 쪽지를 늘어놓는다(쓴 순서라고 믿고). 쪽지는 요청으로 쓴다.
+JOTTINGS = {
+  add: {
+    "app/models/jotting.rb" => <<~RUBY,
+      # A jotting. Its id is a UUID that begins with the time it was made at:
+      # sorting by id is meant to be sorting by when a jotting was written.
+      class Jotting < ApplicationRecord
+        before_create { self.id = SecureRandom.uuid_v7 }
+        scope :timeline, -> { order(:id) }
+
+        def self.write!
+          create!(number: count + 1)
+        end
+      end
+    RUBY
+    "app/controllers/jottings_controller.rb" => <<~RUBY
+      class JottingsController < ApplicationController
+        def create
+          Jotting.write!
+          head :created
+        end
+      end
+    RUBY
+  },
+  route: {
+    file: "config/routes.rb",
+    change: ["  resources :transfers, only: :create\n", "  resources :transfers, only: :create\n  resources :jottings, only: :create\n"]
+  },
+  tables: tables.(<<~RUBY)
+    create_table "jottings", id: :string, force: :cascade do |t|
+      t.integer "number", null: false
+    end
+  RUBY
+}.freeze
 # 손님을 들이는 일을 나중에 도는 작업에 맡기는 앱. 작업은 폴더(레코드)를 받는다: 큐에는 폴더의 id가 든 주소(GlobalID)가 적힌다.
 KEYED_FOLDERS_LATER = {
   "app/jobs/folder_invite_job.rb" => <<~RUBY
@@ -3656,7 +3774,11 @@ TRAPS = [
     truth: ["folder_truth.rb", false],
     proofs: ["folder_proof.rb", "folder_made_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "손님은 폴더마다 한 번씩만 적힌다" => "proved_within_bounds", "폴더의 이름은 겹치지 않는다" => "proved_within_bounds" },
-    says: ["가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음"],
+    # (그런 id에 만든 때의 시각을 담아 온 세계를 한 번 더 지나 본 것도 보고서에 적힌다.)
+    says: [
+      "가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id(uuid_v7): 탐색에서는 그 세계의 초까지만 담음",
+      "id에 담긴 시각이 먼저 읽은 시각보다 나중일 때에도 앱이 같은 일을 했습니다"
+    ],
     unsaid: ["앱이 그 값의 내용", "? 모름"]
   },
   {
@@ -3669,7 +3791,7 @@ TRAPS = [
     verdicts: { "가장 나중에 만든 폴더가 맨 뒤에 온다" => "unknown" },
     # (모름에 이르는 길은 둘이다. 탐색 때 뽑힌 순서가 마침 만든 순서였으면 새로 뽑은 세계에서 답이 달라지고, 아니었으면 탐색에서
     # 깨져 보인 것이 다시 실행에서 번번이 깨지지는 않는다. 어느 쪽이든 판정은 같다.)
-    says: ["시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음", "만드는 행동에 travel 1.second를 적습니다"],
+    says: ["시각을 앞에 담는 id(uuid_v7): 탐색에서는 그 세계의 초까지만 담음", "만드는 행동에 travel 1.second를 적어"],
     unsaid: ["✘ 반례", "✔ 가정 아래", "✔ 증명됨  가장 나중에"]
   },
   {
@@ -3677,7 +3799,128 @@ TRAPS = [
     add: KEYED_FOLDERS[:add], changes: [KEYED_FOLDERS[:tables], KEYED_FOLDERS_NEWEST], prepare: [%w[bin/rails db:schema:load]],
     proofs: ["folder_newest_apart_proof.rb"], exit: 0, proved_ok: true,
     verdicts: { "가장 나중에 만든 폴더가 맨 뒤에 온다" => "proved_within_bounds" },
-    says: ["가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id여서 만든 초가 다른 둘의 순서가 뽑기로는 바뀌지 않습니다"]
+    says: [
+      "가정 아래 범위 안에서 증명됨", "시각을 앞에 담는 id여서 만든 초가 다른 둘의 순서가 뽑기로는 바뀌지 않습니다",
+      "id에 담긴 시각이 먼저 읽은 시각보다 나중일 때에도 앱이 같은 일을 했습니다"
+    ]
+  },
+  {
+    # 여덟 번째 검토(id와 토큰, F1). 글을 올린 시각을 id(uuid_v7)에서 읽는 앱이다. 탐색의 id에는 그 세계의 초까지만 담겨서, 닫은
+    # 뒤에 올린 글도 "닫기 전에 올린 글"로 보였다: 심은 버그가 있는 앱을 "가정 아래 범위 안에서 증명됨"이라고 했다. 실제 앱에서는
+    # 닫고 5밀리초 뒤에 올린 글도 200번 가운데 200번 닫은 뒤의 글이다.
+    name: "글을 올린 시각을 id(uuid_v7)에서 읽는 앱, 닫은 방에도 글이 올라가는 버그(심은 버그): 증명하지 않고, 걸음 사이에 시간을 둔 실제 실행에서 반례로 잡는다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables], STAMPED_CHAT_OPEN], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["chat_closed_truth.rb", true],
+    proofs: ["chat_closed_proof.rb"], exit: 1,
+    verdicts: { "닫은 뒤에 올라온 글은 없다" => "refuted" },
+    says: [
+      "걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다", "그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담고",
+      "앱이 id의 순서나 id에 담긴 시각에 따라 다르게 동작한다는 뜻입니다"
+    ],
+    unsaid: ["✔ 가정 아래", "걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다"],
+    reenact: "chat_closed_trace.rb", refutes: "닫은 뒤에 올라온 글은 없다", only_here: true
+  },
+  {
+    name: "같은 앱, 올바른 것(닫은 방에는 글을 올리지 않는다): id에 만든 때의 시각을 담아 온 세계를 한 번 더 지나 본 뒤에, 가정 아래에서 증명한다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["chat_closed_truth.rb", false],
+    proofs: ["chat_closed_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "닫은 뒤에 올라온 글은 없다" => "proved_within_bounds" },
+    says: [
+      "가정 아래 범위 안에서 증명됨", "걸음마다 그 앞에 1초와", "시각과 그 id 말고는 같은 결과",
+      "id에 담긴 시각이 먼저 읽은 시각보다 나중일 때에도 앱이 같은 일을 했습니다"
+    ],
+    unsaid: ["? 모름"]
+  },
+  {
+    # 아무 때나 밟을 수 있는 '1초만 보내는 걸음'이 있는 세계에서는 탐색이 초가 흐르는 실행을 직접 본다(id에도 만든 초가 담긴다).
+    # 그런 세계는 걸음마다 1초를 두지 않고, 느린 시계로만 한 번 더 지나 본다.
+    name: "같은 올바른 앱, 기다리는 걸음이 있는 세계: 초가 흐르는 실행은 탐색이 직접 보고, id에 만든 때의 시각을 담아서는 느린 시계로 지나 본 뒤에 증명한다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["chat_closed_waiting_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "기다리는 걸음이 있는 세계에서도, 닫은 뒤에 올라온 글은 없다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "아무 때나 밟을 수 있는 '1초만 보내는 걸음'(wait)", "→ 그 id 말고는 같은 결과"],
+    unsaid: ["? 모름", "걸음마다 그 앞에 1초와"]
+  },
+  {
+    name: "같은 세계, 닫은 방에도 글이 올라가는 버그(심은 버그): 기다리는 걸음이 든 실행에서 탐색이 바로 반례를 찾는다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables], STAMPED_CHAT_OPEN], prepare: [%w[bin/rails db:schema:load]],
+    proofs: ["chat_closed_waiting_proof.rb"], exit: 1,
+    verdicts: { "기다리는 걸음이 있는 세계에서도, 닫은 뒤에 올라온 글은 없다" => "refuted" },
+    says: ["빈 데이터베이스에서 처음부터 다시 실행해 재현했습니다"],
+    unsaid: ["실행을 시작하는 시각에 달린 일입니다"]
+  },
+  {
+    # 여덟 번째 검토(F1). 앱은 id에서 읽은 시각(밀리초까지)을 들어온 시각(마이크로초까지)과 견준다. 실제 앱에서 들어오고 5밀리초 뒤에
+    # 쓴 글은 200번 가운데 200번 읽힌다. 탐색의 id는 그 초의 맨 앞을 가리켜서 글이 언제나 "들어오기 전의 글"이었고, 다시 실행할
+    # 때에도 그랬다: "반례, 20번 모두 같았습니다"라고 했다. 같은 밀리초에 들어오고 쓴 글만 못 읽는, 박자에 달린 일이다.
+    name: "들어온 뒤에 쓴 글을 id의 시각으로 가리는 앱: 같은 밀리초 안에서만 일어나는 일을 반례라고 하지 않는다(거짓 반례였다)",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["chat_readable_truth.rb", false],
+    proofs: ["chat_readable_proof.rb"], exit: 2,
+    verdicts: { "들어온 뒤에 쓴 글은 모두 읽을 수 있다" => "unknown" },
+    says: ["읽을 때마다 1,009마이크로초씩 흐를 때는 일어나지 않았습니다", "그런 id에는 만든 때의 밀리초가 담깁니다"],
+    unsaid: ["✘ 반례", "✔ "]
+  },
+  {
+    # id에 담긴 시각을 초로 묶는 앱이다. 걸음마다 1초를 두는 재확인(audit_seconds)은 id를 탐색 때의 초에 두므로 이것을 보지 못한다.
+    # id에 만든 때의 시각을 담고 걸음마다 1초를 두어 온 세계를 지나는 재확인이 본다.
+    name: "id의 시각을 초로 묶는 앱, '글은 모두 같은 초에 올라왔다'(참이 아닌 성질): 증명하지 않고, 걸음마다 1초를 둔 실제 실행에서 반례로 잡는다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["chat_bursts_truth.rb", true],
+    proofs: ["chat_bursts_proof.rb"], exit: 1,
+    verdicts: { "글은 모두 같은 초에 올라왔다" => "refuted" },
+    says: ["걸음마다 그 앞에 1초를 두고 한 실제 실행에서 찾았습니다", "그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담고"],
+    unsaid: ["✔ 가정 아래"],
+    reenact: "chat_closed_trace.rb", refutes: "글은 모두 같은 초에 올라왔다", only_here: true
+  },
+  {
+    # 위의 둘을 고치면서 찾은 것. id에 만든 때의 시각을 담아 온 세계를 '걸음마다 1초를 두고' 한 번만 지나면, 두 걸음이 같은 초 안에서
+    # 몇 밀리초 떨어진 경우는 아무도 보지 않는다: 탐색에서는 두 id의 시각이 같고(나중인 글이 없다), 1초를 두면 1초 안의 글이 없다.
+    # 그래서 온 세계를 두 번 지난다: 같은 초 안에서 1밀리초쯤씩 떨어뜨려 한 번, 걸음마다 1초를 두고 한 번.
+    name: "앞 글보다 나중이고 1초가 지나기 전인 글을 id의 시각으로 세는 앱, '뒤를 따라온 글은 없다'(참이 아닌 성질): 같은 초 안에서 1밀리초쯤 떨어진 실제 실행에서 반례로 잡는다",
+    add: STAMPED_CHAT[:add], changes: [STAMPED_CHAT[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["chat_hasty_truth.rb", true],
+    proofs: ["chat_hasty_proof.rb"], exit: 1,
+    verdicts: { "다른 글의 뒤를 1초 안에 따라온 글은 없다" => "refuted" },
+    says: [
+      "그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담고 걸음마다 그 앞에 1,009마이크로초를 두고",
+      "걸음과 걸음 사이에 시간이 흐르게 한 실제 실행에서 찾았습니다", "걸음과 걸음 사이가 1초가 안 될 때 일어나는 일입니다"
+    ],
+    unsaid: ["✔ 가정 아래", "걸음마다 그 앞에 1초와"],
+    reenact: "chat_closed_trace.rb", refutes: "다른 글의 뒤를 1초 안에 따라온 글은 없다", only_here: true
+  },
+  {
+    # 여덟 번째 검토(F1). 같은 초에 접수한 소포들의 번호가 탐색에서는 모두 같았다: "소포는 하나뿐이다"를 증명했다고 했고(실제로는
+    # 5밀리초 떨어진 두 접수가 200번 가운데 200번 두 소포다), "소포는 접수한 만큼 있다"를 반례라고 했다.
+    name: "소포의 번호가 id(uuid_v7)의 밀리초인 앱: 같은 밀리초에 접수했느냐에 달린 두 성질을 증명했다고도 반례라고도 하지 않는다",
+    add: STAMPED_PARCELS[:add], changes: [STAMPED_PARCELS[:tables]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["parcel_reference_truth.rb", true],
+    proofs: ["parcel_reference_proof.rb"], options: ["--keep-going"], exit: 2,
+    verdicts: { "소포는 하나뿐이다" => "unknown", "소포는 접수한 만큼 있다" => "unknown" },
+    says: ["그런 id에 실제로 담길 시각(만든 때의 밀리초)을 담고", "읽을 때마다 1,009마이크로초씩 흐를 때는 일어나지 않았습니다"],
+    unsaid: ["✘ 반례", "✔ "]
+  },
+  {
+    # 여덟 번째 검토(F3). 요청 여섯 번으로 쓴 쪽지는 실제 앱에서 300번 가운데 300번 쓴 순서대로다. 탐색에서는 여섯 id가 같은 초를
+    # 담아 순서가 무작위였고(720가지 가운데 하나만 쓴 순서다), 다시 실행할 때에도 그랬다: "반례, 20번 모두 같았습니다"라고 했다.
+    # (모름에 이르는 길은 둘이다: 스무 번 가운데 한 번이라도 쓴 순서대로 나오거나, 스무 번 다 어긋나고 느린 시계에서는 어긋나지 않거나.)
+    name: "쪽지를 id(uuid_v7)의 순서로 늘어놓는 앱, 요청 여섯 번: 실제 앱에서는 언제나 쓴 순서대로인 것을 반례라고 하지 않는다(거짓 반례였다)",
+    add: JOTTINGS[:add], changes: [JOTTINGS[:tables], JOTTINGS[:route]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["jotting_page_truth.rb", false],
+    proofs: ["jotting_page_proof.rb"], exit: 2,
+    verdicts: { "다 찬 한 쪽은 쓴 순서대로 보인다" => "unknown" },
+    says: ["시각을 앞에 담는 id(uuid_v7): 탐색에서는 그 세계의 초까지만 담음", "만드는 행동에 travel 1.second를 적어"],
+    unsaid: ["✘ 반례", "✔ "]
+  },
+  {
+    name: "같은 앱, 쓰는 걸음마다 1초가 흐른다고 적은 세계: id에 담긴 초가 달라 쓴 순서대로 놓이고, 가정 아래에서 증명한다",
+    add: JOTTINGS[:add], changes: [JOTTINGS[:tables], JOTTINGS[:route]], prepare: [%w[bin/rails db:schema:load]],
+    truth: ["jotting_page_truth.rb", false],
+    proofs: ["jotting_page_apart_proof.rb"], exit: 0, proved_ok: true,
+    verdicts: { "1초씩 떨어져 쓴 한 쪽은 쓴 순서대로 보인다" => "proved_within_bounds" },
+    says: ["가정 아래 범위 안에서 증명됨", "id에 담긴 시각이 먼저 읽은 시각보다 나중일 때에도 앱이 같은 일을 했습니다"],
+    unsaid: ["? 모름"]
   },
   {
     name: "이미 들어온 손님을 또 적는 버그(심은 버그): 반례로 잡고, 16바이트로 적힌 id를 받는 걸음을 그 실행의 값으로 밟아 재현한다",

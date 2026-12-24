@@ -45,7 +45,13 @@ module Proven
       # +levels+: nil, or - for a search that ran into a limit - how many new
       # states each number of steps led to, from none on: [1, 3, 9, ...]. Those up
       # to +complete_depth+ steps are final.
-      :levels
+      :levels,
+      # +stamped+: nil, or - for a world that makes ids which carry the time they
+      # were made at - what going through it again with those ids told the
+      # clock's time came to (see Explorer#audit_stamps), for each time it was
+      # gone through: [{ states:, runs:, stride:, gap:, wait: }, ...] - the pace
+      # the clock kept, and the whole seconds that passed before each step.
+      :stamped
     )
     # The search for a real execution (see Explorer#pursue): how many were run, up
     # to which length every one of them was run, and whether there were no more.

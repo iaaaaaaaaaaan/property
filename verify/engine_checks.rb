@@ -566,6 +566,35 @@ Dir.mktmpdir("proven-engine") do |directory|
     check.call "uuid_v7의 앞부분에는 그 세계의 초가 담긴다(같은 초의 id는 앞부분이 같다). 재확인이 끼워 넣은 초는 담기지 않고, 떠났던 상태로 돌아가도 그대로다",
       first == [world, world] && waited_once == world && waited_twice == world && back == world && again == world && anew == world && id_clock
     check.call "세계에서 흐른 시간(travel, sleep)은 uuid_v7에 담긴다: 3초 뒤에 만든 id는 3초 뒤의 것이다", later == world + 3000
+
+    # 탐색의 상태와 견주지 않는 곳(찾은 실행을 처음부터 다시 할 때, 실제 실행, id에 만든 때의 시각을 담아 온 세계를 지나는 재확인)
+    # 에서는 uuid_v7이 앱에서처럼 시계가 가리키는 시각을 밀리초까지 받는다(moving). id 하나는 시계를 한 번 읽은 것이다: 박자가
+    # 1밀리초쯤이면 잇달아 만든 두 id는 서로 다른 밀리초에 있고, id에 담긴 시각은 그 전에 읽은 시각보다 나중이다. 끼워 넣은 초(wait)도
+    # 담긴다. 초까지만 담을 때에는 시계가 흐르지 않지만, 만든 id의 수는 '한 길에서 시계를 읽은 횟수'에 든다(느린 박자가 들어갈 자리를 잰다).
+    clock = Proven::Clock.new
+    clock.origin = clock.dawn = Time.utc(2030, 1, 1).to_i
+    clock.set(Time.utc(2030, 1, 1))
+    begin
+      still = [stamp.call, stamp.call, stamp.call]
+      counted = clock.peak == 3 && clock.reading[1].zero?
+      clock.moving = true
+      together = [stamp.call, stamp.call]
+      fast = together.uniq == [world] && clock.reading[1] == 2
+      clock.stride = 1009
+      read = Time.now
+      slow = [stamp.call, stamp.call]
+      apart = slow[0] < slow[1] && Time.at(slow[0] / 1000r) > read && slow.all? { |made| made.between?(world + 1, world + 9) }
+      clock.wait(1)
+      waited = stamp.call
+      clock.moving = false
+      back_still = stamp.call
+    ensure
+      clock.release
+    end
+    check.call "초까지만 담는 uuid_v7은 시계를 흐르게 하지 않지만, 만든 수만큼 '시계를 읽은 횟수'에 든다", still == [world, world, world] && counted
+    check.call "시계의 시각을 담는 uuid_v7(moving)은 시계를 한 번 읽는다: 같은 밀리초에 만든 둘은 앞부분이 같고, 1밀리초씩 떨어져 만든 둘은 " \
+               "만든 순서대로이며 먼저 읽은 시각보다 나중이다. 끼워 넣은 초도 담긴다",
+      fast && apart && waited.between?(world + 1001, world + 1009) && back_still == world
     check.call "세계가 끝나면 쥔 문은 다시 운영체제의 시계로 답한다", near.call(held[:now].call) && near.call(Time.proven_check_alias)
 
     # Rails의 이벤트 리포터(Rails.event, 8.1부터)는 넘기는 이벤트마다 운영체제의 시각을 찍는다. 그 이벤트를 받는 코드가 없으면 그 시각은

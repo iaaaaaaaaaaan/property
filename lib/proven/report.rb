@@ -107,9 +107,10 @@ module Proven
           lines << "               예약된 작업을 실행할 때는 시계를 그 예약 시각을 막 지난 때로 옮김(그 전의 중간 시각에 일어나는 일은 보지 않음)"
         end
         if world.stamped_ids
-          lines << "               시각을 앞에 담는 id(uuid_v7)에는 그 세계의 초까지만 담음: 시간이 흐른 뒤(travel)에 만든 id는 더 뒤에 오고, " \
-                   "같은 초에 만든 id들의 순서는 무작위 부분이 정한다고 봄(실제로는 같은 밀리초에 만든 id들이 그렇습니다). " \
-                   "만든 순서가 id의 순서여야 하는 세계라면 만드는 행동에 travel 1.second를 적습니다"
+          lines << "               시각을 앞에 담는 id(uuid_v7): 탐색에서는 그 세계의 초까지만 담음(같은 밀리초에 만든 id들처럼, 그 초에 읽은 어느 " \
+                   "시각보다도 이르고 서로의 순서는 무작위 부분이 정함). 찾은 실행을 처음부터 다시 할 때와 실제 실행에서는 만든 때의 시각을 " \
+                   "밀리초까지 담음(1밀리초라도 뒤에 만든 id가 더 뒤에 옴). id의 순서가 만든 순서여야 하는 앱이라면 만드는 행동에 " \
+                   "travel 1.second를 적어, 탐색도 그 순서로 보게 합니다"
         end
         if world.tokens
           lines << "         가정: 무작위로 만든 값(토큰, 비밀번호의 솔트)은 매번 새롭고 서로 다른 값일 뿐, 앱이 그 내용에 따라 다르게 동작하지 않는다(opaque_tokens)"
@@ -265,6 +266,26 @@ module Proven
           elsif stats.waits
             lines << "                 걸음과 걸음 사이에 시간이 흐르는 경우는, 아무 때나 밟을 수 있는 '1초만 보내는 걸음'(#{stats.waits.join(", ")})이 " \
                      "끼어든 실행들로 봤습니다(그 걸음을 밟은 만큼만 흐릅니다. 걸음마다 1초를 두는 재확인은 따로 하지 않음)"
+          end
+          if (stamped = stats.stamped)
+            # (Each kind of pass - within one second, a second before every step -
+            # was made at two paces: see Explorer#audit_stamps.)
+            stamped.group_by { |pass| pass[:wait].to_i }.sort.each do |wait, passes|
+              paces = passes.map { |pass| "#{number(pass[:stride])}마이크로초" }.join(", 또 한 번은 ")
+              sizes = "상태 #{number(passes.first[:states])}개, #{number(passes.sum { |pass| pass[:runs] })}걸음"
+              lines <<
+                if wait.zero?
+                  "                 시각을 앞에 담는 id(uuid_v7)에 만든 때의 시각을 밀리초까지 담고, 무작위로 만든 값을 새로 뽑아 온 세계를 " \
+                  "#{number(passes.size)}번 더(#{sizes}. 걸음마다 그 앞에 #{number(passes.first[:gap])}마이크로초, 시계는 읽을 때마다 한 번은 #{paces}) → " \
+                  "그 id 말고는 같은 결과: 나중에 만든 id가 더 뒤에 오고 id에 담긴 시각이 먼저 읽은 시각보다 나중일 때에도 앱이 같은 일을 했습니다"
+                else
+                  "                 그렇게 걸음마다 그 앞에 #{wait}초와 #{number(passes.first[:gap])}마이크로초를 두고도 #{number(passes.size)}번(#{sizes}) → " \
+                  "시각과 그 id 말고는 같은 결과"
+                end
+            end
+            if stamped.any? { |pass| pass[:gap] < 1000 || (pass[:stride] > 1 && pass[:stride] < 1000) }
+              lines << "                 (한 길에서 시계를 읽는 횟수나 걸음의 수가 많아, 잇달아 만든 두 id 사이를 1밀리초까지 벌리지는 못했습니다)"
+            end
           end
         elsif stats.closed
           lines << "         재확인: 끝내지 못함 → 아무것도 증명됐다고 하지 않습니다"
@@ -529,6 +550,7 @@ module Proven
             "apart_runs" => stats.apart_runs,
             "late" => stats.late,
             "aligned" => stats.aligned,
+            "stamped" => stats.stamped&.map { |pass| pass.transform_keys(&:to_s) },
             "pursuit" => stats.pursuit && {
               "paths" => stats.pursuit.paths, "depth" => stats.pursuit.depth, "exhausted" => stats.pursuit.exhausted, "pause" => stats.pursuit.pause,
               "broken" => stats.pursuit.broken.to_i,
